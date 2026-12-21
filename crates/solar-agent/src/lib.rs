@@ -7,14 +7,16 @@ pub mod workflows;
 pub use harness::freehand::{FREEHAND_SYSTEM_PROMPT, FreehandHarness};
 pub use harness::run_agent;
 pub use oauth::{
-    OAuthLaunch, ProviderAuthRecord, ProviderAuthStore, ResolvedProviderAuth, generate_pkce_pair,
-    resolve_provider_auth, resolve_provider_token, start_provider_auth,
+    OAuthLaunch, ProviderAuthRecord, ProviderAuthStore, ResolvedProviderAuth,
+    fetch_openai_compatible_models, generate_pkce_pair, resolve_provider_auth,
+    resolve_provider_token, start_provider_auth,
 };
+pub use provider::{create_provider, create_provider_for_config};
 pub use types::{
-    AgentEvent, AgentRunConfig, CustomAgentStore, CustomCliAgent, ExternalCliKind,
-    FreehandSandboxMode, HarnessKind, LlmMessage, LlmResponse, MessageRole, ProviderKind,
-    ResourceMeter, ToolCall, ToolDefinition, enriched_shell_path, resolve_cli_binary,
-    split_shell_args,
+    AgentEvent, AgentRunConfig, CustomAgentStore, CustomCliAgent, CustomEndpointStore,
+    CustomOpenAiEndpoint, ExternalCliKind, FreehandSandboxMode, HarnessKind, LlmMessage,
+    LlmResponse, MessageRole, ProviderKind, ResourceMeter, ToolCall, ToolDefinition,
+    enriched_shell_path, resolve_cli_binary, split_shell_args,
 };
 pub use workflows::{WorkflowPreset, builtin_workflows};
 
@@ -171,6 +173,84 @@ mod tests {
             reloaded.get(ProviderKind::OpenRouter).unwrap().access_token,
             "sk-or-test-123"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn custom_openai_endpoint_persists_discovers_models_and_completes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Spin up a real local OpenAI-compatible mock server (/v1/models & /v1/chat/completions)
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.starts_with("GET /v1/models") {
+                    r#"{"object":"list","data":[{"id":"my-local-model"},{"id":"gpt-5.2"}]}"#
+                } else {
+                    assert!(
+                        req.to_ascii_lowercase()
+                            .contains("authorization: bearer sk-custom-test")
+                    );
+                    r#"{"id":"chatcmpl-1","choices":[{"message":{"role":"assistant","content":"CUSTOM_OPENAI_OK"}}],"usage":{"prompt_tokens":12,"completion_tokens":4}}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let base_url = format!("http://127.0.0.1:{port}/v1");
+        let dir = std::env::temp_dir().join(format!("solar-ep-{}", uuid::Uuid::new_v4()));
+        let mut store = CustomEndpointStore::load_from(dir.join("custom_endpoints.json"));
+        let ep = store.add(CustomOpenAiEndpoint::new(
+            "Local Test Server",
+            &base_url,
+            "my-local-model",
+            "sk-custom-test",
+        ));
+        let reloaded = CustomEndpointStore::load_from(dir.join("custom_endpoints.json"));
+        assert_eq!(reloaded.endpoints().len(), 1);
+        assert_eq!(reloaded.endpoints()[0].base_url, base_url);
+
+        // 1. Live GET /v1/models discovery
+        let models = fetch_openai_compatible_models(&ep.base_url, ep.resolve_api_key().as_deref())
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["gpt-5.2", "my-local-model"]);
+
+        // 2. Live POST /v1/chat/completions round-trip via create_provider_for_config
+        let cfg = AgentRunConfig {
+            provider: ProviderKind::CustomOpenAi,
+            model: "my-local-model".into(),
+            custom_endpoint: Some(ep),
+            ..Default::default()
+        };
+        let provider = create_provider_for_config(&cfg);
+        let reply = provider
+            .complete(
+                &cfg.model,
+                "Be concise.",
+                &[LlmMessage {
+                    role: MessageRole::User,
+                    content: "ping".into(),
+                    tool_call_id: None,
+                    tool_calls: vec![],
+                }],
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "CUSTOM_OPENAI_OK");
+        server.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,9 +48,10 @@ All cloud endpoints default to US / international API hosts, and credentials are
 | **OpenRouter** | Native PKCE OAuth or `OPENROUTER_API_KEY` + multi-model picker | `https://openrouter.ai/api/v1` |
 | **Kimi** | RFC 8628 Device OAuth (`auth.kimi.com`) or `KIMI_API_KEY` | `https://api.kimi.com/coding/v1` / `https://api.moonshot.ai/v1` |
 | **Qwen** | RFC 8628 Device OAuth + PKCE (`chat.qwen.ai`) or `QWEN_API_KEY` | `https://portal.qwen.ai/v1` / `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
-| **ChatGPT** | Sign-in / `OPENAI_API_KEY` (or custom PKCE client ID) | `https://api.openai.com/v1` |
+| **ChatGPT** | Sign-in / `OPENAI_API_KEY` / `~/.codex/auth.json` (`gpt-5.2`, `gpt-4.1`, `o3`) | `https://api.openai.com/v1` (or `OPENAI_BASE_URL`) |
 | **DeepSeek** | Sign-in / `DEEPSEEK_API_KEY` | `https://api.deepseek.com/v1` |
 | **Z.ai** | Sign-in / `ZAI_API_KEY` | `https://api.z.ai/api/paas/v4` |
+| **Any OpenAI-Compatible** | `+ Add Endpoint` presets (LM Studio, Groq, Together, Fireworks, vLLM, LiteLLM), optional `$ENV_VAR` key, live `Fetch /models`, custom model ID | Any `/v1/chat/completions` base URL |
 | **Ollama / Local** | Local daemon or zero-dependency built-in planner | `http://127.0.0.1:11434/v1` |
 
 ---

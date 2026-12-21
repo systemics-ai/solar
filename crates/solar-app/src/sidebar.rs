@@ -1,7 +1,8 @@
 use chrono::{DateTime, Utc};
 use solar_agent::{
-    AgentRunConfig, CustomAgentStore, CustomCliAgent, ExternalCliKind, FreehandSandboxMode,
-    HarnessKind, ProviderAuthStore, ProviderKind, ResourceMeter,
+    AgentRunConfig, CustomAgentStore, CustomCliAgent, CustomEndpointStore, CustomOpenAiEndpoint,
+    ExternalCliKind, FreehandSandboxMode, HarnessKind, ProviderAuthStore, ProviderKind,
+    ResourceMeter,
 };
 use uuid::Uuid;
 
@@ -96,14 +97,17 @@ pub struct AgentSidebarState {
     pub launcher_open: bool,
     pub providers_open: bool,
     pub custom_form_open: bool,
+    pub custom_endpoint_form_open: bool,
     pub editing_token_provider: Option<ProviderKind>,
     pub oauth_status: Option<String>,
     pub oauth_pending_url: Option<String>,
+    pub discovered_models: Vec<String>,
     pub running: bool,
     pub threads: Vec<AgentThread>,
     pub active_thread: usize,
     pub detected_clis: Vec<DetectedCli>,
     pub custom_store: CustomAgentStore,
+    pub custom_endpoints: CustomEndpointStore,
     pub auth_store: ProviderAuthStore,
     next_thread_num: usize,
 }
@@ -112,6 +116,7 @@ impl Default for AgentSidebarState {
     fn default() -> Self {
         let detected_clis = Self::scan_installed_clis();
         let custom_store = CustomAgentStore::load_default();
+        let custom_endpoints = CustomEndpointStore::load_default();
         let auth_store = ProviderAuthStore::load_default();
         let default_cfg = AgentRunConfig::default();
         // When no API key is exported, automatically default to the first installed CLI harness
@@ -133,14 +138,17 @@ impl Default for AgentSidebarState {
             launcher_open: false,
             providers_open: false,
             custom_form_open: false,
+            custom_endpoint_form_open: false,
             editing_token_provider: None,
             oauth_status: None,
             oauth_pending_url: None,
+            discovered_models: Vec::new(),
             running: false,
             threads: vec![first],
             active_thread: 0,
             detected_clis,
             custom_store,
+            custom_endpoints,
             auth_store,
             next_thread_num: 2,
         }
@@ -275,6 +283,38 @@ impl AgentSidebarState {
 
     pub fn remove_custom_agent(&mut self, id: Uuid) {
         self.custom_store.remove(id);
+    }
+
+    pub fn add_custom_endpoint(
+        &mut self,
+        name: String,
+        base_url: String,
+        default_model: String,
+        api_key: String,
+    ) -> Option<CustomOpenAiEndpoint> {
+        let url = base_url.trim().trim_end_matches('/').to_owned();
+        if url.is_empty() {
+            return None;
+        }
+        let label = if name.trim().is_empty() {
+            url.clone()
+        } else {
+            name.trim().to_owned()
+        };
+        let model = if default_model.trim().is_empty() {
+            "gpt-4.1".to_owned()
+        } else {
+            default_model.trim().to_owned()
+        };
+        let saved = self
+            .custom_endpoints
+            .add(CustomOpenAiEndpoint::new(label, url, model, api_key));
+        self.custom_endpoint_form_open = false;
+        Some(saved)
+    }
+
+    pub fn remove_custom_endpoint(&mut self, id: Uuid) {
+        self.custom_endpoints.remove(id);
     }
 
     pub fn switch_thread(&mut self, idx: usize) {

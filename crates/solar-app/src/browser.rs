@@ -9,8 +9,9 @@ use gpui::{
     img, point, prelude::*, px, size, svg,
 };
 use solar_agent::{
-    AgentEvent, HarnessKind, OAuthLaunch, ProviderKind, WorkflowPreset, builtin_workflows,
-    run_agent, start_provider_auth,
+    AgentEvent, CustomOpenAiEndpoint, HarnessKind, OAuthLaunch, ProviderKind, WorkflowPreset,
+    builtin_workflows, fetch_openai_compatible_models, resolve_provider_auth, run_agent,
+    start_provider_auth,
 };
 use solar_engine::{
     BrowserEngine, ChromiumConfig, EngineStatus, MouseButtonKind, MouseEventType, TabId, TabInfo,
@@ -71,6 +72,11 @@ pub struct SolarBrowser {
     custom_bin_input: Entity<SolarTextInput>,
     custom_args_input: Entity<SolarTextInput>,
     provider_token_input: Entity<SolarTextInput>,
+    custom_model_input: Entity<SolarTextInput>,
+    endpoint_name_input: Entity<SolarTextInput>,
+    endpoint_url_input: Entity<SolarTextInput>,
+    endpoint_model_input: Entity<SolarTextInput>,
+    endpoint_key_input: Entity<SolarTextInput>,
     theme_mode: ThemeMode,
     theme_pinned: bool,
     tabs: Vec<TabInfo>,
@@ -200,6 +206,61 @@ impl SolarBrowser {
                 cx,
             )
         });
+        let custom_model_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Custom model ID (e.g. gpt-5.2, llama-3.3-70b)",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.0),
+                cx,
+            )
+        });
+        let endpoint_name_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Endpoint name (e.g. LM Studio, Groq, vLLM)",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.0),
+                cx,
+            )
+        });
+        let endpoint_url_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Base URL (e.g. http://127.0.0.1:1234/v1)",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.0),
+                cx,
+            )
+        });
+        let endpoint_model_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Default model ID (e.g. llama-3.3-70b-versatile)",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.0),
+                cx,
+            )
+        });
+        let endpoint_key_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "API key (optional — blank for local or $ENV_VAR)",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.0),
+                cx,
+            )
+        });
 
         cx.observe_window_appearance(window, |this, window, cx| {
             if !this.theme_pinned {
@@ -257,6 +318,20 @@ impl SolarBrowser {
             } else if matches!(event, TextInputEvent::Cancelled) {
                 this.sidebar.editing_token_provider = None;
                 cx.notify();
+            }
+        })
+        .detach();
+
+        cx.subscribe(&custom_model_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted(_)) {
+                this.apply_custom_model_id(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&endpoint_key_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted(_)) {
+                this.save_custom_endpoint(None, cx);
             }
         })
         .detach();
@@ -427,6 +502,11 @@ impl SolarBrowser {
             custom_bin_input,
             custom_args_input,
             provider_token_input,
+            custom_model_input,
+            endpoint_name_input,
+            endpoint_url_input,
+            endpoint_model_input,
+            endpoint_key_input,
             theme_mode: initial_mode,
             theme_pinned: forced_theme.is_some(),
             tabs: initial_tabs,
@@ -648,6 +728,11 @@ impl SolarBrowser {
             &self.custom_bin_input,
             &self.custom_args_input,
             &self.provider_token_input,
+            &self.custom_model_input,
+            &self.endpoint_name_input,
+            &self.endpoint_url_input,
+            &self.endpoint_model_input,
+            &self.endpoint_key_input,
         ] {
             input.update(cx, |i, cx| {
                 i.set_colors(
@@ -889,6 +974,9 @@ impl SolarBrowser {
         {
             let thread = self.sidebar.active_mut();
             thread.config.provider = provider;
+            if provider != ProviderKind::CustomOpenAi {
+                thread.config.custom_endpoint = None;
+            }
             thread.config.model = provider.default_model().to_owned();
             if matches!(
                 thread.config.harness,
@@ -898,12 +986,144 @@ impl SolarBrowser {
                 thread.title = provider.label().to_owned();
             }
         }
+        self.sidebar.discovered_models.clear();
         self.sidebar.providers_open = false;
         self.sidebar.editing_token_provider = None;
         if let Some(window) = window {
             let handle = self.agent_input.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
         }
+        cx.notify();
+    }
+
+    fn select_custom_endpoint(
+        &mut self,
+        endpoint: CustomOpenAiEndpoint,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let thread = self.sidebar.active_mut();
+            thread.config.provider = ProviderKind::CustomOpenAi;
+            thread.config.model = if endpoint.default_model.is_empty() {
+                "gpt-4.1".into()
+            } else {
+                endpoint.default_model.clone()
+            };
+            thread.config.custom_endpoint = Some(endpoint.clone());
+            if matches!(
+                thread.config.harness,
+                HarnessKind::ExternalCli(_) | HarnessKind::CustomCli(_)
+            ) {
+                thread.config.harness = HarnessKind::Freehand;
+            }
+            thread.title = endpoint.name.clone();
+        }
+        self.sidebar.discovered_models.clear();
+        self.sidebar.providers_open = false;
+        self.sidebar.custom_endpoint_form_open = false;
+        if let Some(window) = window {
+            let handle = self.agent_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn save_custom_endpoint(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.endpoint_name_input.read(cx).text();
+        let url = self.endpoint_url_input.read(cx).text();
+        let model = self.endpoint_model_input.read(cx).text();
+        let key = self.endpoint_key_input.read(cx).text();
+        if let Some(ep) = self.sidebar.add_custom_endpoint(name, url, model, key) {
+            self.endpoint_name_input.update(cx, |i, cx| i.clear(cx));
+            self.endpoint_url_input.update(cx, |i, cx| i.clear(cx));
+            self.endpoint_model_input.update(cx, |i, cx| i.clear(cx));
+            self.endpoint_key_input.update(cx, |i, cx| i.clear(cx));
+            self.sidebar.oauth_status = Some(format!(
+                "Saved OpenAI-compatible endpoint {} ({}).",
+                ep.name, ep.base_url
+            ));
+            self.select_custom_endpoint(ep, window, cx);
+        }
+    }
+
+    fn prefill_custom_endpoint(
+        &mut self,
+        name: &str,
+        url: &str,
+        model: &str,
+        key_hint: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.endpoint_name_input
+            .update(cx, |i, cx| i.set_text(name, cx));
+        self.endpoint_url_input
+            .update(cx, |i, cx| i.set_text(url, cx));
+        self.endpoint_model_input
+            .update(cx, |i, cx| i.set_text(model, cx));
+        self.endpoint_key_input
+            .update(cx, |i, cx| i.set_text(key_hint, cx));
+        cx.notify();
+    }
+
+    fn apply_custom_model_id(&mut self, cx: &mut Context<Self>) {
+        let model = self.custom_model_input.read(cx).text().trim().to_owned();
+        if !model.is_empty() {
+            self.sidebar.active_mut().config.model = model.clone();
+            self.custom_model_input.update(cx, |i, cx| i.clear(cx));
+            self.sidebar.oauth_status = Some(format!("Selected model: {model}"));
+            cx.notify();
+        }
+    }
+
+    fn fetch_live_models(&mut self, cx: &mut Context<Self>) {
+        let cfg = self.sidebar.active().config.clone();
+        let (base_url, api_key) = if cfg.provider == ProviderKind::CustomOpenAi
+            && let Some(ep) = &cfg.custom_endpoint
+        {
+            (ep.base_url.clone(), ep.resolve_api_key())
+        } else {
+            let auth = resolve_provider_auth(cfg.provider);
+            let base = auth
+                .as_ref()
+                .and_then(|a| a.api_base_url.clone())
+                .unwrap_or_else(|| cfg.provider.base_url().to_owned());
+            let key = auth.map(|a| a.token);
+            (base, key)
+        };
+        if base_url.is_empty() {
+            self.sidebar.oauth_status = Some("This provider does not expose a /models endpoint.".into());
+            cx.notify();
+            return;
+        }
+        self.sidebar.oauth_status = Some(format!("Fetching models from {base_url}/models…"));
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { fetch_openai_compatible_models(&base_url, api_key.as_deref()).await })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(models) => {
+                        let count = models.len();
+                        this.sidebar.discovered_models = models.into_iter().take(24).collect();
+                        this.sidebar.oauth_status = Some(format!(
+                            "Loaded {count} model(s) from endpoint."
+                        ));
+                    }
+                    Err(err) => {
+                        this.sidebar.oauth_status = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -2522,7 +2742,13 @@ impl SolarBrowser {
                     .rsplit('/')
                     .next()
                     .unwrap_or(&active_model);
-                format!("{} · {}", active_provider.label(), short_model)
+                let prov_name = active_thread
+                    .config
+                    .custom_endpoint
+                    .as_ref()
+                    .map(|e| e.name.as_str())
+                    .unwrap_or_else(|| active_provider.label());
+                format!("{prov_name} · {short_model}")
             }
         };
 
@@ -3157,7 +3383,31 @@ impl SolarBrowser {
                 let editing = self.sidebar.editing_token_provider;
                 let status_msg = self.sidebar.oauth_status.clone();
                 let pending_url = self.sidebar.oauth_pending_url.clone();
-                let active_models = active_provider.available_models();
+                let active_models: Vec<String> = {
+                    let mut list: Vec<String> = active_provider
+                        .available_models()
+                        .iter()
+                        .map(|s| (*s).to_owned())
+                        .collect();
+                    for m in &self.sidebar.discovered_models {
+                        if !list.contains(m) {
+                            list.push(m.clone());
+                        }
+                    }
+                    if !active_model.is_empty() && !list.contains(&active_model) {
+                        list.insert(0, active_model.clone());
+                    }
+                    list
+                };
+                let custom_endpoints = self.sidebar.custom_endpoints.endpoints().to_vec();
+                let custom_ep_form_open = self.sidebar.custom_endpoint_form_open;
+                let active_custom_ep_id = active_thread.config.custom_endpoint.as_ref().map(|e| e.id);
+                let active_provider_title = active_thread
+                    .config
+                    .custom_endpoint
+                    .as_ref()
+                    .map(|e| e.name.clone())
+                    .unwrap_or_else(|| active_provider.label().to_owned());
                 el.child(
                     div()
                         .id("providers-oauth-drawer")
@@ -3202,25 +3452,53 @@ impl SolarBrowser {
                                         .child("Back to Chat"),
                                 ),
                         )
-                        // Active Provider Model Selector (works for OpenRouter + every provider)
+                        // Active Provider Model Selector + Live `/models` Discovery + Custom Model Input
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .p(px(10.0))
-                                .gap(px(6.0))
+                                .gap(px(7.0))
                                 .rounded(theme.radius_md())
                                 .bg(theme.card_bg)
                                 .border_1()
                                 .border_color(theme.border_subtle)
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .text_color(theme.text_muted)
-                                        .child(format!(
-                                            "MODEL ({})",
-                                            active_provider.label().to_uppercase()
-                                        )),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child(format!(
+                                                    "MODEL ({})",
+                                                    active_provider_title.to_uppercase()
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("fetch-live-models-btn")
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(theme.radius_pill())
+                                                .cursor_pointer()
+                                                .bg(theme.surface_bg)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .text_size(px(9.5))
+                                                .text_color(theme.text_secondary)
+                                                .hover(|s| {
+                                                    s.bg(theme.hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.fetch_live_models(cx);
+                                                }))
+                                                .child("Fetch /models"),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -3228,11 +3506,15 @@ impl SolarBrowser {
                                         .flex_row()
                                         .flex_wrap()
                                         .gap(px(5.0))
-                                        .children(active_models.iter().enumerate().map(
-                                            |(m_idx, &model_id)| {
+                                        .children(active_models.into_iter().enumerate().map(
+                                            |(m_idx, model_id)| {
                                                 let selected = active_model == model_id;
-                                                let display =
-                                                    model_id.rsplit('/').next().unwrap_or(model_id);
+                                                let display = model_id
+                                                    .rsplit('/')
+                                                    .next()
+                                                    .unwrap_or(&model_id)
+                                                    .to_owned();
+                                                let click_id = model_id.clone();
                                                 let mut pill = div()
                                                     .id(("prov-model-pill", m_idx))
                                                     .px(px(8.0))
@@ -3242,7 +3524,7 @@ impl SolarBrowser {
                                                     .text_size(px(10.0))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.sidebar.active_mut().config.model =
-                                                            model_id.to_owned();
+                                                            click_id.clone();
                                                         cx.notify();
                                                     }));
                                                 pill = if selected {
@@ -3263,7 +3545,336 @@ impl SolarBrowser {
                                                 pill.child(display)
                                             },
                                         )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .px(px(7.0))
+                                                .py(px(4.0))
+                                                .rounded(theme.radius_sm())
+                                                .bg(theme.surface_bg)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .child(self.custom_model_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("apply-custom-model-btn")
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(theme.radius_pill())
+                                                .cursor_pointer()
+                                                .bg(theme.accent_soft)
+                                                .border_1()
+                                                .border_color(theme.accent)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.accent_text)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.apply_custom_model_id(cx);
+                                                }))
+                                                .child("Set"),
+                                        ),
                                 ),
+                        )
+                        // Custom OpenAI-Compatible Endpoints (LM Studio, Groq, Together, vLLM, Fireworks, LiteLLM, etc.)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child("OPENAI-COMPATIBLE ENDPOINTS"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("toggle-custom-endpoint-form-btn")
+                                                .px(px(8.0))
+                                                .py(px(2.5))
+                                                .rounded(theme.radius_pill())
+                                                .cursor_pointer()
+                                                .bg(theme.accent_soft)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.accent_text)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.sidebar.custom_endpoint_form_open =
+                                                        !this.sidebar.custom_endpoint_form_open;
+                                                    if this.sidebar.custom_endpoint_form_open {
+                                                        let h = this
+                                                            .endpoint_name_input
+                                                            .read(cx)
+                                                            .focus_handle(cx);
+                                                        window.focus(&h, cx);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(if custom_ep_form_open {
+                                                    "Cancel"
+                                                } else {
+                                                    "+ Add Endpoint"
+                                                }),
+                                        ),
+                                )
+                                .children(custom_endpoints.into_iter().enumerate().map(
+                                    |(ep_idx, ep)| {
+                                        let ep_id = ep.id;
+                                        let ep_select = ep.clone();
+                                        let is_cur_ep = active_custom_ep_id == Some(ep_id);
+                                        div()
+                                            .id(("custom-ep-row", ep_idx))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .px(px(10.0))
+                                            .py(px(7.0))
+                                            .rounded(theme.radius_md())
+                                            .bg(if is_cur_ep {
+                                                theme.glass_pill_bg()
+                                            } else {
+                                                theme.card_bg.into()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_cur_ep {
+                                                theme.accent
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .bg(theme.success),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .min_w_0()
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(theme.text_primary)
+                                                                    .truncate()
+                                                                    .child(ep.name.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(theme.text_muted)
+                                                                    .truncate()
+                                                                    .child(ep.base_url.clone()),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .id(("use-custom-ep-btn", ep_idx))
+                                                            .px(px(8.0))
+                                                            .py(px(2.5))
+                                                            .rounded(theme.radius_pill())
+                                                            .cursor_pointer()
+                                                            .bg(if is_cur_ep {
+                                                                theme.accent.into()
+                                                            } else {
+                                                                theme.glass_pill_bg()
+                                                            })
+                                                            .text_size(px(9.5))
+                                                            .text_color(if is_cur_ep {
+                                                                theme.accent_ink
+                                                            } else {
+                                                                theme.text_primary
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.select_custom_endpoint(
+                                                                        ep_select.clone(),
+                                                                        Some(window),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(if is_cur_ep {
+                                                                "Active"
+                                                            } else {
+                                                                "Chat"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("del-custom-ep-btn", ep_idx))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(18.0))
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme.danger_soft))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.sidebar
+                                                                        .remove_custom_endpoint(
+                                                                            ep_id,
+                                                                        );
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon_element(
+                                                                ICON_CLOSE,
+                                                                theme.text_muted,
+                                                                9.5,
+                                                            )),
+                                                    ),
+                                            )
+                                    },
+                                ))
+                                .when(custom_ep_form_open, |el| {
+                                    let presets = [
+                                        ("LM Studio", "http://127.0.0.1:1234/v1", "local-model", ""),
+                                        ("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "$GROQ_API_KEY"),
+                                        ("Together", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo", "$TOGETHER_API_KEY"),
+                                        ("Fireworks", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3", "$FIREWORKS_API_KEY"),
+                                        ("vLLM", "http://127.0.0.1:8000/v1", "default", ""),
+                                        ("LiteLLM", "http://127.0.0.1:4000/v1", "gpt-4.1", "$LITELLM_API_KEY"),
+                                    ];
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .p(px(10.0))
+                                            .gap(px(6.0))
+                                            .rounded(theme.radius_md())
+                                            .bg(theme.card_bg)
+                                            .border_1()
+                                            .border_color(theme.border_strong)
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .gap(px(4.0))
+                                                    .children(presets.into_iter().enumerate().map(
+                                                        |(p_idx, (n, u, m, k))| {
+                                                            div()
+                                                                .id(("ep-preset", p_idx))
+                                                                .px(px(7.0))
+                                                                .py(px(2.5))
+                                                                .rounded(theme.radius_pill())
+                                                                .cursor_pointer()
+                                                                .bg(theme.surface_bg)
+                                                                .border_1()
+                                                                .border_color(theme.border_subtle)
+                                                                .text_size(px(9.5))
+                                                                .text_color(theme.text_secondary)
+                                                                .hover(|s| {
+                                                                    s.bg(theme.hover_bg)
+                                                                        .text_color(
+                                                                            theme.text_primary,
+                                                                        )
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.prefill_custom_endpoint(
+                                                                            n, u, m, k, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(n)
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(theme.radius_sm())
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .child(self.endpoint_name_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(theme.radius_sm())
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .child(self.endpoint_url_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(theme.radius_sm())
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .child(self.endpoint_model_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(theme.radius_sm())
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .child(self.endpoint_key_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("save-custom-endpoint-btn")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .py(px(6.0))
+                                                    .rounded(theme.radius_pill())
+                                                    .cursor_pointer()
+                                                    .bg(theme.accent)
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.accent_ink)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.save_custom_endpoint(Some(window), cx);
+                                                    }))
+                                                    .child("Save & Chat"),
+                                            ),
+                                    )
+                                }),
                         )
                         .when_some(status_msg, |el, msg| {
                             el.child(

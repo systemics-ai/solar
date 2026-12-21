@@ -10,7 +10,7 @@ use solar_engine::BrowserEngine;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
-use crate::provider::create_provider;
+use crate::provider::create_provider_for_config;
 use crate::types::{
     AgentEvent, AgentRunConfig, FreehandSandboxMode, LlmMessage, MessageRole, ResourceMeter,
     ToolDefinition,
@@ -89,7 +89,7 @@ impl FreehandHarness {
             }),
         )?;
 
-        let provider = create_provider(config.provider);
+        let provider = create_provider_for_config(&config);
         let bash_tool = ToolDefinition {
             name: "bash".into(),
             description: "Execute a shell command in the Freehand session workspace. Returns stdout, stderr, exit code, and a live [meter: ...] line.".into(),

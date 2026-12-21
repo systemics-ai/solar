@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use solar_engine::BrowserEngine;
 use tokio::sync::{mpsc, watch};
 
-use crate::provider::create_provider;
+use crate::provider::create_provider_for_config;
 use crate::types::{
     AgentEvent, AgentRunConfig, LlmMessage, MessageRole, ResourceMeter, ToolDefinition,
 };
@@ -99,7 +99,7 @@ impl StructuredBrowserHarness {
     ) -> Result<()> {
         let started = Instant::now();
         let mut meter = ResourceMeter::default();
-        let provider = create_provider(config.provider);
+        let provider = create_provider_for_config(&config);
         let tools = Self::tool_definitions();
 
         let mut initial_prompt = prompt;

@@ -342,6 +342,7 @@ pub enum ProviderKind {
     Zai,
     Qwen,
     Ollama,
+    CustomOpenAi,
     BuiltInLocal,
 }
 
@@ -357,6 +358,7 @@ impl ProviderKind {
             Self::Zai,
             Self::Qwen,
             Self::Ollama,
+            Self::CustomOpenAi,
             Self::BuiltInLocal,
         ]
     }
@@ -385,6 +387,7 @@ impl ProviderKind {
             Self::Zai => "zai",
             Self::Qwen => "qwen",
             Self::Ollama => "ollama",
+            Self::CustomOpenAi => "openai_compat",
             Self::BuiltInLocal => "local",
         }
     }
@@ -400,6 +403,7 @@ impl ProviderKind {
             Self::Zai => "Z.ai",
             Self::Qwen => "Qwen",
             Self::Ollama => "Ollama",
+            Self::CustomOpenAi => "OpenAI-Compatible",
             Self::BuiltInLocal => "Local",
         }
     }
@@ -415,7 +419,14 @@ impl ProviderKind {
                 "claude-opus-4-20250514",
                 "claude-3-5-haiku-20241022",
             ],
-            Self::OpenAi => &["gpt-4.1", "gpt-4.1-mini", "o3", "o4-mini"],
+            Self::OpenAi => &[
+                "gpt-5.2",
+                "gpt-5-mini",
+                "gpt-4.1",
+                "gpt-4.1-mini",
+                "o3",
+                "o4-mini",
+            ],
             Self::Gemini => &[
                 "gemini-2.5-pro",
                 "gemini-2.5-flash",
@@ -437,6 +448,7 @@ impl ProviderKind {
             Self::Zai => &["glm-4.7", "glm-4.5-air", "glm-4-plus"],
             Self::Qwen => &["qwen3-coder-plus", "qwen-plus", "qwen-max", "qwen3-235b-a22b"],
             Self::Ollama => &["qwen3:14b", "llama3.2", "deepseek-r1"],
+            Self::CustomOpenAi => &["gpt-4.1", "llama-3.3-70b-versatile", "local-model"],
             Self::BuiltInLocal => &["solar-local-planner"],
         }
     }
@@ -453,6 +465,7 @@ impl ProviderKind {
             Self::Zai => "https://api.z.ai/api/paas/v4",
             Self::Qwen => "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
             Self::Ollama => "http://127.0.0.1:11434/v1",
+            Self::CustomOpenAi => "http://127.0.0.1:1234/v1",
             Self::BuiltInLocal => "",
         }
     }
@@ -468,6 +481,7 @@ impl ProviderKind {
             Self::Zai => "https://z.ai/manage-apikey/apikey-list",
             Self::Qwen => "https://modelstudio.console.alibabacloud.com/?tab=playground#/api-key",
             Self::Ollama => "http://127.0.0.1:11434",
+            Self::CustomOpenAi => "http://127.0.0.1:1234/v1",
             Self::BuiltInLocal => "solar://newtab",
         }
     }
@@ -504,21 +518,132 @@ impl ProviderKind {
         match self {
             Self::BuiltInLocal | Self::Ollama => &[],
             Self::Anthropic => &["ANTHROPIC_API_KEY"],
-            Self::OpenAi => &["OPENAI_API_KEY"],
+            Self::OpenAi => &["OPENAI_API_KEY", "CHATGPT_API_KEY"],
             Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             Self::OpenRouter => &["OPENROUTER_API_KEY"],
             Self::Kimi => &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
             Self::DeepSeek => &["DEEPSEEK_API_KEY"],
             Self::Zai => &["ZAI_API_KEY", "ZHIPU_API_KEY"],
             Self::Qwen => &["QWEN_API_KEY", "DASHSCOPE_API_KEY"],
+            Self::CustomOpenAi => &["OPENAI_COMPAT_API_KEY"],
         }
     }
 
     pub fn has_credentials(&self) -> bool {
-        if matches!(self, Self::BuiltInLocal | Self::Ollama) {
+        if matches!(self, Self::BuiltInLocal | Self::Ollama | Self::CustomOpenAi) {
             return true;
         }
         crate::oauth::resolve_provider_auth(*self).is_some()
+    }
+}
+
+/// User-defined OpenAI-compatible API endpoint (LM Studio, vLLM, Groq, Together,
+/// Fireworks, LiteLLM, Azure OpenAI, local MLX, or any `/v1/chat/completions` server).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomOpenAiEndpoint {
+    pub id: Uuid,
+    pub name: String,
+    pub base_url: String,
+    pub default_model: String,
+    /// Optional literal API key, `$ENV_VAR` / `env:ENV_VAR` reference, or empty for local servers.
+    #[serde(default)]
+    pub api_key: String,
+}
+
+impl CustomOpenAiEndpoint {
+    pub fn new(
+        name: impl Into<String>,
+        base_url: impl Into<String>,
+        default_model: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into().trim().to_owned(),
+            base_url: base_url.into().trim().trim_end_matches('/').to_owned(),
+            default_model: default_model.into().trim().to_owned(),
+            api_key: api_key.into().trim().to_owned(),
+        }
+    }
+
+    /// Resolves the API key: returns `None` if empty (no auth header), resolves `$VAR` / `env:VAR`
+    /// from environment or shell profile, or returns the literal key.
+    pub fn resolve_api_key(&self) -> Option<String> {
+        let raw = self.api_key.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(var) = raw.strip_prefix('$').or_else(|| raw.strip_prefix("env:")) {
+            return crate::oauth::lookup_env_var(var.trim());
+        }
+        Some(raw.to_owned())
+    }
+}
+
+/// Persistent JSON store (`~/Library/Application Support/Solar/custom_endpoints.json`, mode 0600)
+/// for user-defined OpenAI-compatible endpoints.
+#[derive(Debug, Clone)]
+pub struct CustomEndpointStore {
+    path: PathBuf,
+    endpoints: Vec<CustomOpenAiEndpoint>,
+}
+
+impl CustomEndpointStore {
+    pub fn default_path() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Solar")
+            .join("custom_endpoints.json")
+    }
+
+    pub fn load_default() -> Self {
+        Self::load_from(Self::default_path())
+    }
+
+    pub fn load_from(path: PathBuf) -> Self {
+        let endpoints = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<CustomOpenAiEndpoint>>(&raw).ok())
+            .unwrap_or_default();
+        Self { path, endpoints }
+    }
+
+    pub fn endpoints(&self) -> &[CustomOpenAiEndpoint] {
+        &self.endpoints
+    }
+
+    pub fn add(&mut self, endpoint: CustomOpenAiEndpoint) -> CustomOpenAiEndpoint {
+        self.endpoints.push(endpoint.clone());
+        self.persist();
+        endpoint
+    }
+
+    pub fn remove(&mut self, id: Uuid) -> bool {
+        let before = self.endpoints.len();
+        self.endpoints.retain(|e| e.id != id);
+        if self.endpoints.len() != before {
+            self.persist();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn persist(&self) {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.endpoints) {
+            let _ = std::fs::write(&self.path, json);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(0o600),
+                );
+            }
+        }
     }
 }
 
@@ -627,6 +752,8 @@ pub struct AgentRunConfig {
     pub harness: HarnessKind,
     pub provider: ProviderKind,
     pub model: String,
+    #[serde(default)]
+    pub custom_endpoint: Option<CustomOpenAiEndpoint>,
     pub include_active_tab_context: bool,
     pub include_all_tabs: bool,
     pub max_steps: usize,
@@ -649,6 +776,7 @@ impl Default for AgentRunConfig {
             harness: HarnessKind::Freehand,
             provider,
             model: provider.default_model().to_owned(),
+            custom_endpoint: None,
             include_active_tab_context: true,
             include_all_tabs: false,
             max_steps: 12,

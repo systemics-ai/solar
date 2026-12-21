@@ -5,8 +5,8 @@ use uuid::Uuid;
 
 use crate::oauth::resolve_provider_auth;
 use crate::types::{
-    LlmMessage, LlmResponse, MessageRole, ProviderKind, ToolCall, ToolDefinition,
-    enriched_shell_path, resolve_cli_binary,
+    AgentRunConfig, CustomOpenAiEndpoint, LlmMessage, LlmResponse, MessageRole, ProviderKind,
+    ToolCall, ToolDefinition, enriched_shell_path, resolve_cli_binary,
 };
 
 #[async_trait]
@@ -30,9 +30,19 @@ pub fn create_provider(kind: ProviderKind) -> Box<dyn ModelProvider> {
         ProviderKind::Zai => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::Zai)),
         ProviderKind::Qwen => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::Qwen)),
         ProviderKind::Ollama => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::Ollama)),
+        ProviderKind::CustomOpenAi => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::CustomOpenAi)),
         ProviderKind::Gemini => Box::new(GeminiProvider::new()),
         ProviderKind::BuiltInLocal => Box::new(BuiltInLocalProvider),
     }
+}
+
+pub fn create_provider_for_config(config: &AgentRunConfig) -> Box<dyn ModelProvider> {
+    if config.provider == ProviderKind::CustomOpenAi
+        && let Some(ep) = &config.custom_endpoint
+    {
+        return Box::new(OpenAiCompatibleProvider::for_custom_endpoint(ep.clone()));
+    }
+    create_provider(config.provider)
 }
 
 pub struct AnthropicProvider {
@@ -192,22 +202,36 @@ pub struct OpenAiCompatibleProvider {
     provider: ProviderKind,
     base_url: String,
     requires_auth: bool,
+    custom_endpoint: Option<CustomOpenAiEndpoint>,
 }
 
 impl OpenAiCompatibleProvider {
     pub fn for_provider(provider: ProviderKind) -> Self {
         let base_url = match provider {
-            ProviderKind::OpenAi => std::env::var("OPENAI_BASE_URL")
-                .unwrap_or_else(|_| provider.base_url().to_owned()),
-            ProviderKind::Ollama => std::env::var("OLLAMA_BASE_URL")
-                .unwrap_or_else(|_| provider.base_url().to_owned()),
+            ProviderKind::OpenAi => crate::oauth::lookup_env_var("OPENAI_BASE_URL")
+                .unwrap_or_else(|| provider.base_url().to_owned()),
+            ProviderKind::Ollama => crate::oauth::lookup_env_var("OLLAMA_BASE_URL")
+                .unwrap_or_else(|| provider.base_url().to_owned()),
+            ProviderKind::CustomOpenAi => crate::oauth::lookup_env_var("OPENAI_COMPAT_BASE_URL")
+                .unwrap_or_else(|| provider.base_url().to_owned()),
             _ => provider.base_url().to_owned(),
         };
         Self {
             http: reqwest::Client::new(),
             provider,
             base_url,
-            requires_auth: provider != ProviderKind::Ollama,
+            requires_auth: !matches!(provider, ProviderKind::Ollama | ProviderKind::CustomOpenAi),
+            custom_endpoint: None,
+        }
+    }
+
+    pub fn for_custom_endpoint(endpoint: CustomOpenAiEndpoint) -> Self {
+        Self {
+            http: reqwest::Client::new(),
+            provider: ProviderKind::CustomOpenAi,
+            base_url: endpoint.base_url.clone(),
+            requires_auth: false,
+            custom_endpoint: Some(endpoint),
         }
     }
 }
@@ -275,16 +299,22 @@ impl ModelProvider for OpenAiCompatibleProvider {
             })
             .collect();
 
-        let auth = if self.requires_auth {
+        let custom_key = self
+            .custom_endpoint
+            .as_ref()
+            .and_then(CustomOpenAiEndpoint::resolve_api_key);
+        let auth = if custom_key.is_some() {
+            None
+        } else if self.requires_auth {
             Some(resolve_provider_auth(self.provider).ok_or_else(|| {
                 anyhow!(
-                    "{} is not connected. Click OAuth / Key in Solar Agents → Providers or set {}.",
+                    "{} is not connected. Click Sign in / Key in Solar Agents → Providers or set {}.",
                     self.provider.label(),
                     self.provider.env_key_names().join(" / ")
                 )
             })?)
         } else {
-            None
+            resolve_provider_auth(self.provider)
         };
 
         let effective_base = auth
@@ -292,8 +322,11 @@ impl ModelProvider for OpenAiCompatibleProvider {
             .and_then(|a| a.api_base_url.as_deref())
             .unwrap_or(self.base_url.as_str());
         let effective_model = if model.trim().is_empty() {
-            auth.as_ref()
-                .and_then(|a| a.model_override.as_deref())
+            self.custom_endpoint
+                .as_ref()
+                .map(|e| e.default_model.as_str())
+                .filter(|m| !m.is_empty())
+                .or_else(|| auth.as_ref().and_then(|a| a.model_override.as_deref()))
                 .unwrap_or_else(|| self.provider.default_model())
         } else {
             model
@@ -308,28 +341,43 @@ impl ModelProvider for OpenAiCompatibleProvider {
         }
 
         let endpoint = format!("{}/chat/completions", effective_base.trim_end_matches('/'));
-        let mut req = self.http.post(&endpoint).json(&body);
-        if self.provider == ProviderKind::OpenRouter {
-            req = req
-                .header("HTTP-Referer", "https://github.com/systemics-ai/solar")
-                .header("X-Title", "Solar Browser");
-        }
-        if let Some(a) = &auth {
-            if self.provider == ProviderKind::Kimi && a.auth_method == "oauth_device" {
+        let build_req = |payload: &Value| {
+            let mut req = self.http.post(&endpoint).json(payload);
+            if self.provider == ProviderKind::OpenRouter {
                 req = req
-                    .header("User-Agent", "KimiCLI/1.3.0")
-                    .header("X-Msh-Platform", "kimi_cli")
-                    .header("X-Msh-Version", "1.3.0");
+                    .header("HTTP-Referer", "https://github.com/systemics-ai/solar")
+                    .header("X-Title", "Solar Browser");
             }
-            if self.provider == ProviderKind::Qwen && a.auth_method == "oauth_device" {
-                req = req.header("User-Agent", "QwenCode/0.5.0 (Macintosh; arm64)");
+            if let Some(k) = &custom_key {
+                req = req.bearer_auth(k);
+            } else if let Some(a) = &auth {
+                if self.provider == ProviderKind::Kimi && a.auth_method == "oauth_device" {
+                    req = req
+                        .header("User-Agent", "KimiCLI/1.3.0")
+                        .header("X-Msh-Platform", "kimi_cli")
+                        .header("X-Msh-Version", "1.3.0");
+                }
+                if self.provider == ProviderKind::Qwen && a.auth_method == "oauth_device" {
+                    req = req.header("User-Agent", "QwenCode/0.5.0 (Macintosh; arm64)");
+                }
+                req = req.bearer_auth(&a.token);
             }
-            req = req.bearer_auth(&a.token);
-        }
+            req
+        };
 
-        let resp = req.send().await?;
-        let status = resp.status();
-        let data: Value = resp.json().await?;
+        let mut resp = build_req(&body).send().await?;
+        let mut status = resp.status();
+        let mut data: Value = resp.json().await?;
+        // Some local/smaller OpenAI-compatible endpoints reject `tools`; retry cleanly without tools.
+        if !status.is_success() && body.get("tools").is_some() && status.as_u16() == 400 {
+            let err_str = data.to_string().to_lowercase();
+            if err_str.contains("tool") || err_str.contains("function") {
+                body.as_object_mut().map(|m| m.remove("tools"));
+                resp = build_req(&body).send().await?;
+                status = resp.status();
+                data = resp.json().await?;
+            }
+        }
         if !status.is_success() {
             return Err(anyhow!("OpenAI-compatible API error ({status}): {data}"));
         }

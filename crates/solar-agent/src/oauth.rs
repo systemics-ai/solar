@@ -152,6 +152,27 @@ pub fn resolve_provider_auth(provider: ProviderKind) -> Option<ResolvedProviderA
         });
     }
 
+    // Auto-detect existing Codex / ChatGPT OAuth credentials (`~/.codex/auth.json`)
+    if provider == ProviderKind::OpenAi
+        && let Some(home) = dirs::home_dir()
+        && let Ok(raw) = std::fs::read_to_string(home.join(".codex").join("auth.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(tok) = val
+            .get("OPENAI_API_KEY")
+            .or_else(|| val.get("access_token"))
+            .or_else(|| val.get("tokens").and_then(|t| t.get("access_token")))
+            .and_then(|v| v.as_str())
+        && !tok.trim().is_empty()
+    {
+        return Some(ResolvedProviderAuth {
+            token: tok.trim().to_owned(),
+            auth_method: "codex_auth".into(),
+            api_base_url: None,
+            model_override: None,
+            account_label: Some("ChatGPT (~/.codex)".into()),
+        });
+    }
+
     // Auto-detect existing Qwen OAuth credentials written by qwen-code (`~/.qwen/oauth_creds.json`)
     if provider == ProviderKind::Qwen
         && let Some(home) = dirs::home_dir()
@@ -192,7 +213,7 @@ pub fn resolve_provider_auth(provider: ProviderKind) -> Option<ResolvedProviderA
 /// falls back to exported `KEY=VALUE` assignments in the user's shell rc files
 /// (`~/.zshrc`, `~/.zprofile`, `~/.zshenv`, `~/.bash_profile`, `~/.bashrc`, `~/.env`)
 /// so macOS `.app` bundles launched from Finder/Dock still pick up `OPENROUTER_API_KEY` etc.
-fn lookup_env_var(name: &str) -> Option<String> {
+pub(crate) fn lookup_env_var(name: &str) -> Option<String> {
     if let Ok(val) = std::env::var(name)
         && !val.trim().is_empty()
     {
@@ -256,6 +277,48 @@ fn normalize_qwen_resource_url(raw: &str) -> String {
     } else {
         format!("{with_scheme}/v1")
     }
+}
+
+/// Query any OpenAI-compatible `GET <base_url>/models` endpoint and return discovered model IDs.
+pub async fn fetch_openai_compatible_models(
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = http.get(&url).header("Accept", "application/json");
+    if let Some(key) = api_key
+        && !key.trim().is_empty()
+    {
+        req = req.bearer_auth(key.trim());
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach {url}: {e}"))?;
+    let status = resp.status();
+    let data: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid /models response ({status}): {e}"))?;
+    if !status.is_success() {
+        return Err(format!("GET {url} returned {status}: {data}"));
+    }
+    let mut models: Vec<String> = data
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(ToOwned::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort();
+    models.dedup();
+    Ok(models)
 }
 
 /// Generate a RFC 7636 PKCE `(code_verifier, code_challenge_s256)` pair.
