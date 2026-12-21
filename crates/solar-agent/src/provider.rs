@@ -652,11 +652,27 @@ async fn complete_via_oauth_cli(
         }
     }
 
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(["-p", &prompt, "--output-format", "text"]);
+    if cli_name == "claude" {
+        cmd.args([
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--disable-slash-commands",
+            "--setting-sources",
+            "",
+            "--no-session-persistence",
+            "--tools",
+            "",
+        ]);
+    } else if cli_name == "agy" {
+        cmd.arg("--disable-slash-commands");
+    }
+
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(90),
-        tokio::process::Command::new(&bin)
-            .args(["-p", &prompt, "--output-format", "text"])
-            .env("PATH", enriched_shell_path())
+        cmd.env("PATH", enriched_shell_path())
             .env_remove("CLAUDECODE")
             .output(),
     )

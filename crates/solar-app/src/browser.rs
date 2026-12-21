@@ -1,5 +1,5 @@
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
 use gpui::{
@@ -84,6 +84,8 @@ pub struct SolarBrowser {
     find_bar: FindBarController,
     sidebar: AgentSidebarState,
     chat_scroll: ScrollHandle,
+    thinking_tick: u64,
+    run_started_at: Option<Instant>,
     agent_events_tx: mpsc::UnboundedSender<AgentEvent>,
     agent_cancel_tx: Option<watch::Sender<bool>>,
     _pump_task: Task<()>,
@@ -344,19 +346,23 @@ impl SolarBrowser {
                     None
                 };
 
+                let animate_tick = tick % 6 == 0;
                 if next_frame.is_none()
                     && drained_events.is_empty()
                     && drained_downloads.is_empty()
                     && periodic.is_none()
+                    && !animate_tick
                 {
                     continue;
                 }
 
                 let updated = this.update(cx, |this, cx| {
+                    let mut dirty = false;
                     if let Some(frame_opt) = next_frame {
                         if let Some(prev) = std::mem::replace(&mut this.current_frame, frame_opt) {
                             cx.drop_image(prev, None);
                         }
+                        dirty = true;
                     }
                     if let Some((tabs, active, status)) = periodic {
                         let prev_url = this.current_active_tab().map(|t| t.url.clone());
@@ -377,14 +383,27 @@ impl SolarBrowser {
                             this.omnibox
                                 .update(cx, |input, cx| input.set_text(display_url, cx));
                         }
+                        dirty = true;
                     }
-                    for ev in drained_events {
-                        this.apply_agent_event(ev);
+                    if !drained_events.is_empty() {
+                        for ev in drained_events {
+                            this.apply_agent_event(ev);
+                        }
+                        dirty = true;
                     }
-                    for dl in drained_downloads {
-                        this.downloads.apply_event(dl);
+                    if !drained_downloads.is_empty() {
+                        for dl in drained_downloads {
+                            this.downloads.apply_event(dl);
+                        }
+                        dirty = true;
                     }
-                    cx.notify();
+                    if animate_tick && this.sidebar.running {
+                        this.thinking_tick = this.thinking_tick.wrapping_add(1);
+                        dirty = true;
+                    }
+                    if dirty {
+                        cx.notify();
+                    }
                 });
 
                 if updated.is_err() {
@@ -421,6 +440,8 @@ impl SolarBrowser {
             find_bar: FindBarController::default(),
             sidebar: AgentSidebarState::default(),
             chat_scroll: ScrollHandle::new(),
+            thinking_tick: 0,
+            run_started_at: None,
             agent_events_tx,
             agent_cancel_tx: None,
             _pump_task: pump_task,
@@ -526,7 +547,9 @@ impl SolarBrowser {
             AgentEvent::Finished { meter } => {
                 self.sidebar.active_mut().meter = meter;
                 self.sidebar.running = false;
+                self.run_started_at = None;
                 self.agent_cancel_tx = None;
+                self.chat_scroll.scroll_to_bottom();
             }
             AgentEvent::Error(err) => {
                 self.sidebar.active_mut().items.push(ThreadItem::Notice {
@@ -534,6 +557,7 @@ impl SolarBrowser {
                     is_error: true,
                 });
                 self.sidebar.running = false;
+                self.run_started_at = None;
                 self.agent_cancel_tx = None;
                 self.chat_scroll.scroll_to_bottom();
             }
@@ -758,6 +782,8 @@ impl SolarBrowser {
         self.sidebar.providers_open = false;
         self.sidebar.settings_open = false;
         self.sidebar.running = true;
+        self.thinking_tick = 0;
+        self.run_started_at = Some(Instant::now());
         self.sidebar.active_mut().items.push(ThreadItem::User {
             text: prompt.clone(),
             timestamp: Utc::now(),
@@ -781,6 +807,7 @@ impl SolarBrowser {
             let _ = tx.send(true);
         }
         self.sidebar.running = false;
+        self.run_started_at = None;
         cx.notify();
     }
 
@@ -4116,25 +4143,67 @@ impl SolarBrowser {
                                 .into_any_element(),
                         }))
                         .when(waiting_for_reply, |el| {
+                            let phase = (self.thinking_tick % 6) as usize;
+                            let elapsed_secs = self
+                                .run_started_at
+                                .map(|s| s.elapsed().as_secs_f32())
+                                .unwrap_or(0.0);
+                            let dot_alphas = [
+                                if phase == 0 || phase == 1 { 1.0 } else { 0.28 },
+                                if phase == 2 || phase == 3 { 1.0 } else { 0.28 },
+                                if phase == 4 || phase == 5 { 1.0 } else { 0.28 },
+                            ];
+                            let dot_sizes = [
+                                if phase == 0 || phase == 1 { 6.5 } else { 5.0 },
+                                if phase == 2 || phase == 3 { 6.5 } else { 5.0 },
+                                if phase == 4 || phase == 5 { 6.5 } else { 5.0 },
+                            ];
                             el.child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(7.0))
-                                    .mr(px(48.0))
+                                    .justify_between()
+                                    .mr(px(32.0))
                                     .px(px(13.0))
                                     .py(px(10.0))
                                     .rounded(theme.radius_lg())
                                     .bg(theme.card_bg)
                                     .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .child(icon_element(ICON_AGENT, theme.accent, 12.0))
+                                    .border_color(theme.border)
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .children((0..3).map(|i| {
+                                                        let mut c = theme.accent;
+                                                        c.a = dot_alphas[i];
+                                                        div()
+                                                            .size(px(dot_sizes[i]))
+                                                            .rounded_full()
+                                                            .bg(c)
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .child(format!("{} is thinking", speaker_label)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
                                             .text_color(theme.text_muted)
-                                            .child(format!("{} is thinking…", speaker_label)),
+                                            .child(format!("{elapsed_secs:.1}s")),
                                     ),
                             )
                         })

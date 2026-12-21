@@ -27,17 +27,41 @@ impl ExternalCliHarness {
         tx: mpsc::UnboundedSender<AgentEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<()> {
-        let (args_template, stream_claude_json) = match cli {
-            ExternalCliKind::ClaudeCode => (
-                "-p {prompt} --output-format stream-json --verbose --include-partial-messages",
-                true,
-            ),
-            ExternalCliKind::Antigravity => ("-p {prompt} --output-format text", false),
-            ExternalCliKind::Codex => ("exec {prompt}", false),
-            ExternalCliKind::GeminiCli => ("-p {prompt}", false),
-        };
+        let (args_template, stream_claude_json, fast_extra_args): (&str, bool, Vec<String>) =
+            match cli {
+                ExternalCliKind::ClaudeCode => (
+                    "-p {prompt} --output-format stream-json --verbose --include-partial-messages",
+                    true,
+                    vec![
+                        "--strict-mcp-config".into(),
+                        "--mcp-config".into(),
+                        r#"{"mcpServers":{}}"#.into(),
+                        "--disable-slash-commands".into(),
+                        "--setting-sources".into(),
+                        String::new(),
+                        "--no-session-persistence".into(),
+                    ],
+                ),
+                ExternalCliKind::Antigravity => (
+                    "-p {prompt} --output-format text",
+                    false,
+                    vec!["--disable-slash-commands".into()],
+                ),
+                ExternalCliKind::Codex => ("exec {prompt}", false, vec![]),
+                ExternalCliKind::GeminiCli => ("-p {prompt}", false, vec![]),
+            };
         let spec = CustomCliAgent::new(cli.label(), cli.binary(), args_template);
-        Self::run_internal(spec, stream_claude_json, prompt, config, engine, tx, cancel_rx).await
+        Self::run_internal(
+            spec,
+            stream_claude_json,
+            fast_extra_args,
+            prompt,
+            config,
+            engine,
+            tx,
+            cancel_rx,
+        )
+        .await
     }
 
     pub async fn run_custom(
@@ -48,12 +72,14 @@ impl ExternalCliHarness {
         tx: mpsc::UnboundedSender<AgentEvent>,
         cancel_rx: watch::Receiver<bool>,
     ) -> Result<()> {
-        Self::run_internal(spec, false, prompt, config, engine, tx, cancel_rx).await
+        Self::run_internal(spec, false, vec![], prompt, config, engine, tx, cancel_rx).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_internal(
         spec: CustomCliAgent,
         stream_claude_json: bool,
+        extra_args: Vec<String>,
         prompt: String,
         config: AgentRunConfig,
         engine: BrowserEngine,
@@ -102,7 +128,8 @@ impl ExternalCliHarness {
             "{prompt}\n\n[Solar Browser Context File: {context_file_str} | SOLAR_CDP_URL: {cdp_ws}]{page_snippet}"
         );
 
-        let args = spec.build_args(&enriched_prompt, &active_url, &cdp_ws, &context_file_str);
+        let mut args = spec.build_args(&enriched_prompt, &active_url, &cdp_ws, &context_file_str);
+        args.extend(extra_args);
 
         let mut cmd = Command::new(&bin_path);
         cmd.args(&args)
