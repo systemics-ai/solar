@@ -1,0 +1,11 @@
+{
+  "name": "solar-browser",
+  "version": "0.1.0",
+  "description": "Control Solar Browser and run fast deterministic UI tests via native CDP MCP tools.",
+  "author": {
+    "name": "Systemics AI"
+  },
+  "repository": "https://github.com/systemics-ai/solar",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills"
+}

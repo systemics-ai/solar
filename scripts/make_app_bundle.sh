@@ -14,10 +14,10 @@ if [ -d "$HOME/.rustup/toolchains/nightly-aarch64-apple-darwin/bin" ]; then
 fi
 
 if [ "$PROFILE" = "release" ]; then
-  cargo build --release --bin solar --manifest-path "$ROOT/Cargo.toml"
+  cargo build --release --bin solar --bin solar-mcp --manifest-path "$ROOT/Cargo.toml"
   BIN_DIR="$ROOT/target/release"
 else
-  cargo build --bin solar --manifest-path "$ROOT/Cargo.toml"
+  cargo build --bin solar --bin solar-mcp --manifest-path "$ROOT/Cargo.toml"
   BIN_DIR="$ROOT/target/debug"
 fi
 
@@ -28,9 +28,10 @@ VERSION="${VERSION:-0.1.0}"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN_DIR/solar" "$APP/Contents/MacOS/solar"
-chmod +x "$APP/Contents/MacOS/solar"
+cp "$BIN_DIR/solar-mcp" "$APP/Contents/MacOS/solar-mcp"
+chmod +x "$APP/Contents/MacOS/solar" "$APP/Contents/MacOS/solar-mcp"
 if [ "$PROFILE" = "release" ]; then
-  strip -x "$APP/Contents/MacOS/solar" 2>/dev/null || true
+  strip -x "$APP/Contents/MacOS/solar" "$APP/Contents/MacOS/solar-mcp" 2>/dev/null || true
 fi
 
 cp "$ROOT/crates/solar-app/Info.plist" "$APP/Contents/Info.plist"

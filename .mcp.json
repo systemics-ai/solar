@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "solar": {
+      "command": "/Applications/Solar.app/Contents/MacOS/solar-mcp",
+      "args": ["serve"]
+    }
+  }
+}

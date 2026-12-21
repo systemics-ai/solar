@@ -1,0 +1,1196 @@
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use solar_cdp::{CdpClient, KeyEventType, MouseButtonKind, MouseEventType};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const SERVER_NAME: &str = "solar-mcp";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RuntimeDiscovery {
+    cdp_ws_url: Option<String>,
+    cdp_http_url: Option<String>,
+    debug_port: Option<u16>,
+    host_pid: Option<u32>,
+    app_pid: Option<u32>,
+    browser_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PageTab {
+    id: String,
+    title: String,
+    url: String,
+    #[serde(rename = "type")]
+    target_type: String,
+}
+
+#[derive(Clone)]
+struct SolarBridge {
+    cdp_ws_url: String,
+    cdp_http_url: String,
+    client: CdpClient,
+    active_target_id: Option<String>,
+    active_session_id: Option<String>,
+}
+
+impl SolarBridge {
+    async fn discover_endpoints() -> Result<(String, String)> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?;
+
+        // 1. Explicit SOLAR_CDP_URL env var
+        if let Ok(ws) = std::env::var("SOLAR_CDP_URL")
+            && !ws.trim().is_empty()
+        {
+            let http_url = ws_to_http_base(&ws).unwrap_or_else(|| "http://127.0.0.1:9222".into());
+            return Ok((ws.trim().to_owned(), http_url));
+        }
+
+        // 2. Solar runtime.json discovery file
+        let runtime_path = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Solar")
+            .join("runtime.json");
+        if let Ok(raw) = std::fs::read_to_string(&runtime_path)
+            && let Ok(disc) = serde_json::from_str::<RuntimeDiscovery>(&raw)
+            && let Some(http_url) = disc.cdp_http_url
+            && let Ok(ver) = http.get(format!("{http_url}/json/version")).send().await
+            && ver.status().is_success()
+            && let Ok(v) = ver.json::<Value>().await
+            && let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str)
+        {
+            return Ok((ws.to_owned(), http_url));
+        }
+
+        // 3. Fallback: inspect running Solar Chromium host process for --remote-debugging-port
+        if let Some(port) = detect_solar_debug_port_from_ps() {
+            let http_url = format!("http://127.0.0.1:{port}");
+            if let Ok(ver) = http.get(format!("{http_url}/json/version")).send().await
+                && ver.status().is_success()
+                && let Ok(v) = ver.json::<Value>().await
+                && let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str)
+            {
+                return Ok((ws.to_owned(), http_url));
+            }
+        }
+
+        Err(anyhow!(
+            "Solar Browser is not running (no live CDP endpoint found in SOLAR_CDP_URL, ~/Library/Application Support/Solar/runtime.json, or active Solar Chrome host). Launch Solar.app first."
+        ))
+    }
+
+    async fn connect() -> Result<Self> {
+        let (ws_url, http_url) = Self::discover_endpoints().await?;
+        let client = CdpClient::connect(&ws_url).await?;
+        Ok(Self {
+            cdp_ws_url: ws_url,
+            cdp_http_url: http_url,
+            client,
+            active_target_id: None,
+            active_session_id: None,
+        })
+    }
+
+    async fn list_tabs(&self) -> Result<Vec<PageTab>> {
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let tabs: Vec<PageTab> = http
+            .get(format!("{}/json/list", self.cdp_http_url))
+            .send()
+            .await?
+            .json()
+            .await?;
+        Ok(tabs
+            .into_iter()
+            .filter(|t| t.target_type == "page" && !t.url.starts_with("devtools://"))
+            .collect())
+    }
+
+    async fn ensure_session(&mut self, requested_target: Option<&str>) -> Result<(String, String)> {
+        if let Some(tid) = requested_target {
+            if self.active_target_id.as_deref() == Some(tid)
+                && let Some(sid) = self.active_session_id.clone()
+            {
+                return Ok((tid.to_owned(), sid));
+            }
+            let sid = self.client.attach_to_target(tid).await?;
+            let _ = self.client.page_enable(&sid).await;
+            self.active_target_id = Some(tid.to_owned());
+            self.active_session_id = Some(sid.clone());
+            return Ok((tid.to_owned(), sid));
+        }
+
+        let tabs = self.list_tabs().await?;
+        if let (Some(cur_tid), Some(cur_sid)) = (&self.active_target_id, &self.active_session_id)
+            && tabs.iter().any(|t| &t.id == cur_tid)
+        {
+            return Ok((cur_tid.clone(), cur_sid.clone()));
+        }
+
+        // Prefer the first non-about:blank page tab, else first page tab, else open a fresh tab
+        let chosen_id = if let Some(tab) = tabs
+            .iter()
+            .find(|t| !t.url.is_empty() && t.url != "about:blank")
+            .or_else(|| tabs.first())
+        {
+            tab.id.clone()
+        } else {
+            self.client.create_target("about:blank").await?
+        };
+
+        let sid = self.client.attach_to_target(&chosen_id).await?;
+        let _ = self.client.page_enable(&sid).await;
+        self.active_target_id = Some(chosen_id.clone());
+        self.active_session_id = Some(sid.clone());
+        Ok((chosen_id, sid))
+    }
+
+    async fn wait_document_ready(&self, sid: &str, timeout_ms: u64) {
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        while Instant::now() < deadline {
+            if let Ok(v) = self
+                .client
+                .runtime_evaluate(sid, "document.readyState")
+                .await
+                && matches!(v.as_str(), Some("interactive" | "complete"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+
+    async fn open_tab(&mut self, url: &str) -> Result<Value> {
+        let started = Instant::now();
+        let tid = self.client.create_target("about:blank").await?;
+        let sid = self.client.attach_to_target(&tid).await?;
+        let _ = self.client.page_enable(&sid).await;
+        let _ = self.client.activate_target(&tid).await;
+        self.active_target_id = Some(tid.clone());
+        self.active_session_id = Some(sid.clone());
+        if !url.is_empty() && url != "about:blank" {
+            self.client.page_navigate(&sid, url).await?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            self.wait_document_ready(&sid, 8000).await;
+        }
+        let info = self.page_meta(&sid).await?;
+        Ok(json!({
+            "target_id": tid,
+            "url": info["url"],
+            "title": info["title"],
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+    }
+
+    async fn navigate(&mut self, url: &str, target_id: Option<&str>) -> Result<Value> {
+        let started = Instant::now();
+        let (tid, sid) = self.ensure_session(target_id).await?;
+        self.client.page_navigate(&sid, url).await?;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        self.wait_document_ready(&sid, 8000).await;
+        let info = self.page_meta(&sid).await?;
+        Ok(json!({
+            "target_id": tid,
+            "url": info["url"],
+            "title": info["title"],
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+    }
+
+    async fn page_meta(&self, sid: &str) -> Result<Value> {
+        Ok(self
+            .client
+            .runtime_evaluate(
+                sid,
+                "({ url: location.href, title: document.title, readyState: document.readyState })",
+            )
+            .await?)
+    }
+
+    async fn snapshot(&mut self, target_id: Option<&str>, max_elements: usize) -> Result<Value> {
+        let started = Instant::now();
+        let (tid, sid) = self.ensure_session(target_id).await?;
+        let script = format!(
+            r#"(() => {{
+                const isVisible = (el) => {{
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 2 || r.height < 2) return false;
+                    const s = getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0;
+                }};
+                const cssPath = (el) => {{
+                    if (el.id) return '#' + CSS.escape(el.id);
+                    const tag = el.tagName.toLowerCase();
+                    if (el.getAttribute('data-testid')) return tag + '[data-testid="' + el.getAttribute('data-testid') + '"]';
+                    if (el.getAttribute('name')) return tag + '[name="' + el.getAttribute('name') + '"]';
+                    if (el.getAttribute('aria-label')) return tag + '[aria-label="' + el.getAttribute('aria-label').replace(/"/g, '\\"') + '"]';
+                    let cur = el, parts = [];
+                    while (cur && cur.nodeType === 1 && parts.length < 4) {{
+                        let p = cur.tagName.toLowerCase();
+                        const sibs = cur.parentElement ? Array.from(cur.parentElement.children).filter(c => c.tagName === cur.tagName) : [];
+                        if (sibs.length > 1) p += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
+                        parts.unshift(p);
+                        if (cur.parentElement && cur.parentElement.id) {{ parts.unshift('#' + CSS.escape(cur.parentElement.id)); break; }}
+                        cur = cur.parentElement;
+                    }}
+                    return parts.join(' > ');
+                }};
+                const nodes = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[contenteditable="true"]'))
+                    .filter(isVisible)
+                    .slice(0, {max_elements})
+                    .map((el, i) => {{
+                        const r = el.getBoundingClientRect();
+                        return {{
+                            index: i + 1,
+                            tag: el.tagName.toLowerCase(),
+                            type: el.getAttribute('type') || undefined,
+                            role: el.getAttribute('role') || undefined,
+                            text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').trim().replace(/\s+/g, ' ').slice(0, 90),
+                            value: (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') ? String(el.value || '').slice(0, 120) : undefined,
+                            selector: cssPath(el),
+                            x: Math.round(r.left + r.width / 2),
+                            y: Math.round(r.top + r.height / 2)
+                        }};
+                    }});
+                const headings = Array.from(document.querySelectorAll('h1,h2,h3'))
+                    .filter(isVisible)
+                    .slice(0, 12)
+                    .map(h => h.innerText.trim().slice(0, 100));
+                const text = (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 3500);
+                return {{
+                    url: location.href,
+                    title: document.title,
+                    headings,
+                    interactive_count: nodes.length,
+                    interactive: nodes,
+                    text_excerpt: text
+                }};
+            }})()"#
+        );
+        let mut val = self.client.runtime_evaluate(&sid, &script).await?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("target_id".into(), json!(tid));
+            obj.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
+        }
+        Ok(val)
+    }
+
+    async fn click(
+        &mut self,
+        selector: Option<&str>,
+        text: Option<&str>,
+        coords: Option<(f64, f64)>,
+        target_id: Option<&str>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let (_, sid) = self.ensure_session(target_id).await?;
+        let (x, y, matched) = if let Some((cx, cy)) = coords {
+            (cx, cy, format!("coords({cx},{cy})"))
+        } else if let Some(sel) = selector {
+            let sel_json = serde_json::to_string(sel)?;
+            let js = format!(
+                r#"(() => {{
+                    const el = document.querySelector({sel_json});
+                    if (!el) return {{ ok: false }};
+                    el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                    const r = el.getBoundingClientRect();
+                    return {{ ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 60) }};
+                }})()"#
+            );
+            let res = self.client.runtime_evaluate(&sid, &js).await?;
+            if !res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(anyhow!("Selector not found: {sel}"));
+            }
+            (
+                res["x"].as_f64().unwrap_or(0.0),
+                res["y"].as_f64().unwrap_or(0.0),
+                res["label"].as_str().unwrap_or(sel).to_owned(),
+            )
+        } else if let Some(needle) = text {
+            let needle_json = serde_json::to_string(needle)?;
+            let js = format!(
+                r#"(() => {{
+                    const q = ({needle_json}).toLowerCase();
+                    const els = Array.from(document.querySelectorAll('a,button,[role="button"],[role="link"],input[type="submit"],label,span,div'));
+                    const match = els.find(el => {{
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 2 || r.height < 2) return false;
+                        const t = (el.innerText || el.getAttribute('aria-label') || el.value || '').trim().toLowerCase();
+                        return t === q || (t.includes(q) && t.length < q.length + 60);
+                    }});
+                    if (!match) return {{ ok: false }};
+                    match.scrollIntoView({{ block: 'center', inline: 'center' }});
+                    const r = match.getBoundingClientRect();
+                    return {{ ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: (match.innerText || match.tagName).trim().slice(0, 60) }};
+                }})()"#
+            );
+            let res = self.client.runtime_evaluate(&sid, &js).await?;
+            if !res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                return Err(anyhow!("No clickable element matched text: {needle}"));
+            }
+            (
+                res["x"].as_f64().unwrap_or(0.0),
+                res["y"].as_f64().unwrap_or(0.0),
+                res["label"].as_str().unwrap_or(needle).to_owned(),
+            )
+        } else {
+            return Err(anyhow!("Provide one of `selector`, `text`, or `x`/`y`"));
+        };
+
+        self.client
+            .input_mouse_event(&sid, MouseEventType::MouseMoved, x, y, MouseButtonKind::None, 0)
+            .await?;
+        self.client
+            .input_mouse_event(&sid, MouseEventType::MousePressed, x, y, MouseButtonKind::Left, 1)
+            .await?;
+        self.client
+            .input_mouse_event(&sid, MouseEventType::MouseReleased, x, y, MouseButtonKind::Left, 1)
+            .await?;
+
+        Ok(json!({
+            "clicked": matched,
+            "x": x,
+            "y": y,
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+    }
+
+    async fn type_text(
+        &mut self,
+        text: &str,
+        selector: Option<&str>,
+        clear: bool,
+        submit: bool,
+        target_id: Option<&str>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let (_, sid) = self.ensure_session(target_id).await?;
+        if let Some(sel) = selector {
+            let sel_json = serde_json::to_string(sel)?;
+            let js = format!(
+                r#"(() => {{
+                    const el = document.querySelector({sel_json});
+                    if (!el) return false;
+                    el.scrollIntoView({{ block: 'center' }});
+                    el.focus();
+                    return true;
+                }})()"#
+            );
+            let ok = self
+                .client
+                .runtime_evaluate(&sid, &js)
+                .await?
+                .as_bool()
+                .unwrap_or(false);
+            if !ok {
+                return Err(anyhow!("Input selector not found: {sel}"));
+            }
+        }
+        if clear {
+            self.client
+                .input_key_event_with_commands(&sid, KeyEventType::KeyDown, "a", None, 4, &["selectAll"])
+                .await?;
+            self.client
+                .input_key_event_with_commands(
+                    &sid,
+                    KeyEventType::KeyDown,
+                    "Backspace",
+                    None,
+                    0,
+                    &["deleteBackward"],
+                )
+                .await?;
+        }
+        if !text.is_empty() {
+            self.client.input_insert_text(&sid, text).await?;
+        }
+        if submit {
+            self.client
+                .input_key_event(&sid, KeyEventType::KeyDown, "Enter", Some("\r"), 0)
+                .await?;
+            self.client
+                .input_key_event(&sid, KeyEventType::KeyUp, "Enter", None, 0)
+                .await?;
+        }
+        Ok(json!({
+            "typed_chars": text.chars().count(),
+            "cleared": clear,
+            "submitted": submit,
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+    }
+
+    async fn press_key(
+        &mut self,
+        key: &str,
+        modifiers: i32,
+        target_id: Option<&str>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let (_, sid) = self.ensure_session(target_id).await?;
+        let commands: Vec<&str> = match key {
+            "Backspace" => vec!["deleteBackward"],
+            "Delete" => vec!["deleteForward"],
+            _ => vec![],
+        };
+        let text = if key == "Enter" {
+            Some("\r")
+        } else if key == " " {
+            Some(" ")
+        } else {
+            None
+        };
+        self.client
+            .input_key_event_with_commands(&sid, KeyEventType::KeyDown, key, text, modifiers, &commands)
+            .await?;
+        self.client
+            .input_key_event_with_commands(&sid, KeyEventType::KeyUp, key, None, modifiers, &[])
+            .await?;
+        Ok(json!({
+            "key": key,
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+    }
+
+    async fn eval_js(&mut self, expression: &str, target_id: Option<&str>) -> Result<Value> {
+        let started = Instant::now();
+        let (_, sid) = self.ensure_session(target_id).await?;
+        let value = self.client.runtime_evaluate(&sid, expression).await?;
+        Ok(json!({
+            "value": value,
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+    }
+
+    async fn screenshot(
+        &mut self,
+        save_path: Option<&str>,
+        target_id: Option<&str>,
+    ) -> Result<(Vec<u8>, u64)> {
+        let started = Instant::now();
+        let (_, sid) = self.ensure_session(target_id).await?;
+        let png = self.client.page_capture_screenshot_png(&sid).await?;
+        if let Some(p) = save_path {
+            let path = PathBuf::from(p);
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(&path, &png)?;
+        }
+        Ok((png, started.elapsed().as_millis() as u64))
+    }
+
+    async fn wait_for(
+        &mut self,
+        selector: Option<&str>,
+        text: Option<&str>,
+        url_contains: Option<&str>,
+        timeout_ms: u64,
+        target_id: Option<&str>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let (_, sid) = self.ensure_session(target_id).await?;
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let sel_json = serde_json::to_string(&selector)?;
+        let text_json = serde_json::to_string(&text)?;
+        let url_json = serde_json::to_string(&url_contains)?;
+        let js = format!(
+            r#"(() => {{
+                const sel = {sel_json};
+                const txt = {text_json};
+                const urlSub = {url_json};
+                if (urlSub && !location.href.includes(urlSub)) return false;
+                if (sel) {{
+                    const el = document.querySelector(sel);
+                    if (!el) return false;
+                    const r = el.getBoundingClientRect();
+                    if (r.width === 0 && r.height === 0) return false;
+                }}
+                if (txt && !(document.body?.innerText || '').includes(txt)) return false;
+                return true;
+            }})()"#
+        );
+        while Instant::now() < deadline {
+            if let Ok(v) = self.client.runtime_evaluate(&sid, &js).await
+                && v.as_bool().unwrap_or(false)
+            {
+                return Ok(json!({
+                    "matched": true,
+                    "elapsed_ms": started.elapsed().as_millis() as u64
+                }));
+            }
+            tokio::time::sleep(Duration::from_millis(75)).await;
+        }
+        Err(anyhow!(
+            "Timed out after {timeout_ms}ms waiting for selector={selector:?} text={text:?} url_contains={url_contains:?}"
+        ))
+    }
+
+    async fn assert_ui(&mut self, args: &Value, target_id: Option<&str>) -> Result<Value> {
+        let started = Instant::now();
+        let (_, sid) = self.ensure_session(target_id).await?;
+        let spec_json = serde_json::to_string(args)?;
+        let js = format!(
+            r#"(() => {{
+                const spec = {spec_json};
+                const checks = [];
+                const body = document.body?.innerText || '';
+                if (spec.url_contains) {{
+                    const ok = location.href.includes(spec.url_contains);
+                    checks.push({{ check: 'url_contains', expected: spec.url_contains, actual: location.href, passed: ok }});
+                }}
+                if (spec.title_contains) {{
+                    const ok = document.title.includes(spec.title_contains);
+                    checks.push({{ check: 'title_contains', expected: spec.title_contains, actual: document.title, passed: ok }});
+                }}
+                for (const txt of (spec.text_visible || [])) {{
+                    checks.push({{ check: 'text_visible', expected: txt, passed: body.includes(txt) }});
+                }}
+                for (const txt of (spec.text_not_visible || [])) {{
+                    checks.push({{ check: 'text_not_visible', expected: txt, passed: !body.includes(txt) }});
+                }}
+                for (const sel of (spec.selectors_exist || [])) {{
+                    const el = document.querySelector(sel);
+                    checks.push({{ check: 'selector_exists', selector: sel, passed: !!el }});
+                }}
+                for (const [sel, expectedVal] of Object.entries(spec.input_values || {{}})) {{
+                    const el = document.querySelector(sel);
+                    const actual = el ? String(el.value ?? el.innerText ?? '') : null;
+                    checks.push({{ check: 'input_value', selector: sel, expected: expectedVal, actual, passed: actual === expectedVal }});
+                }}
+                const passed = checks.every(c => c.passed);
+                return {{ passed, total: checks.length, failed: checks.filter(c => !c.passed).length, checks }};
+            }})()"#
+        );
+        let mut res = self.client.runtime_evaluate(&sid, &js).await?;
+        if let Some(obj) = res.as_object_mut() {
+            obj.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
+        }
+        Ok(res)
+    }
+}
+
+fn ws_to_http_base(ws_url: &str) -> Option<String> {
+    let parsed = reqwest::Url::parse(ws_url).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port()?;
+    Some(format!("http://{host}:{port}"))
+}
+
+fn detect_solar_debug_port_from_ps() -> Option<u16> {
+    let out = Command::new("ps").args(["-axo", "command="]).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        if line.contains("Solar/Profiles") && line.contains("--remote-debugging-port=") {
+            for tok in line.split_whitespace() {
+                if let Some(port_str) = tok.strip_prefix("--remote-debugging-port=")
+                    && let Ok(port) = port_str.parse::<u16>()
+                {
+                    return Some(port);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn mcp_tools_manifest() -> Value {
+    json!([
+        {
+            "name": "solar_status",
+            "description": "Check running Solar Browser status, CDP endpoint, and open tabs.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "solar_list_tabs",
+            "description": "List all open page tabs in Solar Browser with target_id, title, and URL.",
+            "inputSchema": { "type": "object", "properties": {} }
+        },
+        {
+            "name": "solar_open_tab",
+            "description": "Open a new tab in Solar Browser and navigate to a URL.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "url": { "type": "string", "description": "URL to open" } },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "solar_navigate",
+            "description": "Navigate the active (or specified) Solar tab to a URL and wait for document load.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string" },
+                    "target_id": { "type": "string" }
+                },
+                "required": ["url"]
+            }
+        },
+        {
+            "name": "solar_snapshot",
+            "description": "Fast structured UI snapshot: URL, title, headings, visible text excerpt, and numbered interactive DOM elements with CSS selectors and (x, y) coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_id": { "type": "string" },
+                    "max_elements": { "type": "integer", "default": 60 }
+                }
+            }
+        },
+        {
+            "name": "solar_click",
+            "description": "Click a UI element in Solar by CSS selector, visible text label, or (x, y) coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "target_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "solar_type",
+            "description": "Focus an input (optional selector), optionally clear existing value, type text, and optionally submit with Enter.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "selector": { "type": "string" },
+                    "clear": { "type": "boolean", "default": false },
+                    "submit": { "type": "boolean", "default": false },
+                    "target_id": { "type": "string" }
+                },
+                "required": ["text"]
+            }
+        },
+        {
+            "name": "solar_press_key",
+            "description": "Send a keyboard key press (Backspace, Delete, Enter, Tab, Escape, ArrowDown, etc.) to Solar.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "modifiers": { "type": "integer", "default": 0 },
+                    "target_id": { "type": "string" }
+                },
+                "required": ["key"]
+            }
+        },
+        {
+            "name": "solar_eval",
+            "description": "Evaluate JavaScript in the active Solar tab and return the JSON result.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "expression": { "type": "string" },
+                    "target_id": { "type": "string" }
+                },
+                "required": ["expression"]
+            }
+        },
+        {
+            "name": "solar_screenshot",
+            "description": "Capture a PNG screenshot of the active Solar tab (returns image block and optionally saves to path).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "target_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "solar_wait_for",
+            "description": "Wait deterministically for a CSS selector, visible text, or URL substring.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "text": { "type": "string" },
+                    "url_contains": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "default": 5000 },
+                    "target_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "solar_assert_ui",
+            "description": "Run fast batch UI test assertions in one round-trip: url_contains, title_contains, text_visible, text_not_visible, selectors_exist, input_values.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url_contains": { "type": "string" },
+                    "title_contains": { "type": "string" },
+                    "text_visible": { "type": "array", "items": { "type": "string" } },
+                    "text_not_visible": { "type": "array", "items": { "type": "string" } },
+                    "selectors_exist": { "type": "array", "items": { "type": "string" } },
+                    "input_values": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "target_id": { "type": "string" }
+                }
+            }
+        }
+    ])
+}
+
+async fn execute_tool(
+    bridge: &mut Option<SolarBridge>,
+    name: &str,
+    args: &Value,
+) -> Result<Value> {
+    if bridge.is_none() {
+        *bridge = Some(SolarBridge::connect().await?);
+    }
+    let b = bridge.as_mut().unwrap();
+    let tid = args.get("target_id").and_then(Value::as_str);
+
+    match name {
+        "solar_status" => {
+            let tabs = b.list_tabs().await?;
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&json!({
+                        "connected": true,
+                        "cdp_ws_url": b.cdp_ws_url,
+                        "cdp_http_url": b.cdp_http_url,
+                        "tab_count": tabs.len(),
+                        "tabs": tabs
+                    }))?
+                }]
+            }))
+        }
+        "solar_list_tabs" => {
+            let tabs = b.list_tabs().await?;
+            Ok(text_content(&json!({ "tabs": tabs })))
+        }
+        "solar_open_tab" => {
+            let url = args.get("url").and_then(Value::as_str).unwrap_or("about:blank");
+            Ok(text_content(&b.open_tab(url).await?))
+        }
+        "solar_navigate" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required `url`"))?;
+            Ok(text_content(&b.navigate(url, tid).await?))
+        }
+        "solar_snapshot" => {
+            let max_el = args
+                .get("max_elements")
+                .and_then(Value::as_u64)
+                .unwrap_or(60)
+                .min(200) as usize;
+            Ok(text_content(&b.snapshot(tid, max_el).await?))
+        }
+        "solar_click" => {
+            let selector = args.get("selector").and_then(Value::as_str);
+            let text = args.get("text").and_then(Value::as_str);
+            let coords = match (args.get("x").and_then(Value::as_f64), args.get("y").and_then(Value::as_f64)) {
+                (Some(x), Some(y)) => Some((x, y)),
+                _ => None,
+            };
+            Ok(text_content(&b.click(selector, text, coords, tid).await?))
+        }
+        "solar_type" => {
+            let text = args
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required `text`"))?;
+            let selector = args.get("selector").and_then(Value::as_str);
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
+            let submit = args.get("submit").and_then(Value::as_bool).unwrap_or(false);
+            Ok(text_content(&b.type_text(text, selector, clear, submit, tid).await?))
+        }
+        "solar_press_key" => {
+            let key = args
+                .get("key")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required `key`"))?;
+            let mods = args.get("modifiers").and_then(Value::as_i64).unwrap_or(0) as i32;
+            Ok(text_content(&b.press_key(key, mods, tid).await?))
+        }
+        "solar_eval" => {
+            let expr = args
+                .get("expression")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required `expression`"))?;
+            Ok(text_content(&b.eval_js(expr, tid).await?))
+        }
+        "solar_screenshot" => {
+            let save_path = args.get("path").and_then(Value::as_str);
+            let (png, elapsed_ms) = b.screenshot(save_path, tid).await?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+            Ok(json!({
+                "content": [
+                    {
+                        "type": "text",
+                        "text": serde_json::to_string(&json!({
+                            "bytes": png.len(),
+                            "path": save_path,
+                            "elapsed_ms": elapsed_ms
+                        }))?
+                    },
+                    {
+                        "type": "image",
+                        "data": b64,
+                        "mimeType": "image/png"
+                    }
+                ]
+            }))
+        }
+        "solar_wait_for" => {
+            let selector = args.get("selector").and_then(Value::as_str);
+            let text = args.get("text").and_then(Value::as_str);
+            let url_contains = args.get("url_contains").and_then(Value::as_str);
+            let timeout_ms = args.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000);
+            Ok(text_content(
+                &b.wait_for(selector, text, url_contains, timeout_ms, tid).await?,
+            ))
+        }
+        "solar_assert_ui" => {
+            let res = b.assert_ui(args, tid).await?;
+            let is_err = !res.get("passed").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!({
+                "isError": is_err,
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&res)?
+                }]
+            }))
+        }
+        other => Err(anyhow!("Unknown Solar MCP tool: {other}")),
+    }
+}
+
+fn text_content(val: &Value) -> Value {
+    json!({
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string())
+        }]
+    })
+}
+
+async fn run_mcp_stdio_server() -> Result<()> {
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut lines = BufReader::new(stdin).lines();
+    let mut bridge: Option<SolarBridge> = None;
+
+    while let Some(line) = lines.next_line().await? {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        let id = req.get("id").cloned();
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        // JSON-RPC notifications have no id and expect no response
+        if id.is_none() {
+            continue;
+        }
+        let id_val = id.unwrap();
+
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION }
+                }
+            }),
+            "ping" => json!({ "jsonrpc": "2.0", "id": id_val, "result": {} }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "result": { "tools": mcp_tools_manifest() }
+            }),
+            "tools/call" => {
+                let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                match execute_tool(&mut bridge, tool_name, &tool_args).await {
+                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id_val, "result": result }),
+                    Err(err) => {
+                        // Drop cached connection on transport error so next call reconnects cleanly
+                        bridge = None;
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id_val,
+                            "result": {
+                                "isError": true,
+                                "content": [{ "type": "text", "text": format!("Error: {err}") }]
+                            }
+                        })
+                    }
+                }
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            }),
+        };
+
+        let mut serialized = serde_json::to_string(&response)?;
+        serialized.push('\n');
+        stdout.write_all(serialized.as_bytes()).await?;
+        stdout.flush().await?;
+    }
+    Ok(())
+}
+
+/// Fast declarative JSON UI test suite runner (`solar-mcp test suite.json`).
+#[derive(Debug, Deserialize)]
+struct UiTestSuite {
+    name: String,
+    #[serde(default)]
+    open_new_tab: bool,
+    steps: Vec<Value>,
+}
+
+async fn run_ui_test_suite(path: &str) -> Result<()> {
+    let started = Instant::now();
+    let raw = std::fs::read_to_string(path)?;
+    let suite: UiTestSuite = serde_json::from_str(&raw)?;
+    let mut bridge = SolarBridge::connect().await?;
+
+    if suite.open_new_tab {
+        bridge.open_tab("about:blank").await?;
+    }
+
+    println!("Running Solar UI suite: {} ({} steps)", suite.name, suite.steps.len());
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+
+    for (idx, step) in suite.steps.iter().enumerate() {
+        let action = step.get("action").and_then(Value::as_str).unwrap_or("unknown");
+        let label = step
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or(action);
+        let step_start = Instant::now();
+        let res = match action {
+            "navigate" => {
+                let url = step.get("url").and_then(Value::as_str).unwrap_or("about:blank");
+                bridge.navigate(url, None).await
+            }
+            "click" => {
+                let coords = match (step.get("x").and_then(Value::as_f64), step.get("y").and_then(Value::as_f64)) {
+                    (Some(x), Some(y)) => Some((x, y)),
+                    _ => None,
+                };
+                bridge
+                    .click(
+                        step.get("selector").and_then(Value::as_str),
+                        step.get("text").and_then(Value::as_str),
+                        coords,
+                        None,
+                    )
+                    .await
+            }
+            "type" => {
+                bridge
+                    .type_text(
+                        step.get("text").and_then(Value::as_str).unwrap_or(""),
+                        step.get("selector").and_then(Value::as_str),
+                        step.get("clear").and_then(Value::as_bool).unwrap_or(false),
+                        step.get("submit").and_then(Value::as_bool).unwrap_or(false),
+                        None,
+                    )
+                    .await
+            }
+            "press_key" => {
+                let key = step.get("key").and_then(Value::as_str).unwrap_or("Enter");
+                let mods = step.get("modifiers").and_then(Value::as_i64).unwrap_or(0) as i32;
+                bridge.press_key(key, mods, None).await
+            }
+            "wait_for" => {
+                bridge
+                    .wait_for(
+                        step.get("selector").and_then(Value::as_str),
+                        step.get("text").and_then(Value::as_str),
+                        step.get("url_contains").and_then(Value::as_str),
+                        step.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000),
+                        None,
+                    )
+                    .await
+            }
+            "assert" => {
+                let out = bridge.assert_ui(step, None).await?;
+                if out.get("passed").and_then(Value::as_bool).unwrap_or(false) {
+                    Ok(out)
+                } else {
+                    Err(anyhow!("{}", serde_json::to_string(&out)?))
+                }
+            }
+            "screenshot" => {
+                let out_path = step
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/tmp/solar-ui-test.png");
+                let (png, ms) = bridge.screenshot(Some(out_path), None).await?;
+                Ok(json!({ "path": out_path, "bytes": png.len(), "elapsed_ms": ms }))
+            }
+            other => Err(anyhow!("Unknown test action: {other}")),
+        };
+
+        let ms = step_start.elapsed().as_millis();
+        match res {
+            Ok(_) => {
+                passed += 1;
+                println!("  [PASS] {}. {} ({ms}ms)", idx + 1, label);
+            }
+            Err(err) => {
+                failed += 1;
+                eprintln!("  [FAIL] {}. {} ({ms}ms): {err}", idx + 1, label);
+            }
+        }
+    }
+
+    let total_ms = started.elapsed().as_millis();
+    println!(
+        "Summary: {passed} passed, {failed} failed ({total_ms}ms total)"
+    );
+    if failed > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    match args.get(1).map(String::as_str) {
+        None | Some("serve") => run_mcp_stdio_server().await,
+        Some("status") => {
+            let b = SolarBridge::connect().await?;
+            let tabs = b.list_tabs().await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "connected": true,
+                    "cdp_ws_url": b.cdp_ws_url,
+                    "cdp_http_url": b.cdp_http_url,
+                    "tabs": tabs
+                }))?
+            );
+            Ok(())
+        }
+        Some("snapshot") => {
+            let mut b = SolarBridge::connect().await?;
+            if let Some(url) = args.get(2) {
+                b.navigate(url, None).await?;
+            }
+            let snap = b.snapshot(None, 60).await?;
+            println!("{}", serde_json::to_string_pretty(&snap)?);
+            Ok(())
+        }
+        Some("navigate") => {
+            let url = args
+                .get(2)
+                .ok_or_else(|| anyhow!("Usage: solar-mcp navigate <url>"))?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b.navigate(url, None).await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("screenshot") => {
+            let out_path = args
+                .get(2)
+                .map(String::as_str)
+                .unwrap_or("/tmp/solar-screenshot.png");
+            let mut b = SolarBridge::connect().await?;
+            let (png, ms) = b.screenshot(Some(out_path), None).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "path": out_path,
+                    "bytes": png.len(),
+                    "elapsed_ms": ms
+                }))?
+            );
+            Ok(())
+        }
+        Some("test") => {
+            let suite_path = args
+                .get(2)
+                .ok_or_else(|| anyhow!("Usage: solar-mcp test <suite.json>"))?;
+            run_ui_test_suite(suite_path).await
+        }
+        Some("--help" | "-h" | "help") => {
+            println!(
+                "solar-mcp v{SERVER_VERSION} — Native MCP server & fast UI test runner for Solar Browser\n\n\
+                 Usage:\n  \
+                   solar-mcp [serve]               Run MCP JSON-RPC 2.0 server over stdio\n  \
+                   solar-mcp status                Print live Solar CDP status & tabs\n  \
+                   solar-mcp snapshot [url]        Capture structured interactive DOM snapshot\n  \
+                   solar-mcp navigate <url>        Navigate active Solar tab\n  \
+                   solar-mcp screenshot [out.png]  Capture PNG screenshot of active tab\n  \
+                   solar-mcp test <suite.json>     Run declarative fast UI test suite"
+            );
+            Ok(())
+        }
+        Some(other) => Err(anyhow!("Unknown subcommand `{other}`. Run `solar-mcp --help`.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_manifest_exposes_all_twelve_tools() {
+        let tools = mcp_tools_manifest();
+        let arr = tools.as_array().unwrap();
+        assert_eq!(arr.len(), 12);
+        let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(names.contains(&"solar_status"));
+        assert!(names.contains(&"solar_snapshot"));
+        assert!(names.contains(&"solar_assert_ui"));
+        assert!(names.contains(&"solar_press_key"));
+    }
+
+    #[test]
+    fn derives_http_base_from_ws_url() {
+        let http = ws_to_http_base("ws://127.0.0.1:51236/devtools/browser/abc").unwrap();
+        assert_eq!(http, "http://127.0.0.1:51236");
+    }
+
+    #[test]
+    fn parses_ui_test_suite_schema() {
+        let raw = r#"{
+            "name": "Smoke",
+            "open_new_tab": true,
+            "steps": [
+                { "action": "navigate", "url": "https://example.com" },
+                { "action": "assert", "title_contains": "Example", "text_visible": ["Example Domain"] }
+            ]
+        }"#;
+        let suite: UiTestSuite = serde_json::from_str(raw).unwrap();
+        assert_eq!(suite.name, "Smoke");
+        assert!(suite.open_new_tab);
+        assert_eq!(suite.steps.len(), 2);
+    }
+}

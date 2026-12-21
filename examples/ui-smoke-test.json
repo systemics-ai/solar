@@ -1,0 +1,53 @@
+{
+  "name": "Solar Live UI & Input Smoke Suite",
+  "open_new_tab": true,
+  "steps": [
+    {
+      "name": "Navigate to interactive HTML test page",
+      "action": "navigate",
+      "url": "data:text/html,<!doctype html><html><head><title>Solar UI Test</title></head><body style='font-family:sans-serif;padding:24px'><h1>Solar Fast UI Test</h1><input id='q' type='text' placeholder='Type here' /><button id='go' onclick=\"document.getElementById('out').textContent='Submitted: '+document.getElementById('q').value\">Submit</button><div id='out'>Idle</div></body></html>"
+    },
+    {
+      "name": "Wait for test input",
+      "action": "wait_for",
+      "selector": "#q",
+      "timeout_ms": 3000
+    },
+    {
+      "name": "Type text with typo into input",
+      "action": "type",
+      "selector": "#q",
+      "text": "solarxxx",
+      "clear": true
+    },
+    {
+      "name": "Press Backspace 1",
+      "action": "press_key",
+      "key": "Backspace"
+    },
+    {
+      "name": "Press Backspace 2",
+      "action": "press_key",
+      "key": "Backspace"
+    },
+    {
+      "name": "Press Backspace 3",
+      "action": "press_key",
+      "key": "Backspace"
+    },
+    {
+      "name": "Click Submit button by text",
+      "action": "click",
+      "text": "Submit"
+    },
+    {
+      "name": "Assert title, Backspace input value, and submitted DOM output",
+      "action": "assert",
+      "title_contains": "Solar UI Test",
+      "text_visible": ["Solar Fast UI Test", "Submitted: solar"],
+      "text_not_visible": ["solarxxx"],
+      "selectors_exist": ["#q", "#go", "#out"],
+      "input_values": { "#q": "solar" }
+    }
+  ]
+}

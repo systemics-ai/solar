@@ -158,6 +158,7 @@ impl BrowserEngine {
         if let Some(mut host) = host {
             host.shutdown();
         }
+        remove_runtime_discovery_file();
     }
 
     /// Check if the Chromium host process is still alive; if it crashed, relaunch it and
@@ -246,6 +247,7 @@ impl BrowserEngine {
                     .to_string_lossy()
                     .to_string();
                 let _ = client.browser_set_download_behavior(&dl_dir).await;
+                write_runtime_discovery_file(&status);
                 self.spawn_cdp_event_pump(client);
 
                 // If a tab already queued navigation before Chrome finished booting, materialize it now.
@@ -1151,4 +1153,36 @@ fn url_display_host(url: &str) -> String {
         .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_owned()))
         .filter(|h| !h.is_empty())
         .unwrap_or_else(|| url.to_owned())
+}
+
+fn runtime_discovery_path() -> std::path::PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("Solar")
+        .join("runtime.json")
+}
+
+fn write_runtime_discovery_file(status: &EngineStatus) {
+    let path = runtime_discovery_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let port = status.debug_port.unwrap_or(0);
+    let payload = serde_json::json!({
+        "cdp_ws_url": status.cdp_ws_url,
+        "cdp_http_url": if port > 0 { Some(format!("http://127.0.0.1:{port}")) } else { None },
+        "debug_port": status.debug_port,
+        "host_pid": status.host_pid,
+        "app_pid": std::process::id(),
+        "browser_version": status.browser_version,
+        "profile_dir": status.profile_dir,
+        "updated_at": Utc::now().to_rfc3339(),
+    });
+    if let Ok(text) = serde_json::to_string_pretty(&payload) {
+        let _ = std::fs::write(path, text);
+    }
+}
+
+fn remove_runtime_discovery_file() {
+    let _ = std::fs::remove_file(runtime_discovery_path());
 }

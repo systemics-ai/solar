@@ -5,6 +5,7 @@ members = [
     "crates/solar-engine",
     "crates/solar-agent",
     "crates/solar-app",
+    "crates/solar-mcp",
 ]
 
 [workspace.package]
