@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/solar-cdp",
+    "crates/solar-engine",
+    "crates/solar-agent",
+    "crates/solar-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6.0"
+futures-util = "0.3"
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+smallvec = "1.15"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["full"] }
+tokio-tungstenite = "0.26"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-segmentation = "1.12"
+url = "2.5"
+uuid = { version = "1.15", features = ["v4", "serde"] }
+
+solar-cdp = { path = "crates/solar-cdp" }
+solar-engine = { path = "crates/solar-engine" }
+solar-agent = { path = "crates/solar-agent" }
+

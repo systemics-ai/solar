@@ -1,0 +1,263 @@
+use std::time::Instant;
+
+use anyhow::Result;
+use chrono::Utc;
+use serde_json::{Value, json};
+use solar_engine::BrowserEngine;
+use tokio::sync::{mpsc, watch};
+
+use crate::provider::create_provider;
+use crate::types::{
+    AgentEvent, AgentRunConfig, LlmMessage, MessageRole, ResourceMeter, ToolDefinition,
+};
+
+const BROWSER_AGENT_SYSTEM_PROMPT: &str = r#"You are Solar, an autonomous AI browser agent operating directly on the user's live Chromium tabs via Chrome DevTools Protocol.
+Use the provided browser tools to navigate, inspect DOM and accessibility snapshots, click interactive elements, type text, scroll, and manage tabs.
+Always ground your conclusions in observed page state and provide concise, actionable answers."#;
+
+pub struct StructuredBrowserHarness;
+
+impl StructuredBrowserHarness {
+    pub fn tool_definitions() -> Vec<ToolDefinition> {
+        vec![
+            ToolDefinition {
+                name: "navigate".into(),
+                description: "Navigate the active tab to a URL or search query.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"]
+                }),
+            },
+            ToolDefinition {
+                name: "extract_page".into(),
+                description: "Extract active tab title, URL, visible text, links, interactive elements, and accessibility summary.".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            },
+            ToolDefinition {
+                name: "click_point".into(),
+                description: "Click a point (x, y) inside the active tab viewport.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {
+                        "x": { "type": "number" },
+                        "y": { "type": "number" }
+                    },
+                    "required": ["x", "y"]
+                }),
+            },
+            ToolDefinition {
+                name: "type_text".into(),
+                description: "Insert text into the currently focused element in the active tab.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "text": { "type": "string" } },
+                    "required": ["text"]
+                }),
+            },
+            ToolDefinition {
+                name: "scroll".into(),
+                description: "Scroll the active page vertically by delta_y pixels.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "delta_y": { "type": "number" } },
+                    "required": ["delta_y"]
+                }),
+            },
+            ToolDefinition {
+                name: "list_tabs".into(),
+                description: "List all open Solar tabs and their active/hibernated states.".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            },
+            ToolDefinition {
+                name: "open_tab".into(),
+                description: "Open a new browser tab at the given URL.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"]
+                }),
+            },
+            ToolDefinition {
+                name: "eval_js".into(),
+                description: "Evaluate a JavaScript expression inside the active tab and return JSON.".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": { "expression": { "type": "string" } },
+                    "required": ["expression"]
+                }),
+            },
+        ]
+    }
+
+    pub async fn run(
+        prompt: String,
+        config: AgentRunConfig,
+        engine: BrowserEngine,
+        tx: mpsc::UnboundedSender<AgentEvent>,
+        cancel_rx: watch::Receiver<bool>,
+    ) -> Result<()> {
+        let started = Instant::now();
+        let mut meter = ResourceMeter::default();
+        let provider = create_provider(config.provider);
+        let tools = Self::tool_definitions();
+
+        let mut initial_prompt = prompt;
+        if config.include_active_tab_context
+            && let Ok(ctx) = engine.extract_active_page_context().await
+        {
+            initial_prompt = format!(
+                "{initial_prompt}\n\n[Active Tab Context]\nTitle: {}\nURL: {}\nAX: {}\nExcerpt: {}",
+                ctx.title,
+                ctx.url,
+                ctx.ax_summary,
+                ctx.text_excerpt.chars().take(1200).collect::<String>()
+            );
+        }
+
+        let mut messages = vec![LlmMessage {
+            role: MessageRole::User,
+            content: initial_prompt,
+            tool_call_id: None,
+            tool_calls: vec![],
+        }];
+
+        for step in 1..=config.max_steps {
+            if *cancel_rx.borrow() {
+                let _ = tx.send(AgentEvent::Status {
+                    message: "Browser agent cancelled".into(),
+                });
+                break;
+            }
+
+            meter.steps = step;
+            meter.elapsed_ms = started.elapsed().as_millis() as u64;
+            let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));
+
+            let resp = provider
+                .complete(&config.model, BROWSER_AGENT_SYSTEM_PROMPT, &messages, &tools)
+                .await?;
+
+            meter.record_usage(resp.input_tokens, resp.output_tokens);
+            meter.elapsed_ms = started.elapsed().as_millis() as u64;
+            let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));
+
+            messages.push(LlmMessage {
+                role: MessageRole::Assistant,
+                content: resp.text.clone(),
+                tool_call_id: None,
+                tool_calls: resp.tool_calls.clone(),
+            });
+
+            if resp.tool_calls.is_empty() {
+                let _ = tx.send(AgentEvent::AssistantMessage {
+                    text: resp.text,
+                    timestamp: Utc::now(),
+                });
+                break;
+            }
+
+            for tc in resp.tool_calls {
+                let _ = tx.send(AgentEvent::ToolInvoked {
+                    step,
+                    name: tc.name.clone(),
+                    input_preview: tc.arguments.to_string(),
+                });
+
+                let (output, ok) = execute_browser_tool(&engine, &tc.name, &tc.arguments).await;
+                let _ = tx.send(AgentEvent::ToolCompleted {
+                    step,
+                    name: tc.name.clone(),
+                    output_preview: output.chars().take(280).collect(),
+                    ok,
+                });
+
+                messages.push(LlmMessage {
+                    role: MessageRole::Tool,
+                    content: output,
+                    tool_call_id: Some(tc.id),
+                    tool_calls: vec![],
+                });
+            }
+        }
+
+        meter.elapsed_ms = started.elapsed().as_millis() as u64;
+        let _ = tx.send(AgentEvent::Finished { meter });
+        Ok(())
+    }
+}
+
+async fn execute_browser_tool(engine: &BrowserEngine, name: &str, args: &Value) -> (String, bool) {
+    match name {
+        "navigate" => {
+            let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+            match engine.navigate_active(url).await {
+                Ok(dest) => (format!("Navigated active tab to {dest}"), true),
+                Err(e) => (format!("Navigation error: {e}"), false),
+            }
+        }
+        "extract_page" => match engine.extract_active_page_context().await {
+            Ok(ctx) => (
+                serde_json::to_string_pretty(&ctx).unwrap_or_else(|_| ctx.text_excerpt),
+                true,
+            ),
+            Err(e) => (format!("Extract error: {e}"), false),
+        },
+        "click_point" => {
+            let x = args.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = args.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            match engine.click_point(x, y).await {
+                Ok(()) => (format!("Clicked ({x:.0}, {y:.0})"), true),
+                Err(e) => (format!("Click error: {e}"), false),
+            }
+        }
+        "type_text" => {
+            let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            match engine.insert_text(text).await {
+                Ok(()) => (format!("Inserted text ({} chars)", text.len()), true),
+                Err(e) => (format!("Type error: {e}"), false),
+            }
+        }
+        "scroll" => {
+            let dy = args.get("delta_y").and_then(Value::as_f64).unwrap_or(400.0);
+            match engine.dispatch_scroll(400.0, 400.0, 0.0, dy).await {
+                Ok(()) => (format!("Scrolled vertically by {dy:.0}px"), true),
+                Err(e) => (format!("Scroll error: {e}"), false),
+            }
+        }
+        "list_tabs" => {
+            let (tabs, active) = engine.tabs().await;
+            let list: Vec<Value> = tabs
+                .iter()
+                .map(|t| {
+                    json!({
+                        "id": t.id.to_string(),
+                        "title": t.title,
+                        "url": t.url,
+                        "active": Some(t.id) == active,
+                        "lifecycle": format!("{:?}", t.lifecycle)
+                    })
+                })
+                .collect();
+            (serde_json::to_string_pretty(&list).unwrap_or_default(), true)
+        }
+        "open_tab" => {
+            let url = args
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("solar://newtab");
+            match engine.open_tab(url, true).await {
+                Ok(tab) => (format!("Opened tab {} at {}", tab.id, tab.url), true),
+                Err(e) => (format!("Open tab error: {e}"), false),
+            }
+        }
+        "eval_js" => {
+            let expr = args.get("expression").and_then(Value::as_str).unwrap_or("");
+            match engine.evaluate_js(expr).await {
+                Ok(val) => (val.to_string(), true),
+                Err(e) => (format!("JS eval error: {e}"), false),
+            }
+        }
+        other => (format!("Unknown browser tool: {other}"), false),
+    }
+}

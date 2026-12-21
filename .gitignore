@@ -1,0 +1,8 @@
+/target
+Cargo.lock
+.DS_Store
+*.log
+.solar/
+
+# REA working directory (Polar payload, Ghidra tools, evidence)
+.rea/

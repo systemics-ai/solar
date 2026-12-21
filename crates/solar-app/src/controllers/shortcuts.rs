@@ -1,0 +1,91 @@
+use gpui::{App, KeyBinding};
+
+use crate::browser::{
+    BookmarkActiveTab, CloseTab, DetachActiveTab, FindInPage, FindNext, FindPrevious,
+    FocusOmnibox, NavigateBack, NavigateForward, NewTab, NextTab, PrevTab, QuitApp, ReloadTab,
+    SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, SwitchTab7,
+    SwitchTab8, SwitchTab9, ToggleBookmarksBar, ToggleDownloads, ToggleSidebar, ToggleTheme,
+};
+
+#[derive(Debug, Clone, Copy)]
+pub struct ShortcutSpec {
+    pub keystroke: &'static str,
+    pub label: &'static str,
+    pub category: &'static str,
+}
+
+/// Declarative macOS shortcut registry and GPUI keybinding table.
+pub struct ShortcutRegistry;
+
+impl ShortcutRegistry {
+    pub const SPECS: &'static [ShortcutSpec] = &[
+        ShortcutSpec { keystroke: "cmd-l", label: "Focus Omnibox", category: "Navigation" },
+        ShortcutSpec { keystroke: "cmd-r", label: "Reload Page", category: "Navigation" },
+        ShortcutSpec { keystroke: "cmd-[", label: "Back", category: "Navigation" },
+        ShortcutSpec { keystroke: "cmd-]", label: "Forward", category: "Navigation" },
+        ShortcutSpec { keystroke: "cmd-t", label: "New Tab", category: "Tabs" },
+        ShortcutSpec { keystroke: "cmd-w", label: "Close Tab", category: "Tabs" },
+        ShortcutSpec { keystroke: "ctrl-tab", label: "Next Tab", category: "Tabs" },
+        ShortcutSpec { keystroke: "ctrl-shift-tab", label: "Previous Tab", category: "Tabs" },
+        ShortcutSpec { keystroke: "cmd-shift-n", label: "Detach Tab to Window", category: "Tabs" },
+        ShortcutSpec { keystroke: "cmd-f", label: "Find in Page", category: "Page" },
+        ShortcutSpec { keystroke: "cmd-g", label: "Find Next", category: "Page" },
+        ShortcutSpec { keystroke: "cmd-shift-g", label: "Find Previous", category: "Page" },
+        ShortcutSpec { keystroke: "cmd-d", label: "Bookmark Page", category: "Chrome" },
+        ShortcutSpec { keystroke: "cmd-shift-b", label: "Toggle Bookmarks Bar", category: "Chrome" },
+        ShortcutSpec { keystroke: "cmd-shift-j", label: "Toggle Downloads", category: "Chrome" },
+        ShortcutSpec { keystroke: "cmd-shift-a", label: "Toggle Agent Sidebar", category: "Agent" },
+        ShortcutSpec { keystroke: "cmd-shift-t", label: "Toggle Theme", category: "Appearance" },
+        ShortcutSpec { keystroke: "cmd-q", label: "Quit Solar", category: "App" },
+    ];
+
+    pub fn bind_all(cx: &mut App) {
+        cx.bind_keys([
+            KeyBinding::new("cmd-l", FocusOmnibox, None),
+            KeyBinding::new("cmd-t", NewTab, None),
+            KeyBinding::new("cmd-w", CloseTab, None),
+            KeyBinding::new("cmd-r", ReloadTab, None),
+            KeyBinding::new("cmd-[", NavigateBack, None),
+            KeyBinding::new("cmd-]", NavigateForward, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+            KeyBinding::new("cmd-shift-n", DetachActiveTab, None),
+            KeyBinding::new("cmd-1", SwitchTab1, None),
+            KeyBinding::new("cmd-2", SwitchTab2, None),
+            KeyBinding::new("cmd-3", SwitchTab3, None),
+            KeyBinding::new("cmd-4", SwitchTab4, None),
+            KeyBinding::new("cmd-5", SwitchTab5, None),
+            KeyBinding::new("cmd-6", SwitchTab6, None),
+            KeyBinding::new("cmd-7", SwitchTab7, None),
+            KeyBinding::new("cmd-8", SwitchTab8, None),
+            KeyBinding::new("cmd-9", SwitchTab9, None),
+            KeyBinding::new("cmd-f", FindInPage, None),
+            KeyBinding::new("cmd-g", FindNext, None),
+            KeyBinding::new("cmd-shift-g", FindPrevious, None),
+            KeyBinding::new("cmd-d", BookmarkActiveTab, None),
+            KeyBinding::new("cmd-shift-b", ToggleBookmarksBar, None),
+            KeyBinding::new("cmd-shift-j", ToggleDownloads, None),
+            KeyBinding::new("cmd-shift-a", ToggleSidebar, None),
+            KeyBinding::new("cmd-shift-t", ToggleTheme, None),
+            KeyBinding::new("cmd-q", QuitApp, None),
+        ]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn shortcut_registry_has_unique_keystrokes() {
+        let mut seen = HashSet::new();
+        for spec in ShortcutRegistry::SPECS {
+            assert!(
+                seen.insert(spec.keystroke),
+                "Duplicate shortcut keystroke: {}",
+                spec.keystroke
+            );
+        }
+    }
+}

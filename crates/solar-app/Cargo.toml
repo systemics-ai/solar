@@ -1,0 +1,28 @@
+[package]
+name = "solar-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "solar"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+solar-agent.workspace = true
+solar-engine.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+unicode-segmentation.workspace = true
+url.workspace = true
+uuid.workspace = true

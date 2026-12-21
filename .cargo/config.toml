@@ -1,0 +1,3 @@
+[env]
+# Ensure Metal shader compiler from full Xcode is visible when xcode-select points to CommandLineTools
+DEVELOPER_DIR = { value = "/Applications/Xcode.app/Contents/Developer", force = false }
