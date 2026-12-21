@@ -1,19 +1,108 @@
+use std::path::PathBuf;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+/// Build a macOS/Unix `PATH` that includes standard developer & CLI locations
+/// (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, etc.)
+/// which GUI `.app` bundles launched via Finder/Spotlight do not inherit from login shells.
+pub fn enriched_shell_path() -> String {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let home = dirs::home_dir();
+
+    if let Some(ref h) = home {
+        dirs.push(h.join(".local/bin"));
+        dirs.push(h.join(".bun/bin"));
+        dirs.push(h.join(".cargo/bin"));
+        dirs.push(h.join(".npm-global/bin"));
+        dirs.push(h.join(".volta/bin"));
+        dirs.push(h.join(".fnm/current/bin"));
+        // Include latest nvm node bin if present
+        let nvm_versions = h.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+            let mut versions: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|e| e.path().join("bin")))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            if let Some(latest) = versions.pop() {
+                dirs.push(latest);
+            }
+        }
+    }
+
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/opt/homebrew/sbin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+
+    if let Ok(current) = std::env::var("PATH") {
+        for part in std::env::split_paths(&current) {
+            if !part.as_os_str().is_empty() && !dirs.contains(&part) {
+                dirs.push(part);
+            }
+        }
+    }
+
+    for sys in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        let p = PathBuf::from(sys);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+
+    std::env::join_paths(dirs)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into())
+}
+
+/// Resolve an executable binary name across the enriched developer `PATH`.
+pub fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
+    let path_str = enriched_shell_path();
+    for dir in std::env::split_paths(&path_str) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&candidate)
+                    && meta.permissions().mode() & 0o111 != 0
+                {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExternalCliKind {
     ClaudeCode,
+    Antigravity,
     Codex,
     GeminiCli,
 }
 
 impl ExternalCliKind {
+    pub fn all() -> &'static [ExternalCliKind] {
+        &[
+            Self::ClaudeCode,
+            Self::Antigravity,
+            Self::Codex,
+            Self::GeminiCli,
+        ]
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::ClaudeCode => "Claude Code",
+            Self::Antigravity => "Antigravity CLI",
             Self::Codex => "Codex CLI",
             Self::GeminiCli => "Gemini CLI",
         }
@@ -22,13 +111,184 @@ impl ExternalCliKind {
     pub fn binary(&self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude",
+            Self::Antigravity => "agy",
             Self::Codex => "codex",
             Self::GeminiCli => "gemini",
         }
     }
+
+    pub fn resolve_binary(&self) -> Option<PathBuf> {
+        resolve_cli_binary(self.binary())
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.resolve_binary().is_some()
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A user-defined custom CLI agent with custom binary and CLI flags/options.
+/// Supports `{prompt}`, `{url}`, `{cdp_url}`, and `{context_file}` placeholders in `args_template`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCliAgent {
+    pub id: Uuid,
+    pub name: String,
+    pub binary: String,
+    pub args_template: String,
+}
+
+impl CustomCliAgent {
+    pub fn new(
+        name: impl Into<String>,
+        binary: impl Into<String>,
+        args_template: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into().trim().to_owned(),
+            binary: binary.into().trim().to_owned(),
+            args_template: args_template.into().trim().to_owned(),
+        }
+    }
+
+    pub fn resolve_binary(&self) -> Option<PathBuf> {
+        let bin = self.binary.trim();
+        if bin.is_empty() {
+            return None;
+        }
+        if bin.contains('/') || bin.starts_with('~') {
+            let expanded = if let Some(rest) = bin.strip_prefix("~/") {
+                dirs::home_dir()
+                    .map(|h| h.join(rest))
+                    .unwrap_or_else(|| PathBuf::from(bin))
+            } else {
+                PathBuf::from(bin)
+            };
+            return expanded.is_file().then_some(expanded);
+        }
+        resolve_cli_binary(bin)
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.resolve_binary().is_some()
+    }
+
+    /// Expand `args_template` into argv tokens, substituting `{prompt}`, `{url}`, `{cdp_url}`,
+    /// and `{context_file}`. If `{prompt}` does not appear, appends the prompt as the final arg.
+    pub fn build_args(
+        &self,
+        prompt: &str,
+        url: &str,
+        cdp_url: &str,
+        context_file: &str,
+    ) -> Vec<String> {
+        let raw_tokens = split_shell_args(&self.args_template);
+        let mut saw_prompt = false;
+        let mut args: Vec<String> = raw_tokens
+            .into_iter()
+            .map(|tok| {
+                if tok.contains("{prompt}") {
+                    saw_prompt = true;
+                }
+                tok.replace("{prompt}", prompt)
+                    .replace("{url}", url)
+                    .replace("{cdp_url}", cdp_url)
+                    .replace("{context_file}", context_file)
+            })
+            .collect();
+        if !saw_prompt {
+            args.push(prompt.to_owned());
+        }
+        args
+    }
+}
+
+/// Minimal quote-aware shell argument splitter (supports single quotes, double quotes, and `\` escapes).
+pub fn split_shell_args(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if !in_single => escaped = true,
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if c.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Persistent JSON store for user-defined `CustomCliAgent` definitions.
+pub struct CustomAgentStore {
+    path: PathBuf,
+    agents: Vec<CustomCliAgent>,
+}
+
+impl CustomAgentStore {
+    pub fn load_default() -> Self {
+        let path = dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Solar")
+            .join("custom_agents.json");
+        Self::load_from(path)
+    }
+
+    pub fn load_from(path: PathBuf) -> Self {
+        let agents = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<CustomCliAgent>>(&raw).ok())
+            .unwrap_or_default();
+        Self { path, agents }
+    }
+
+    pub fn agents(&self) -> &[CustomCliAgent] {
+        &self.agents
+    }
+
+    pub fn add(&mut self, agent: CustomCliAgent) -> CustomCliAgent {
+        self.agents.push(agent.clone());
+        self.persist();
+        agent
+    }
+
+    pub fn remove(&mut self, id: Uuid) -> bool {
+        let before = self.agents.len();
+        self.agents.retain(|a| a.id != id);
+        if self.agents.len() != before {
+            self.persist();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn persist(&self) {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.agents) {
+            let _ = std::fs::write(&self.path, json);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HarnessKind {
     /// Microsoft Research Freehand-inspired minimalist harness:
     /// single bash tool + editable transcript.jsonl + live resource meter + minimal prompt.
@@ -37,72 +297,228 @@ pub enum HarnessKind {
     BrowserAgent,
     /// Delegates to an installed external agent CLI with SOLAR_CDP_URL & tab context injected.
     ExternalCli(ExternalCliKind),
+    /// User-defined custom CLI agent with custom binary and CLI arguments/options.
+    CustomCli(CustomCliAgent),
 }
 
 impl HarnessKind {
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            Self::Freehand => "Freehand",
-            Self::BrowserAgent => "Browser Agent",
-            Self::ExternalCli(cli) => cli.label(),
+            Self::Freehand => "Freehand".into(),
+            Self::BrowserAgent => "Browser Agent".into(),
+            Self::ExternalCli(cli) => cli.label().into(),
+            Self::CustomCli(custom) => custom.name.clone(),
         }
     }
 
-    pub fn short_description(&self) -> &'static str {
+    pub fn short_description(&self) -> String {
         match self {
-            Self::Freehand => "Minimalist bash + editable transcript.jsonl + live meter",
-            Self::BrowserAgent => "Structured CDP browser automation (click, type, DOM, tabs)",
-            Self::ExternalCli(_) => "External CLI harness with SOLAR_CDP_URL & page context",
+            Self::Freehand => "Minimalist bash + editable transcript.jsonl + live meter".into(),
+            Self::BrowserAgent => {
+                "Structured CDP browser automation (click, type, DOM, tabs)".into()
+            }
+            Self::ExternalCli(_) => {
+                "External CLI harness with SOLAR_CDP_URL & page context".into()
+            }
+            Self::CustomCli(custom) => {
+                if custom.args_template.is_empty() {
+                    format!("Custom CLI: {}", custom.binary)
+                } else {
+                    format!("{} {}", custom.binary, custom.args_template)
+                }
+            }
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProviderKind {
-    BuiltInLocal,
     Anthropic,
     OpenAi,
     Gemini,
+    OpenRouter,
+    Kimi,
+    DeepSeek,
+    Zai,
+    Qwen,
     Ollama,
+    BuiltInLocal,
 }
 
 impl ProviderKind {
+    pub fn all() -> &'static [ProviderKind] {
+        &[
+            Self::Anthropic,
+            Self::OpenAi,
+            Self::Gemini,
+            Self::OpenRouter,
+            Self::Kimi,
+            Self::DeepSeek,
+            Self::Zai,
+            Self::Qwen,
+            Self::Ollama,
+            Self::BuiltInLocal,
+        ]
+    }
+
+    pub fn oauth_providers() -> &'static [ProviderKind] {
+        &[
+            Self::Anthropic,
+            Self::OpenAi,
+            Self::Gemini,
+            Self::OpenRouter,
+            Self::Kimi,
+            Self::DeepSeek,
+            Self::Zai,
+            Self::Qwen,
+        ]
+    }
+
+    pub fn slug(&self) -> &'static str {
+        match self {
+            Self::Anthropic => "claude",
+            Self::OpenAi => "chatgpt",
+            Self::Gemini => "gemini",
+            Self::OpenRouter => "openrouter",
+            Self::Kimi => "kimi",
+            Self::DeepSeek => "deepseek",
+            Self::Zai => "zai",
+            Self::Qwen => "qwen",
+            Self::Ollama => "ollama",
+            Self::BuiltInLocal => "local",
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
-            Self::BuiltInLocal => "Built-in Local",
-            Self::Anthropic => "Anthropic",
-            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Claude",
+            Self::OpenAi => "ChatGPT",
             Self::Gemini => "Gemini",
+            Self::OpenRouter => "OpenRouter",
+            Self::Kimi => "Kimi",
+            Self::DeepSeek => "DeepSeek",
+            Self::Zai => "Z.ai",
+            Self::Qwen => "Qwen",
             Self::Ollama => "Ollama",
+            Self::BuiltInLocal => "Local",
         }
     }
 
     pub fn default_model(&self) -> &'static str {
+        self.available_models()[0]
+    }
+
+    pub fn available_models(&self) -> &'static [&'static str] {
         match self {
-            Self::BuiltInLocal => "solar-local-planner",
-            Self::Anthropic => "claude-sonnet-4-20250514",
-            Self::OpenAi => "gpt-4.1",
-            Self::Gemini => "gemini-2.5-pro",
-            Self::Ollama => "qwen3:14b",
+            Self::Anthropic => &[
+                "claude-sonnet-4-20250514",
+                "claude-opus-4-20250514",
+                "claude-3-5-haiku-20241022",
+            ],
+            Self::OpenAi => &["gpt-4.1", "gpt-4.1-mini", "o3", "o4-mini"],
+            Self::Gemini => &[
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+                "gemini-4-neon-high",
+                "gemini-4-carbon-high",
+            ],
+            Self::OpenRouter => &[
+                "anthropic/claude-sonnet-4.5",
+                "openai/gpt-5.2",
+                "google/gemini-2.5-pro",
+                "deepseek/deepseek-chat",
+                "qwen/qwen3-coder",
+                "moonshotai/kimi-k2",
+                "z-ai/glm-4.7",
+                "openrouter/auto",
+            ],
+            Self::Kimi => &["kimi-for-coding", "kimi-k2-0711-preview", "moonshot-v1-128k"],
+            Self::DeepSeek => &["deepseek-chat", "deepseek-reasoner"],
+            Self::Zai => &["glm-4.7", "glm-4.5-air", "glm-4-plus"],
+            Self::Qwen => &["qwen3-coder-plus", "qwen-plus", "qwen-max", "qwen3-235b-a22b"],
+            Self::Ollama => &["qwen3:14b", "llama3.2", "deepseek-r1"],
+            Self::BuiltInLocal => &["solar-local-planner"],
         }
     }
 
-    pub fn env_key_name(&self) -> Option<&'static str> {
+    pub fn base_url(&self) -> &'static str {
         match self {
-            Self::BuiltInLocal | Self::Ollama => None,
-            Self::Anthropic => Some("ANTHROPIC_API_KEY"),
-            Self::OpenAi => Some("OPENAI_API_KEY"),
-            Self::Gemini => Some("GEMINI_API_KEY"),
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
+            Self::OpenRouter => "https://openrouter.ai/api/v1",
+            // US / International endpoints for Kimi, DeepSeek, Z.ai, and Qwen
+            Self::Kimi => "https://api.moonshot.ai/v1",
+            Self::DeepSeek => "https://api.deepseek.com/v1",
+            Self::Zai => "https://api.z.ai/api/paas/v4",
+            Self::Qwen => "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+            Self::Ollama => "http://127.0.0.1:11434/v1",
+            Self::BuiltInLocal => "",
+        }
+    }
+
+    pub fn signin_url(&self) -> &'static str {
+        match self {
+            Self::Anthropic => "https://console.anthropic.com/settings/keys",
+            Self::OpenAi => "https://platform.openai.com/api-keys",
+            Self::Gemini => "https://aistudio.google.com/apikey",
+            Self::OpenRouter => "https://openrouter.ai/settings/keys",
+            Self::Kimi => "https://platform.moonshot.ai/console/api-keys",
+            Self::DeepSeek => "https://platform.deepseek.com/api_keys",
+            Self::Zai => "https://z.ai/manage-apikey/apikey-list",
+            Self::Qwen => "https://modelstudio.console.alibabacloud.com/?tab=playground#/api-key",
+            Self::Ollama => "http://127.0.0.1:11434",
+            Self::BuiltInLocal => "solar://newtab",
+        }
+    }
+
+    pub fn supports_native_pkce_oauth(&self) -> bool {
+        matches!(
+            self,
+            Self::Anthropic | Self::Gemini | Self::Kimi | Self::Qwen | Self::OpenRouter
+        )
+    }
+
+    pub fn oauth_endpoints(&self) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            Self::Gemini => Some((
+                "https://accounts.google.com/o/oauth2/v2/auth",
+                "https://oauth2.googleapis.com/token",
+                "https://www.googleapis.com/auth/generative-language.retriever openid email",
+            )),
+            Self::OpenAi => Some((
+                "https://auth.openai.com/oauth/authorize",
+                "https://auth.openai.com/oauth/token",
+                "openid profile email offline_access",
+            )),
+            Self::Anthropic => Some((
+                "https://claude.ai/oauth/authorize",
+                "https://console.anthropic.com/v1/oauth/token",
+                "user:inference user:profile",
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn env_key_names(&self) -> &'static [&'static str] {
+        match self {
+            Self::BuiltInLocal | Self::Ollama => &[],
+            Self::Anthropic => &["ANTHROPIC_API_KEY"],
+            Self::OpenAi => &["OPENAI_API_KEY"],
+            Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            Self::OpenRouter => &["OPENROUTER_API_KEY"],
+            Self::Kimi => &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+            Self::DeepSeek => &["DEEPSEEK_API_KEY"],
+            Self::Zai => &["ZAI_API_KEY", "ZHIPU_API_KEY"],
+            Self::Qwen => &["QWEN_API_KEY", "DASHSCOPE_API_KEY"],
         }
     }
 
     pub fn has_credentials(&self) -> bool {
-        match self.env_key_name() {
-            None => true,
-            Some(var) => std::env::var(var)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false),
+        if matches!(self, Self::BuiltInLocal | Self::Ollama) {
+            return true;
         }
+        crate::oauth::resolve_provider_auth(*self).is_some()
     }
 }
 
@@ -258,6 +674,9 @@ pub enum AgentEvent {
         ok: bool,
     },
     MeterUpdated(ResourceMeter),
+    AssistantDelta {
+        text: String,
+    },
     AssistantMessage {
         text: String,
         timestamp: DateTime<Utc>,

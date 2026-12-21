@@ -1,20 +1,22 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, RenderImage, ScrollEvent, Task, TitlebarOptions,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, div, img, point,
-    prelude::*, px, size, svg,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, RenderImage, ScrollEvent, ScrollHandle, Task,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, div,
+    img, point, prelude::*, px, size, svg,
 };
-use solar_agent::{AgentEvent, HarnessKind, WorkflowPreset, builtin_workflows, run_agent};
+use solar_agent::{
+    AgentEvent, HarnessKind, OAuthLaunch, ProviderKind, WorkflowPreset, builtin_workflows,
+    run_agent, start_provider_auth,
+};
 use solar_engine::{
     BrowserEngine, ChromiumConfig, EngineStatus, MouseButtonKind, MouseEventType, TabId, TabInfo,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
-use uuid::Uuid;
 
 use crate::controllers::{
     BookmarkController, DownloadController, DownloadState, FindBarController,
@@ -65,6 +67,10 @@ pub struct SolarBrowser {
     omnibox: Entity<SolarTextInput>,
     agent_input: Entity<SolarTextInput>,
     find_input: Entity<SolarTextInput>,
+    custom_name_input: Entity<SolarTextInput>,
+    custom_bin_input: Entity<SolarTextInput>,
+    custom_args_input: Entity<SolarTextInput>,
+    provider_token_input: Entity<SolarTextInput>,
     theme_mode: ThemeMode,
     theme_pinned: bool,
     tabs: Vec<TabInfo>,
@@ -77,6 +83,7 @@ pub struct SolarBrowser {
     downloads: DownloadController,
     find_bar: FindBarController,
     sidebar: AgentSidebarState,
+    chat_scroll: ScrollHandle,
     agent_events_tx: mpsc::UnboundedSender<AgentEvent>,
     agent_cancel_tx: Option<watch::Sender<bool>>,
     _pump_task: Task<()>,
@@ -147,6 +154,50 @@ impl SolarBrowser {
                 cx,
             )
         });
+        let custom_name_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Agent name (e.g. Aider, Goose)",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+        });
+        let custom_bin_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "CLI binary or path (e.g. aider)",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+        });
+        let custom_args_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Args (e.g. --message {prompt})",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+        });
+        let provider_token_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Paste API key or OAuth token…",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+        });
 
         cx.observe_window_appearance(window, |this, window, cx| {
             if !this.theme_pinned {
@@ -187,6 +238,23 @@ impl SolarBrowser {
             }
             TextInputEvent::Cancelled => {
                 this.close_find_bar(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&custom_args_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted(_)) {
+                this.save_custom_cli_agent(None, cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&provider_token_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted(_)) {
+                this.save_editing_provider_token(cx);
+            } else if matches!(event, TextInputEvent::Cancelled) {
+                this.sidebar.editing_token_provider = None;
+                cx.notify();
             }
         })
         .detach();
@@ -336,6 +404,10 @@ impl SolarBrowser {
             omnibox,
             agent_input,
             find_input,
+            custom_name_input,
+            custom_bin_input,
+            custom_args_input,
+            provider_token_input,
             theme_mode: initial_mode,
             theme_pinned: forced_theme.is_some(),
             tabs: initial_tabs,
@@ -348,6 +420,7 @@ impl SolarBrowser {
             downloads: DownloadController::default(),
             find_bar: FindBarController::default(),
             sidebar: AgentSidebarState::default(),
+            chat_scroll: ScrollHandle::new(),
             agent_events_tx,
             agent_cancel_tx: None,
             _pump_task: pump_task,
@@ -376,7 +449,7 @@ impl SolarBrowser {
     fn apply_agent_event(&mut self, ev: AgentEvent) {
         match ev {
             AgentEvent::Status { message } => {
-                self.sidebar.items.push(ThreadItem::Notice {
+                self.sidebar.active_mut().items.push(ThreadItem::Notice {
                     text: message,
                     is_error: false,
                 });
@@ -386,7 +459,7 @@ impl SolarBrowser {
                 name,
                 input_preview,
             } => {
-                self.sidebar.items.push(ThreadItem::Tool {
+                self.sidebar.active_mut().items.push(ThreadItem::Tool {
                     step,
                     name,
                     input_preview,
@@ -400,17 +473,18 @@ impl SolarBrowser {
                 output_preview,
                 ok,
             } => {
+                let items = &mut self.sidebar.active_mut().items;
                 if let Some(ThreadItem::Tool {
                     output_preview: out,
                     ok: status,
                     ..
-                }) = self.sidebar.items.iter_mut().rev().find(|item| {
+                }) = items.iter_mut().rev().find(|item| {
                     matches!(item, ThreadItem::Tool { step: s, name: n, output_preview: None, .. } if *s == step && *n == name)
                 }) {
                     *out = Some(output_preview);
                     *status = Some(ok);
                 } else {
-                    self.sidebar.items.push(ThreadItem::Tool {
+                    items.push(ThreadItem::Tool {
                         step,
                         name,
                         input_preview: String::new(),
@@ -420,28 +494,48 @@ impl SolarBrowser {
                 }
             }
             AgentEvent::MeterUpdated(meter) => {
-                self.sidebar.meter = meter;
+                self.sidebar.active_mut().meter = meter;
             }
             AgentEvent::TranscriptPath(path) => {
-                self.sidebar.transcript_path = Some(path);
+                self.sidebar.active_mut().transcript_path = Some(path);
+            }
+            AgentEvent::AssistantDelta { text } => {
+                let items = &mut self.sidebar.active_mut().items;
+                if let Some(ThreadItem::Assistant {
+                    text: existing,
+                    timestamp,
+                }) = items.last_mut()
+                {
+                    existing.push_str(&text);
+                    *timestamp = Utc::now();
+                } else {
+                    items.push(ThreadItem::Assistant {
+                        text,
+                        timestamp: Utc::now(),
+                    });
+                }
+                self.chat_scroll.scroll_to_bottom();
             }
             AgentEvent::AssistantMessage { text, timestamp } => {
                 self.sidebar
+                    .active_mut()
                     .items
                     .push(ThreadItem::Assistant { text, timestamp });
+                self.chat_scroll.scroll_to_bottom();
             }
             AgentEvent::Finished { meter } => {
-                self.sidebar.meter = meter;
+                self.sidebar.active_mut().meter = meter;
                 self.sidebar.running = false;
                 self.agent_cancel_tx = None;
             }
             AgentEvent::Error(err) => {
-                self.sidebar.items.push(ThreadItem::Notice {
+                self.sidebar.active_mut().items.push(ThreadItem::Notice {
                     text: err,
                     is_error: true,
                 });
                 self.sidebar.running = false;
                 self.agent_cancel_tx = None;
+                self.chat_scroll.scroll_to_bottom();
             }
         }
     }
@@ -522,33 +616,25 @@ impl SolarBrowser {
     fn apply_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         self.theme_mode = mode;
         let theme = self.theme();
-        self.omnibox.update(cx, |i, cx| {
-            i.set_colors(
-                theme.text_primary,
-                theme.text_muted,
-                theme.accent,
-                theme.selection_bg,
-                cx,
-            );
-        });
-        self.agent_input.update(cx, |i, cx| {
-            i.set_colors(
-                theme.text_primary,
-                theme.text_muted,
-                theme.accent,
-                theme.selection_bg,
-                cx,
-            );
-        });
-        self.find_input.update(cx, |i, cx| {
-            i.set_colors(
-                theme.text_primary,
-                theme.text_muted,
-                theme.accent,
-                theme.selection_bg,
-                cx,
-            );
-        });
+        for input in [
+            &self.omnibox,
+            &self.agent_input,
+            &self.find_input,
+            &self.custom_name_input,
+            &self.custom_bin_input,
+            &self.custom_args_input,
+            &self.provider_token_input,
+        ] {
+            input.update(cx, |i, cx| {
+                i.set_colors(
+                    theme.text_primary,
+                    theme.text_muted,
+                    theme.accent,
+                    theme.selection_bg,
+                    cx,
+                );
+            });
+        }
         let dark = mode == ThemeMode::Dark;
         let eng = self.engine.clone();
         self.runtime.spawn(async move {
@@ -668,16 +754,20 @@ impl SolarBrowser {
             return;
         }
         self.sidebar.open = true;
+        self.sidebar.launcher_open = false;
+        self.sidebar.providers_open = false;
+        self.sidebar.settings_open = false;
         self.sidebar.running = true;
-        self.sidebar.items.push(ThreadItem::User {
+        self.sidebar.active_mut().items.push(ThreadItem::User {
             text: prompt.clone(),
             timestamp: Utc::now(),
         });
+        self.chat_scroll.scroll_to_bottom();
 
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.agent_cancel_tx = Some(cancel_tx);
 
-        let config = self.sidebar.config.clone();
+        let config = self.sidebar.active().config.clone();
         let engine = self.engine.clone();
         let tx = self.agent_events_tx.clone();
         self.runtime.spawn(async move {
@@ -695,16 +785,288 @@ impl SolarBrowser {
     }
 
     fn launch_workflow(&mut self, workflow: &WorkflowPreset, cx: &mut Context<Self>) {
-        self.sidebar.config.harness = workflow.recommended_harness;
+        // Respect user-selected external/custom CLI harness (e.g. Claude Code / Antigravity);
+        // only auto-select recommended built-in harness when running built-in harnesses.
+        if !matches!(
+            self.sidebar.active().config.harness,
+            HarnessKind::ExternalCli(_) | HarnessKind::CustomCli(_)
+        ) {
+            self.sidebar.active_mut().config.harness = workflow.recommended_harness.clone();
+        }
         self.start_agent_run(workflow.prompt.to_owned(), cx);
     }
 
-    fn new_agent_thread(&mut self, cx: &mut Context<Self>) {
+    fn toggle_agent_launcher(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.launcher_open = !self.sidebar.launcher_open;
+        if self.sidebar.launcher_open {
+            self.sidebar.settings_open = false;
+            self.sidebar.providers_open = false;
+            self.sidebar.refresh_detected_clis();
+        }
+        cx.notify();
+    }
+
+    fn toggle_providers_drawer(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.providers_open = !self.sidebar.providers_open;
+        if self.sidebar.providers_open {
+            self.sidebar.launcher_open = false;
+            self.sidebar.settings_open = false;
+            self.sidebar.refresh_auth_store();
+        }
+        cx.notify();
+    }
+
+    fn spawn_agent_session(
+        &mut self,
+        harness: HarnessKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.stop_agent_run(cx);
-        self.sidebar.config.session_id = Uuid::new_v4();
-        self.sidebar.meter = Default::default();
-        self.sidebar.transcript_path = None;
-        self.sidebar.items.clear();
+        self.sidebar.spawn_thread(harness);
+        let handle = self.agent_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn save_custom_cli_agent(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.custom_name_input.read(cx).text();
+        let bin = self.custom_bin_input.read(cx).text();
+        let args = self.custom_args_input.read(cx).text();
+        if self
+            .sidebar
+            .add_and_spawn_custom_agent(name, bin, args)
+            .is_some()
+        {
+            self.custom_name_input.update(cx, |i, cx| i.clear(cx));
+            self.custom_bin_input.update(cx, |i, cx| i.clear(cx));
+            self.custom_args_input.update(cx, |i, cx| i.clear(cx));
+            if let Some(window) = window {
+                let handle = self.agent_input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_provider_for_chat(
+        &mut self,
+        provider: ProviderKind,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let thread = self.sidebar.active_mut();
+            thread.config.provider = provider;
+            thread.config.model = provider.default_model().to_owned();
+            if matches!(
+                thread.config.harness,
+                HarnessKind::ExternalCli(_) | HarnessKind::CustomCli(_)
+            ) {
+                thread.config.harness = HarnessKind::Freehand;
+                thread.title = provider.label().to_owned();
+            }
+        }
+        self.sidebar.providers_open = false;
+        self.sidebar.editing_token_provider = None;
+        if let Some(window) = window {
+            let handle = self.agent_input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn begin_paste_provider_token(
+        &mut self,
+        provider: ProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.editing_token_provider = Some(provider);
+        self.provider_token_input.update(cx, |i, cx| i.clear(cx));
+        let handle = self.provider_token_input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn save_editing_provider_token(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self.sidebar.editing_token_provider else {
+            return;
+        };
+        let token = self.provider_token_input.read(cx).text();
+        if self.sidebar.save_provider_token(provider, token) {
+            self.provider_token_input.update(cx, |i, cx| i.clear(cx));
+            self.sidebar.editing_token_provider = None;
+            self.sidebar.oauth_status = Some(format!(
+                "{} connected & saved securely (mode 0600).",
+                provider.label()
+            ));
+            let thread = self.sidebar.active_mut();
+            thread.config.provider = provider;
+            thread.config.model = provider.default_model().to_owned();
+            if matches!(
+                thread.config.harness,
+                HarnessKind::ExternalCli(_) | HarnessKind::CustomCli(_)
+            ) {
+                thread.config.harness = HarnessKind::Freehand;
+                thread.title = provider.label().to_owned();
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_provider_oauth(
+        &mut self,
+        provider: ProviderKind,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sidebar.oauth_status = Some(format!("Starting {} OAuth…", provider.label()));
+        let rt = Arc::clone(&self.runtime);
+        cx.spawn(async move |this, cx| {
+            let launch_res = rt
+                .spawn(async move { start_provider_auth(provider).await })
+                .await
+                .unwrap_or_else(|e| Err(format!("OAuth task failed: {e}")));
+
+            let rx_to_wait = match launch_res {
+                Ok(OAuthLaunch::PkceCallback { authorize_url, rx }) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.open_new_tab(&authorize_url, cx);
+                        this.sidebar.oauth_pending_url = Some(authorize_url.clone());
+                        this.sidebar.oauth_status = Some(format!(
+                            "Opened {} OAuth in a Solar tab — approve access to connect automatically…",
+                            provider.label()
+                        ));
+                        cx.notify();
+                    });
+                    Some(rx)
+                }
+                Ok(OAuthLaunch::DeviceCode {
+                    verification_url,
+                    user_code,
+                    rx,
+                }) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.open_new_tab(&verification_url, cx);
+                        this.sidebar.oauth_pending_url = Some(verification_url.clone());
+                        this.sidebar.oauth_status = Some(format!(
+                            "{} OAuth opened in a tab · Code: {} — approve to connect automatically…",
+                            provider.label(),
+                            user_code
+                        ));
+                        cx.notify();
+                    });
+                    Some(rx)
+                }
+                Ok(OAuthLaunch::CliOAuthBridge { record, message }) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.sidebar.refresh_auth_store();
+                        this.sidebar.editing_token_provider = None;
+                        this.sidebar.oauth_pending_url = None;
+                        this.sidebar.oauth_status = Some(message.clone());
+                        let thread = this.sidebar.active_mut();
+                        thread.config.provider = provider;
+                        thread.config.model = provider.default_model().to_owned();
+                        if matches!(
+                            thread.config.harness,
+                            HarnessKind::ExternalCli(_) | HarnessKind::CustomCli(_)
+                        ) {
+                            thread.config.harness = HarnessKind::Freehand;
+                            thread.title = provider.label().to_owned();
+                        }
+                        thread.items.push(ThreadItem::Notice {
+                            text: format!(
+                                "{} ({}) connected. Ready to chat.",
+                                provider.label(),
+                                record
+                                    .account_label
+                                    .as_deref()
+                                    .unwrap_or(&record.auth_method)
+                            ),
+                            is_error: false,
+                        });
+                        cx.notify();
+                    });
+                    None
+                }
+                Ok(OAuthLaunch::WebSignIn { signin_url }) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.open_new_tab(&signin_url, cx);
+                        this.sidebar.oauth_pending_url = Some(signin_url.clone());
+                        this.sidebar.editing_token_provider = Some(provider);
+                        this.sidebar.oauth_status = Some(format!(
+                            "Opened {} sign-in in a tab. Copy your key/token and paste below.",
+                            provider.label()
+                        ));
+                        this.provider_token_input.update(cx, |i, cx| i.clear(cx));
+                        cx.notify();
+                    });
+                    None
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.sidebar.oauth_status = Some(err);
+                        cx.notify();
+                    });
+                    None
+                }
+            };
+
+            if let Some(rx) = rx_to_wait {
+                let result = rt.spawn(async move { rx.await }).await;
+                let _ = this.update(cx, |this, cx| {
+                    match result {
+                        Ok(Ok(Ok(rec))) => {
+                            this.sidebar.refresh_auth_store();
+                            this.sidebar.editing_token_provider = None;
+                            this.sidebar.oauth_pending_url = None;
+                            let via = rec
+                                .account_label
+                                .as_deref()
+                                .unwrap_or(&rec.auth_method);
+                            this.sidebar.oauth_status =
+                                Some(format!("{} connected via {}!", provider.label(), via));
+                            let thread = this.sidebar.active_mut();
+                            thread.config.provider = provider;
+                            thread.config.model = rec
+                                .model_override
+                                .clone()
+                                .unwrap_or_else(|| provider.default_model().to_owned());
+                            if matches!(
+                                thread.config.harness,
+                                HarnessKind::ExternalCli(_) | HarnessKind::CustomCli(_)
+                            ) {
+                                thread.config.harness = HarnessKind::Freehand;
+                                thread.title = provider.label().to_owned();
+                            }
+                            thread.items.push(ThreadItem::Notice {
+                                text: format!(
+                                    "{} OAuth connected ({}). Ready to chat.",
+                                    provider.label(),
+                                    thread.config.model
+                                ),
+                                is_error: false,
+                            });
+                        }
+                        Ok(Ok(Err(err))) => {
+                            this.sidebar.oauth_status =
+                                Some(format!("{} OAuth failed: {err}", provider.label()));
+                        }
+                        _ => {
+                            this.sidebar.oauth_status =
+                                Some(format!("{} OAuth session ended.", provider.label()));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
         cx.notify();
     }
 
@@ -801,38 +1163,118 @@ impl SolarBrowser {
         &mut self,
         ev: &KeyDownEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let key = ev.keystroke.key.clone();
         let key_char = ev.keystroke.key_char.clone();
+        let platform = ev.keystroke.modifiers.platform;
+        let alt = ev.keystroke.modifiers.alt;
+        let ctrl = ev.keystroke.modifiers.control;
+        let shift = ev.keystroke.modifiers.shift;
+
+        // Handle macOS Cmd+V paste directly from system clipboard into Chromium viewport
+        if platform && !ctrl && key.eq_ignore_ascii_case("v") {
+            if let Some(item) = cx.read_from_clipboard()
+                && let Some(text) = item.text()
+                && !text.is_empty()
+            {
+                let engine = self.engine.clone();
+                self.runtime.spawn(async move {
+                    let _ = engine.insert_text(&text).await;
+                });
+            }
+            return;
+        }
+
+        // CDP modifier bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8
         let mut mods = 0;
-        if ev.keystroke.modifiers.alt {
+        if alt {
             mods |= 1;
         }
-        if ev.keystroke.modifiers.control {
+        if ctrl {
             mods |= 2;
         }
-        if ev.keystroke.modifiers.platform {
+        if platform {
             mods |= 4;
         }
-        if ev.keystroke.modifiers.shift {
+        if shift {
             mods |= 8;
         }
+
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             let mapped = match key.as_str() {
-                "enter" => "Enter",
+                "enter" | "return" => "Enter",
                 "backspace" => "Backspace",
+                "delete" => "Delete",
                 "tab" => "Tab",
                 "escape" => "Escape",
+                "space" => " ",
                 "up" => "ArrowUp",
                 "down" => "ArrowDown",
                 "left" => "ArrowLeft",
                 "right" => "ArrowRight",
+                "home" => "Home",
+                "end" => "End",
+                "pageup" => "PageUp",
+                "pagedown" => "PageDown",
                 other => other,
             };
+
+            // Explicit Chromium editing commands so Backspace/Delete/Cmd+A/X/C/Z work
+            // reliably in every <input>, <textarea>, and contenteditable on macOS.
+            let commands: Vec<&'static str> = if mapped == "Backspace" {
+                if platform {
+                    vec!["deleteToBeginningOfLine"]
+                } else if alt {
+                    vec!["deleteWordBackward"]
+                } else {
+                    vec!["deleteBackward"]
+                }
+            } else if mapped == "Delete" {
+                if alt {
+                    vec!["deleteWordForward"]
+                } else {
+                    vec!["deleteForward"]
+                }
+            } else if platform && !ctrl {
+                match key.to_ascii_lowercase().as_str() {
+                    "a" => vec!["selectAll"],
+                    "c" => vec!["copy"],
+                    "x" => vec!["cut"],
+                    "z" if shift => vec!["redo"],
+                    "z" => vec!["undo"],
+                    _ => vec![],
+                }
+            } else {
+                vec![]
+            };
+
+            let effective_text = if mapped == " " {
+                Some(" ")
+            } else if matches!(
+                mapped,
+                "Backspace"
+                    | "Delete"
+                    | "Tab"
+                    | "Escape"
+                    | "ArrowUp"
+                    | "ArrowDown"
+                    | "ArrowLeft"
+                    | "ArrowRight"
+                    | "Home"
+                    | "End"
+                    | "PageUp"
+                    | "PageDown"
+            ) || !commands.is_empty()
+            {
+                None
+            } else {
+                key_char.as_deref()
+            };
+
             let _ = engine
-                .dispatch_key(mapped, key_char.as_deref(), mods)
+                .dispatch_key_with_commands(mapped, effective_text, mods, &commands)
                 .await;
         });
     }
@@ -2023,13 +2465,21 @@ impl SolarBrowser {
             })
     }
 
-    /// Floating Liquid Glass Agent Inspector: conversation-first layout with collapsible settings.
+    /// Floating Liquid Glass Agent Inspector: chat-first interface with `+` Agent Launcher,
+    /// custom CLI tool builder, and built-in OAuth / AI Provider sign-in.
     fn render_agent_sidebar(&self, theme: SolarTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_harness = self.sidebar.config.harness;
-        let active_provider = self.sidebar.config.provider;
+        let active_thread = self.sidebar.active();
+        let active_harness = active_thread.config.harness.clone();
+        let active_provider = active_thread.config.provider;
+        let active_model = active_thread.config.model.clone();
+        let include_tab_ctx = active_thread.config.include_active_tab_context;
         let settings_open = self.sidebar.settings_open;
+        let launcher_open = self.sidebar.launcher_open;
+        let providers_open = self.sidebar.providers_open;
+        let any_drawer_open = launcher_open || providers_open || settings_open;
+        let custom_form_open = self.sidebar.custom_form_open;
         let workflows = builtin_workflows();
-        let meter = &self.sidebar.meter;
+        let meter = &active_thread.meter;
         let compact_meter = format!(
             "{} steps · {} tok · ${:.3}",
             meter.steps,
@@ -2037,11 +2487,33 @@ impl SolarBrowser {
             meter.estimated_cost_usd
         );
 
+        let header_subtitle = match &active_harness {
+            HarnessKind::ExternalCli(cli) => format!("{} · CLI", cli.label()),
+            HarnessKind::CustomCli(c) => format!("{} · Custom CLI", c.name),
+            HarnessKind::Freehand | HarnessKind::BrowserAgent => {
+                let short_model = active_model
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&active_model);
+                format!("{} · {}", active_provider.label(), short_model)
+            }
+        };
+
+        let installed_clis: Vec<_> = self
+            .sidebar
+            .detected_clis
+            .iter()
+            .filter(|c| c.is_installed())
+            .cloned()
+            .collect();
+
         div()
             .flex()
             .flex_col()
-            .w(px(360.0))
+            .flex_shrink_0()
+            .w(px(400.0))
             .h_full()
+            .min_h_0()
             .rounded(theme.radius_xl())
             .overflow_hidden()
             .bg(theme.sidebar_glass)
@@ -2053,18 +2525,25 @@ impl SolarBrowser {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
-                    .h(px(46.0))
+                    .h(px(48.0))
                     .px(px(14.0))
+                    .gap(px(8.0))
                     .border_b_1()
                     .border_color(theme.border_subtle)
                     .child(
                         div()
+                            .id("agent-header-subtitle-btn")
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(8.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_providers_drawer(cx);
+                            }))
                             .child(
                                 div()
                                     .flex()
@@ -2087,13 +2566,26 @@ impl SolarBrowser {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .text_color(theme.text_muted)
-                                            .child(format!(
-                                                "{} · {}",
-                                                active_harness.label(),
-                                                active_provider.label()
-                                            )),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .size(px(5.5))
+                                                    .rounded_full()
+                                                    .bg(if self.sidebar.running {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.success
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(header_subtitle),
+                                            ),
                                     ),
                             ),
                     )
@@ -2103,11 +2595,27 @@ impl SolarBrowser {
                             .flex_row()
                             .items_center()
                             .gap(px(2.0))
-                            .child(icon_btn(
-                                "new-thread-btn",
+                            .child(icon_btn_tinted(
+                                "launch-agent-btn",
                                 ICON_PLUS,
+                                if launcher_open {
+                                    theme.accent
+                                } else {
+                                    theme.control_tint()
+                                },
                                 theme,
-                                cx.listener(|this, _, _, cx| this.new_agent_thread(cx)),
+                                cx.listener(|this, _, _, cx| this.toggle_agent_launcher(cx)),
+                            ))
+                            .child(icon_btn_tinted(
+                                "toggle-providers-btn",
+                                ICON_KEY,
+                                if providers_open {
+                                    theme.accent
+                                } else {
+                                    theme.control_tint()
+                                },
+                                theme,
+                                cx.listener(|this, _, _, cx| this.toggle_providers_drawer(cx)),
                             ))
                             .child(icon_btn_tinted(
                                 "toggle-agent-settings-btn",
@@ -2120,6 +2628,10 @@ impl SolarBrowser {
                                 theme,
                                 cx.listener(|this, _, _, cx| {
                                     this.sidebar.settings_open = !this.sidebar.settings_open;
+                                    if this.sidebar.settings_open {
+                                        this.sidebar.launcher_open = false;
+                                        this.sidebar.providers_open = false;
+                                    }
                                     cx.notify();
                                 }),
                             ))
@@ -2134,18 +2646,950 @@ impl SolarBrowser {
                             )),
                     ),
             )
-            // Collapsible Settings Drawer (keeps conversation serene by default)
-            .when(settings_open, |el| {
+            // Multi-Thread Session Strip (when > 1 agent threads are open)
+            .when(self.sidebar.threads.len() > 1, |el| {
+                let active_idx = self.sidebar.active_thread;
+                let total_threads = self.sidebar.threads.len();
                 el.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .px(px(14.0))
-                        .py(px(12.0))
-                        .gap(px(10.0))
-                        .bg(theme.input_bg)
+                        .flex_row()
+                        .flex_wrap()
+                        .flex_shrink_0()
+                        .items_center()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .gap(px(6.0))
                         .border_b_1()
                         .border_color(theme.border_subtle)
+                        .children(self.sidebar.threads.iter().enumerate().map(|(idx, th)| {
+                            let is_active = idx == active_idx;
+                            let mut pill = div()
+                                .id(("agent-thread-pill", idx))
+                                .flex()
+                                .flex_row()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(6.0))
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(theme.radius_pill())
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sidebar.switch_thread(idx);
+                                    this.chat_scroll.scroll_to_bottom();
+                                    cx.notify();
+                                }));
+                            pill = if is_active {
+                                pill.bg(theme.glass_pill_bg())
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .text_color(theme.text_primary)
+                            } else {
+                                pill.text_color(theme.text_muted)
+                                    .hover(|s| s.bg(theme.hover_bg).text_color(theme.text_primary))
+                            };
+                            pill.child(th.title.clone()).when(total_threads > 1, |el| {
+                                el.child(
+                                    div()
+                                        .id(("close-thread-btn", idx))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(14.0))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.sidebar.close_thread(idx);
+                                            cx.notify();
+                                        }))
+                                        .child(icon_element(ICON_CLOSE, theme.text_muted, 9.0)),
+                                )
+                            })
+                        })),
+                )
+            })
+            // `+` Launch Agent Sheet (full-height scrollable — never crowds the chat below)
+            .when(launcher_open, |el| {
+                let custom_agents = self.sidebar.custom_store.agents().to_vec();
+                el.child(
+                    div()
+                        .id("agent-launcher-drawer")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(14.0))
+                        .py(px(14.0))
+                        .gap(px(14.0))
+                        .bg(theme.input_bg)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_primary)
+                                        .child("Launch Agent Session"),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-launcher-sheet-btn")
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(theme.radius_pill())
+                                        .cursor_pointer()
+                                        .bg(theme.card_bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_secondary)
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar.launcher_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child("Back to Chat"),
+                                ),
+                        )
+                        // Section 1: Installed CLI Harnesses
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text_muted)
+                                        .child("LAUNCH CLI HARNESS"),
+                                )
+                                .children(self.sidebar.detected_clis.iter().enumerate().map(
+                                    |(idx, det)| {
+                                        let kind = det.kind;
+                                        let installed = det.is_installed();
+                                        div()
+                                            .id(("launch-cli-row", idx))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(10.0))
+                                            .py(px(7.0))
+                                            .rounded(theme.radius_md())
+                                            .cursor_pointer()
+                                            .bg(theme.card_bg)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .hover(|s| {
+                                                s.bg(theme.hover_bg)
+                                                    .border_color(theme.border_strong)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.spawn_agent_session(
+                                                    HarnessKind::ExternalCli(kind),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .child(div().size(px(6.5)).rounded_full().bg(
+                                                        if installed {
+                                                            theme.success
+                                                        } else {
+                                                            theme.text_muted
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(theme.text_primary)
+                                                                    .child(kind.label()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(theme.text_muted)
+                                                                    .child(det.display_path()),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(theme.radius_pill())
+                                                    .bg(if installed {
+                                                        theme.accent_soft
+                                                    } else {
+                                                        theme.surface_bg
+                                                    })
+                                                    .text_size(px(9.5))
+                                                    .text_color(if installed {
+                                                        theme.accent_text
+                                                    } else {
+                                                        theme.text_muted
+                                                    })
+                                                    .child(if installed {
+                                                        "Launch"
+                                                    } else {
+                                                        "Missing"
+                                                    }),
+                                            )
+                                    },
+                                )),
+                        )
+                        // Section 2: Custom CLI Agents + Inline Definition Form
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child("CUSTOM CLI AGENTS"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("toggle-custom-cli-form-btn")
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(theme.radius_pill())
+                                                .cursor_pointer()
+                                                .bg(theme.accent_soft)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.accent_text)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.sidebar.custom_form_open =
+                                                        !this.sidebar.custom_form_open;
+                                                    if this.sidebar.custom_form_open {
+                                                        let h = this
+                                                            .custom_name_input
+                                                            .read(cx)
+                                                            .focus_handle(cx);
+                                                        window.focus(&h, cx);
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(if custom_form_open {
+                                                    "Cancel"
+                                                } else {
+                                                    "+ Add CLI Tool"
+                                                }),
+                                        ),
+                                )
+                                .children(custom_agents.into_iter().enumerate().map(|(idx, agent)| {
+                                    let id = agent.id;
+                                    let agent_launch = agent.clone();
+                                    let resolved = agent.resolve_binary().is_some();
+                                    div()
+                                        .id(("custom-cli-row", idx))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(theme.radius_md())
+                                        .cursor_pointer()
+                                        .bg(theme.card_bg)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(|s| {
+                                            s.bg(theme.hover_bg)
+                                                .border_color(theme.border_strong)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.spawn_agent_session(
+                                                HarnessKind::CustomCli(agent_launch.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(div().size(px(6.0)).rounded_full().bg(
+                                                    if resolved {
+                                                        theme.success
+                                                    } else {
+                                                        theme.text_muted
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(theme.text_primary)
+                                                                .child(agent.name.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(9.5))
+                                                                .text_color(theme.text_muted)
+                                                                .child(format!(
+                                                                    "{} {}",
+                                                                    agent.binary,
+                                                                    agent.args_template
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("del-custom-cli", idx))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .size(px(18.0))
+                                                .rounded_full()
+                                                .hover(|s| s.bg(theme.danger_soft))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.sidebar.remove_custom_agent(id);
+                                                    cx.notify();
+                                                }))
+                                                .child(icon_element(
+                                                    ICON_CLOSE,
+                                                    theme.text_muted,
+                                                    10.0,
+                                                )),
+                                        )
+                                }))
+                                .when(custom_form_open, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .p(px(9.0))
+                                            .gap(px(6.0))
+                                            .rounded(theme.radius_md())
+                                            .bg(theme.card_bg)
+                                            .border_1()
+                                            .border_color(theme.border_strong)
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(theme.radius_sm())
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .child(self.custom_name_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(theme.radius_sm())
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .child(self.custom_bin_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(theme.radius_sm())
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .child(self.custom_args_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(
+                                                        "Placeholders: {prompt} {url} {cdp_url} {context_file}",
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("save-custom-cli-btn")
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .py(px(6.0))
+                                                    .rounded(theme.radius_pill())
+                                                    .cursor_pointer()
+                                                    .bg(theme.accent)
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.accent_ink)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.save_custom_cli_agent(Some(window), cx);
+                                                    }))
+                                                    .child("Save & Launch Custom CLI"),
+                                            ),
+                                    )
+                                }),
+                        )
+                        // Section 3: Built-in Harnesses
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text_muted)
+                                        .child("BUILT-IN BROWSER AGENTS"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .gap(px(6.0))
+                                        .children([
+                                            (
+                                                "launch-freehand-btn",
+                                                "Freehand",
+                                                "Bash + tab JSON",
+                                                HarnessKind::Freehand,
+                                            ),
+                                            (
+                                                "launch-browser-agent-btn",
+                                                "Browser Agent",
+                                                "Live CDP tools",
+                                                HarnessKind::BrowserAgent,
+                                            ),
+                                        ]
+                                        .into_iter()
+                                        .map(|(id, title, sub, harness)| {
+                                            div()
+                                                .id(id)
+                                                .flex()
+                                                .flex_col()
+                                                .flex_1()
+                                                .px(px(10.0))
+                                                .py(px(7.0))
+                                                .rounded(theme.radius_md())
+                                                .cursor_pointer()
+                                                .bg(theme.card_bg)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .hover(|s| {
+                                                    s.bg(theme.hover_bg)
+                                                        .border_color(theme.border_strong)
+                                                })
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.spawn_agent_session(
+                                                        harness.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.text_primary)
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(9.5))
+                                                        .text_color(theme.text_muted)
+                                                        .child(sub),
+                                                )
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            // Built-in OAuth & AI Providers Sheet (full-height scrollable + Model Picker)
+            .when(providers_open, |el| {
+                let editing = self.sidebar.editing_token_provider;
+                let status_msg = self.sidebar.oauth_status.clone();
+                let pending_url = self.sidebar.oauth_pending_url.clone();
+                let active_models = active_provider.available_models();
+                el.child(
+                    div()
+                        .id("providers-oauth-drawer")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(14.0))
+                        .py(px(14.0))
+                        .gap(px(10.0))
+                        .bg(theme.input_bg)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_primary)
+                                        .child("AI Providers & OAuth"),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-providers-sheet-btn")
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(theme.radius_pill())
+                                        .cursor_pointer()
+                                        .bg(theme.card_bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_secondary)
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar.providers_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child("Back to Chat"),
+                                ),
+                        )
+                        // Active Provider Model Selector (works for OpenRouter + every provider)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .p(px(10.0))
+                                .gap(px(6.0))
+                                .rounded(theme.radius_md())
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(theme.text_muted)
+                                        .child(format!(
+                                            "MODEL ({})",
+                                            active_provider.label().to_uppercase()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(5.0))
+                                        .children(active_models.iter().enumerate().map(
+                                            |(m_idx, &model_id)| {
+                                                let selected = active_model == model_id;
+                                                let display =
+                                                    model_id.rsplit('/').next().unwrap_or(model_id);
+                                                let mut pill = div()
+                                                    .id(("prov-model-pill", m_idx))
+                                                    .px(px(8.0))
+                                                    .py(px(3.5))
+                                                    .rounded(theme.radius_pill())
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.0))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.sidebar.active_mut().config.model =
+                                                            model_id.to_owned();
+                                                        cx.notify();
+                                                    }));
+                                                pill = if selected {
+                                                    pill.bg(theme.accent_soft)
+                                                        .border_1()
+                                                        .border_color(theme.accent)
+                                                        .text_color(theme.accent_text)
+                                                } else {
+                                                    pill.bg(theme.surface_bg)
+                                                        .border_1()
+                                                        .border_color(theme.border_subtle)
+                                                        .text_color(theme.text_secondary)
+                                                        .hover(|s| {
+                                                            s.bg(theme.hover_bg)
+                                                                .text_color(theme.text_primary)
+                                                        })
+                                                };
+                                                pill.child(display)
+                                            },
+                                        )),
+                                ),
+                        )
+                        .when_some(status_msg, |el, msg| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.accent_soft)
+                                    .border_1()
+                                    .border_color(theme.accent)
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.accent_text)
+                                            .child(msg),
+                                    )
+                                    .when_some(pending_url, |el, url| {
+                                        el.child(
+                                            div()
+                                                .id("open-oauth-system-browser-btn")
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(5.0))
+                                                .py(px(4.0))
+                                                .px(px(8.0))
+                                                .rounded(theme.radius_pill())
+                                                .cursor_pointer()
+                                                .bg(theme.accent)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.accent_ink)
+                                                .on_click(cx.listener(move |_, _, _, _| {
+                                                    let _ = std::process::Command::new("open")
+                                                        .arg(&url)
+                                                        .spawn();
+                                                }))
+                                                .child(
+                                                    "Open in System Browser (for Google SSO)",
+                                                ),
+                                        )
+                                    }),
+                            )
+                        })
+                        .children(AgentSidebarState::all_providers().iter().enumerate().map(|(idx, &prov)| {
+                            let connected = self.sidebar.is_provider_connected(prov);
+                            let stored = self.sidebar.has_stored_token(prov);
+                            let is_active = prov == active_provider
+                                && !matches!(
+                                    active_harness,
+                                    HarnessKind::ExternalCli(_) | HarnessKind::CustomCli(_)
+                                );
+                            let is_cloud = ProviderKind::oauth_providers().contains(&prov);
+                            let pkce_native = prov.supports_native_pkce_oauth();
+                            let is_editing = editing == Some(prov);
+                            let sub_label = self
+                                .sidebar
+                                .auth_store
+                                .get(prov)
+                                .and_then(|r| r.account_label.clone())
+                                .unwrap_or_else(|| {
+                                    if connected && !stored && !prov.env_key_names().is_empty() {
+                                        format!("env: {} · {}", prov.env_key_names()[0], prov.default_model())
+                                    } else {
+                                        prov.default_model().to_owned()
+                                    }
+                                });
+
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id(("oauth-prov-row", idx))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .px(px(10.0))
+                                        .py(px(8.0))
+                                        .rounded(theme.radius_md())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let thread = this.sidebar.active_mut();
+                                            if thread.config.provider != prov {
+                                                thread.config.provider = prov;
+                                                thread.config.model = prov.default_model().to_owned();
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .bg(if is_active {
+                                            theme.glass_pill_bg()
+                                        } else {
+                                            theme.card_bg.into()
+                                        })
+                                        .border_1()
+                                        .border_color(if is_active {
+                                            theme.accent
+                                        } else {
+                                            theme.border_subtle
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .child(div().size(px(6.0)).rounded_full().bg(
+                                                    if connected {
+                                                        theme.success
+                                                    } else {
+                                                        theme.text_muted
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(theme.text_primary)
+                                                                .child(prov.label()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(9.5))
+                                                                .text_color(theme.text_muted)
+                                                                .child(sub_label),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .when(is_cloud, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id(("oauth-signin-btn", idx))
+                                                            .px(px(7.0))
+                                                            .py(px(2.5))
+                                                            .rounded(theme.radius_pill())
+                                                            .cursor_pointer()
+                                                            .bg(if pkce_native {
+                                                                theme.accent_soft
+                                                            } else {
+                                                                theme.surface_bg
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if pkce_native {
+                                                                theme.accent
+                                                            } else {
+                                                                theme.border
+                                                            })
+                                                            .text_size(px(9.5))
+                                                            .text_color(if pkce_native {
+                                                                theme.accent_text
+                                                            } else {
+                                                                theme.text_secondary
+                                                            })
+                                                            .hover(|s| s.bg(theme.hover_bg))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.start_provider_oauth(
+                                                                        prov, window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child(if pkce_native {
+                                                                "OAuth"
+                                                            } else {
+                                                                "Sign in"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("paste-key-btn", idx))
+                                                            .px(px(6.0))
+                                                            .py(px(2.5))
+                                                            .rounded(theme.radius_pill())
+                                                            .cursor_pointer()
+                                                            .bg(theme.surface_bg)
+                                                            .border_1()
+                                                            .border_color(theme.border_subtle)
+                                                            .text_size(px(9.5))
+                                                            .text_color(theme.text_muted)
+                                                            .hover(|s| {
+                                                                s.bg(theme.hover_bg)
+                                                                    .text_color(theme.text_primary)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.begin_paste_provider_token(
+                                                                        prov, window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("Key"),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .id(("use-prov-btn", idx))
+                                                        .px(px(7.0))
+                                                        .py(px(2.5))
+                                                        .rounded(theme.radius_pill())
+                                                        .cursor_pointer()
+                                                        .bg(if is_active {
+                                                            theme.accent.into()
+                                                        } else {
+                                                            theme.glass_pill_bg()
+                                                        })
+                                                        .text_size(px(9.5))
+                                                        .text_color(if is_active {
+                                                            theme.accent_ink
+                                                        } else {
+                                                            theme.text_primary
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.select_provider_for_chat(
+                                                                    prov,
+                                                                    Some(window),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(if is_active {
+                                                            "Active"
+                                                        } else {
+                                                            "Chat"
+                                                        }),
+                                                )
+                                                .when(stored, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id(("disconnect-prov-btn", idx))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(18.0))
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(theme.danger_soft))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.sidebar
+                                                                        .disconnect_provider(prov);
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child(icon_element(
+                                                                ICON_CLOSE,
+                                                                theme.text_muted,
+                                                                9.5,
+                                                            )),
+                                                    )
+                                                }),
+                                        ),
+                                )
+                                .when(is_editing, |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .p(px(6.0))
+                                            .rounded(theme.radius_sm())
+                                            .bg(theme.surface_bg)
+                                            .border_1()
+                                            .border_color(theme.accent)
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(self.provider_token_input.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("save-token-btn", idx))
+                                                    .px(px(9.0))
+                                                    .py(px(4.0))
+                                                    .rounded(theme.radius_pill())
+                                                    .cursor_pointer()
+                                                    .bg(theme.accent)
+                                                    .text_size(px(10.0))
+                                                    .text_color(theme.accent_ink)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.save_editing_provider_token(cx);
+                                                    }))
+                                                    .child("Save"),
+                                            ),
+                                    )
+                                })
+                        })),
+                )
+            })
+            // Collapsible Settings Sheet (full-height scrollable with Model Picker)
+            .when(settings_open, |el| {
+                let all_harnesses = self.sidebar.all_harnesses();
+                let active_models = active_provider.available_models();
+                el.child(
+                    div()
+                        .id("agent-settings-drawer")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .px(px(14.0))
+                        .py(px(14.0))
+                        .gap(px(14.0))
+                        .bg(theme.input_bg)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_primary)
+                                        .child("Agent Settings"),
+                                )
+                                .child(
+                                    div()
+                                        .id("close-settings-sheet-btn")
+                                        .px(px(9.0))
+                                        .py(px(3.0))
+                                        .rounded(theme.radius_pill())
+                                        .cursor_pointer()
+                                        .bg(theme.card_bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_secondary)
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.sidebar.settings_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child("Back to Chat"),
+                                ),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -2155,7 +3599,7 @@ impl SolarBrowser {
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(theme.text_muted)
-                                        .child("Harness"),
+                                        .child(format!("Model ({})", active_provider.label())),
                                 )
                                 .child(
                                     div()
@@ -2163,9 +3607,61 @@ impl SolarBrowser {
                                         .flex_row()
                                         .flex_wrap()
                                         .gap(px(4.0))
-                                        .children(AgentSidebarState::all_harnesses().iter().enumerate().map(
-                                            |(idx, &harness)| {
+                                        .children(active_models.iter().enumerate().map(
+                                            |(m_idx, &model_id)| {
+                                                let selected = active_model == model_id;
+                                                let mut pill = div()
+                                                    .id(("settings-model-pill", m_idx))
+                                                    .px(px(8.0))
+                                                    .py(px(3.5))
+                                                    .rounded(theme.radius_pill())
+                                                    .cursor_pointer()
+                                                    .text_size(px(10.5))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.sidebar.active_mut().config.model =
+                                                            model_id.to_owned();
+                                                        cx.notify();
+                                                    }));
+                                                pill = if selected {
+                                                    pill.bg(theme.accent_soft)
+                                                        .border_1()
+                                                        .border_color(theme.accent)
+                                                        .text_color(theme.accent_text)
+                                                } else {
+                                                    pill.bg(theme.card_bg)
+                                                        .text_color(theme.text_secondary)
+                                                        .hover(|s| {
+                                                            s.bg(theme.hover_bg)
+                                                                .text_color(theme.text_primary)
+                                                        })
+                                                };
+                                                pill.child(model_id)
+                                            },
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child("Active Harness"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(4.0))
+                                        .children(all_harnesses.into_iter().enumerate().map(
+                                            |(idx, harness)| {
                                                 let selected = harness == active_harness;
+                                                let label = harness.label();
+                                                let harness_click = harness.clone();
                                                 let mut pill = div()
                                                     .id(("harness-pill", idx))
                                                     .px(px(9.0))
@@ -2174,7 +3670,8 @@ impl SolarBrowser {
                                                     .cursor_pointer()
                                                     .text_size(px(11.0))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.sidebar.config.harness = harness;
+                                                        this.sidebar.active_mut().config.harness =
+                                                            harness_click.clone();
                                                         cx.notify();
                                                     }));
                                                 pill = if selected {
@@ -2189,69 +3686,7 @@ impl SolarBrowser {
                                                                 .text_color(theme.text_primary)
                                                         })
                                                 };
-                                                pill.child(harness.label())
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.text_muted)
-                                        .child("Model Provider"),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(4.0))
-                                        .children(AgentSidebarState::all_providers().iter().enumerate().map(
-                                            |(idx, &provider)| {
-                                                let selected = provider == active_provider;
-                                                let ready = provider.has_credentials();
-                                                let mut pill = div()
-                                                    .id(("provider-pill", idx))
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(theme.radius_pill())
-                                                    .cursor_pointer()
-                                                    .text_size(px(10.5))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.sidebar.config.provider = provider;
-                                                        this.sidebar.config.model =
-                                                            provider.default_model().to_owned();
-                                                        cx.notify();
-                                                    }));
-                                                pill = if selected {
-                                                    pill.bg(theme.glass_pill_bg())
-                                                        .border_1()
-                                                        .border_color(theme.border_strong)
-                                                        .text_color(theme.text_primary)
-                                                } else {
-                                                    pill.text_color(theme.text_secondary)
-                                                        .hover(|s| {
-                                                            s.bg(theme.hover_bg)
-                                                                .text_color(theme.text_primary)
-                                                        })
-                                                };
-                                                pill.child(div().size(px(5.0)).rounded_full().bg(
-                                                    if ready {
-                                                        theme.success
-                                                    } else {
-                                                        theme.text_muted
-                                                    },
-                                                ))
-                                                .child(provider.label())
+                                                pill.child(label)
                                             },
                                         )),
                                 ),
@@ -2269,33 +3704,33 @@ impl SolarBrowser {
                                         .py(px(3.0))
                                         .rounded(theme.radius_pill())
                                         .cursor_pointer()
-                                        .bg(if self.sidebar.config.include_active_tab_context {
+                                        .bg(if include_tab_ctx {
                                             theme.success_soft
                                         } else {
                                             theme.card_bg
                                         })
                                         .border_1()
-                                        .border_color(
-                                            if self.sidebar.config.include_active_tab_context {
-                                                theme.success
-                                            } else {
-                                                theme.border
-                                            },
-                                        )
+                                        .border_color(if include_tab_ctx {
+                                            theme.success
+                                        } else {
+                                            theme.border
+                                        })
                                         .text_size(px(10.5))
-                                        .text_color(
-                                            if self.sidebar.config.include_active_tab_context {
-                                                theme.success
-                                            } else {
-                                                theme.text_muted
-                                            },
-                                        )
+                                        .text_color(if include_tab_ctx {
+                                            theme.success
+                                        } else {
+                                            theme.text_muted
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.sidebar.config.include_active_tab_context =
-                                                !this.sidebar.config.include_active_tab_context;
+                                            let c = &mut this
+                                                .sidebar
+                                                .active_mut()
+                                                .config
+                                                .include_active_tab_context;
+                                            *c = !*c;
                                             cx.notify();
                                         }))
-                                        .child(if self.sidebar.config.include_active_tab_context {
+                                        .child(if include_tab_ctx {
                                             "Tab Context: On"
                                         } else {
                                             "Tab Context: Off"
@@ -2331,22 +3766,26 @@ impl SolarBrowser {
                         ),
                 )
             })
-            // Conversation & Tool Trace Timeline (or serene Welcome empty state)
-            .child(if self.sidebar.items.is_empty() {
-                div()
-                    .id("agent-empty-state")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .justify_center()
-                    .px(px(18.0))
-                    .gap(px(16.0))
+            // Chat-Style Timeline (only rendered when no full-height sheet is open — zero crowding!)
+            .when(!any_drawer_open, |el| {
+                el.child(if active_thread.items.is_empty() {
+                    div()
+                        .id("agent-empty-state")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .justify_center()
+                        .px(px(18.0))
+                        .py(px(16.0))
+                        .gap(px(16.0))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .flex()
@@ -2368,9 +3807,84 @@ impl SolarBrowser {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .text_size(px(11.0))
                                     .text_color(theme.text_muted)
                                     .child(active_harness.short_description()),
+                            ),
+                    )
+                    // Quick-launch pills for detected CLIs + Connect AI Providers
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .justify_center()
+                            .gap(px(5.0))
+                            .children(installed_clis.into_iter().enumerate().map(|(idx, det)| {
+                                let kind = det.kind;
+                                let is_cur = active_harness == HarnessKind::ExternalCli(kind);
+                                div()
+                                    .id(("quick-cli-pill", idx))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(theme.radius_pill())
+                                    .cursor_pointer()
+                                    .bg(if is_cur {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.card_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if is_cur {
+                                        theme.accent
+                                    } else {
+                                        theme.border
+                                    })
+                                    .text_size(px(10.5))
+                                    .text_color(if is_cur {
+                                        theme.accent_text
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .hover(|s| s.bg(theme.hover_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.spawn_agent_session(
+                                            HarnessKind::ExternalCli(kind),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(div().size(px(5.5)).rounded_full().bg(theme.success))
+                                    .child(kind.label())
+                            }))
+                            .child(
+                                div()
+                                    .id("quick-connect-providers-pill")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(theme.radius_pill())
+                                    .cursor_pointer()
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_secondary)
+                                    .hover(|s| {
+                                        s.bg(theme.hover_bg).text_color(theme.text_primary)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_providers_drawer(cx);
+                                    }))
+                                    .child(icon_element(ICON_KEY, theme.accent, 11.0))
+                                    .child("Connect AI"),
                             ),
                     )
                     .child(
@@ -2387,7 +3901,7 @@ impl SolarBrowser {
                                     .items_center()
                                     .justify_between()
                                     .px(px(12.0))
-                                    .py(px(9.0))
+                                    .py(px(8.5))
                                     .rounded(theme.radius_md())
                                     .cursor_pointer()
                                     .bg(theme.card_bg)
@@ -2422,179 +3936,206 @@ impl SolarBrowser {
                             })),
                     )
                     .into_any_element()
-            } else {
-                div()
-                    .id("agent-timeline")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p(px(14.0))
-                    .gap(px(10.0))
-                    .children(self.sidebar.items.iter().map(|item| match item {
-                        ThreadItem::User { text, timestamp } => div()
-                            .flex()
-                            .flex_col()
-                            .p(px(11.0))
-                            .gap(px(4.0))
-                            .rounded(theme.radius_lg())
-                            .bg(theme.accent_soft)
-                            .border_1()
-                            .border_color(theme.accent)
-                            .child(
+                } else {
+                    let speaker_label = match &active_harness {
+                        HarnessKind::ExternalCli(cli) => cli.label().to_owned(),
+                        HarnessKind::CustomCli(c) => c.name.clone(),
+                        HarnessKind::Freehand | HarnessKind::BrowserAgent => {
+                            format!("{} · {}", active_provider.label(), active_harness.label())
+                        }
+                    };
+                    let waiting_for_reply = self.sidebar.running
+                        && !matches!(
+                            active_thread.items.last(),
+                            Some(ThreadItem::Assistant { text, .. }) if !text.is_empty()
+                        );
+                    div()
+                        .id("agent-timeline")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.chat_scroll)
+                        .p(px(16.0))
+                        .gap(px(12.0))
+                        .children(active_thread.items.iter().map(|item| match item {
+                            // Right-aligned User chat bubble
+                            ThreadItem::User { text, timestamp } => div()
+                                .flex()
+                                .flex_col()
+                                .ml(px(36.0))
+                                .px(px(13.0))
+                                .py(px(9.0))
+                                .gap(px(3.0))
+                                .rounded(theme.radius_lg())
+                                .bg(theme.accent_soft)
+                                .border_1()
+                                .border_color(theme.accent)
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_primary)
+                                        .child(text.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .text_size(px(9.5))
+                                        .text_color(theme.text_muted)
+                                        .child(
+                                            timestamp
+                                                .with_timezone(&Local)
+                                                .format("%H:%M")
+                                                .to_string(),
+                                        ),
+                                )
+                                .into_any_element(),
+                            // Sleek compact 1-line tool pill (never dumps raw CLI commands)
+                            ThreadItem::Tool { name, ok, .. } => {
+                                let (badge, fg, bg) = match ok {
+                                    Some(true) => ("Done", theme.success, theme.success_soft),
+                                    Some(false) => ("Error", theme.danger, theme.danger_soft),
+                                    None => ("Working…", theme.accent_text, theme.accent_soft),
+                                };
                                 div()
                                     .flex()
                                     .flex_row()
+                                    .items_center()
                                     .justify_between()
+                                    .mr(px(28.0))
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(theme.radius_pill())
+                                    .bg(theme.input_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
                                     .child(
                                         div()
-                                            .text_size(px(10.0))
-                                            .text_color(theme.accent_text)
-                                            .child("You"),
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(format!("Used {name}")),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.0))
-                                            .text_color(theme.text_muted)
-                                            .child(timestamp.format("%H:%M").to_string()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(theme.text_primary)
-                                    .child(text.clone()),
-                            )
-                            .into_any_element(),
-                        ThreadItem::Tool {
-                            step,
-                            name,
-                            input_preview,
-                            output_preview,
-                            ok,
-                        } => {
-                            let badge = match ok {
-                                Some(true) => ("Done", theme.success, theme.success_soft),
-                                Some(false) => ("Error", theme.danger, theme.danger_soft),
-                                None => ("Running", theme.accent_text, theme.accent_soft),
-                            };
-                            div()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded(theme.radius_pill())
+                                            .bg(bg)
+                                            .text_size(px(9.0))
+                                            .text_color(fg)
+                                            .child(badge),
+                                    )
+                                    .into_any_element()
+                            }
+                            // Left-aligned Assistant chat bubble
+                            ThreadItem::Assistant { text, timestamp } => div()
                                 .flex()
                                 .flex_col()
-                                .p(px(10.0))
+                                .mr(px(18.0))
+                                .px(px(13.0))
+                                .py(px(10.0))
                                 .gap(px(5.0))
-                                .rounded(theme.radius_md())
-                                .bg(theme.input_bg)
+                                .rounded(theme.radius_lg())
+                                .bg(theme.card_bg)
                                 .border_1()
-                                .border_color(theme.border_subtle)
+                                .border_color(theme.border)
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
-                                        .justify_between()
                                         .items_center()
+                                        .justify_between()
                                         .child(
                                             div()
-                                                .text_size(px(11.0))
-                                                .text_color(theme.text_primary)
-                                                .child(format!("Step {step} · {name}")),
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(icon_element(ICON_AGENT, theme.accent, 11.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.text_muted)
+                                                        .child(speaker_label.clone()),
+                                                ),
                                         )
                                         .child(
                                             div()
-                                                .px(px(7.0))
-                                                .py(px(1.0))
-                                                .rounded(theme.radius_pill())
-                                                .bg(badge.2)
                                                 .text_size(px(9.5))
-                                                .text_color(badge.1)
-                                                .child(badge.0),
+                                                .text_color(theme.text_muted)
+                                                .child(
+                                                    timestamp
+                                                        .with_timezone(&Local)
+                                                        .format("%H:%M")
+                                                        .to_string(),
+                                                ),
                                         ),
                                 )
-                                .when(!input_preview.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_secondary)
-                                            .child(format!("$ {input_preview}")),
-                                    )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(theme.text_primary)
+                                        .child(text.clone()),
+                                )
+                                .into_any_element(),
+                            ThreadItem::Notice { text, is_error } => div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(theme.radius_md())
+                                .bg(if *is_error {
+                                    theme.danger_soft
+                                } else {
+                                    theme.input_bg
                                 })
-                                .when_some(output_preview.clone(), |el, out| {
-                                    el.child(
-                                        div()
-                                            .p(px(7.0))
-                                            .rounded(theme.radius_sm())
-                                            .bg(theme.surface_bg)
-                                            .text_size(px(10.5))
-                                            .text_color(theme.text_muted)
-                                            .child(out),
-                                    )
+                                .border_1()
+                                .border_color(if *is_error {
+                                    theme.danger
+                                } else {
+                                    theme.border_subtle
                                 })
-                                .into_any_element()
-                        }
-                        ThreadItem::Assistant { text, timestamp } => div()
-                            .flex()
-                            .flex_col()
-                            .p(px(11.0))
-                            .gap(px(4.0))
-                            .rounded(theme.radius_lg())
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .child(
+                                .text_size(px(11.0))
+                                .text_color(if *is_error {
+                                    theme.danger
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(text.clone())
+                                .into_any_element(),
+                        }))
+                        .when(waiting_for_reply, |el| {
+                            el.child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .justify_between()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .mr(px(48.0))
+                                    .px(px(13.0))
+                                    .py(px(10.0))
+                                    .rounded(theme.radius_lg())
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .child(icon_element(ICON_AGENT, theme.accent, 12.0))
                                     .child(
                                         div()
-                                            .text_size(px(10.0))
+                                            .text_size(px(12.0))
                                             .text_color(theme.text_muted)
-                                            .child(format!("Solar · {}", active_harness.label())),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.0))
-                                            .text_color(theme.text_muted)
-                                            .child(timestamp.format("%H:%M").to_string()),
+                                            .child(format!("{} is thinking…", speaker_label)),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(theme.text_primary)
-                                    .child(text.clone()),
-                            )
-                            .into_any_element(),
-                        ThreadItem::Notice { text, is_error } => div()
-                            .p(px(9.0))
-                            .rounded(theme.radius_md())
-                            .bg(if *is_error {
-                                theme.danger_soft
-                            } else {
-                                theme.card_bg
-                            })
-                            .border_1()
-                            .border_color(if *is_error {
-                                theme.danger
-                            } else {
-                                theme.border_subtle
-                            })
-                            .text_size(px(11.5))
-                            .text_color(if *is_error {
-                                theme.danger
-                            } else {
-                                theme.text_secondary
-                            })
-                            .child(text.clone())
-                            .into_any_element(),
-                    }))
-                    .into_any_element()
+                        })
+                        .into_any_element()
+                })
             })
             // Liquid Glass Capsule Composer
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .p(px(12.0))
                     .gap(px(6.0))
                     .when(self.sidebar.running || meter.steps > 0, |el| {
@@ -2603,7 +4144,11 @@ impl SolarBrowser {
                                 .px(px(6.0))
                                 .text_size(px(10.5))
                                 .text_color(theme.text_muted)
-                                .child(compact_meter),
+                                .child(if self.sidebar.running {
+                                    format!("Thinking… · {compact_meter}")
+                                } else {
+                                    compact_meter
+                                }),
                         )
                     })
                     .child(
@@ -2691,6 +4236,10 @@ const ICON_CHEVRON_DOWN: &[&str] = &["M4.25 6.25L8 10l3.75-3.75"];
 const ICON_DETACH: &[&str] = &["M9.2 3.2h3.6v3.6M12.6 3.4L7.4 8.6", "M11.6 9.4v2.8H3.8V4.4h2.8"];
 const ICON_ARROW_UP: &[&str] = &["M8 12.2V3.8M4.5 7.2L8 3.8l3.5 3.4"];
 const ICON_STOP: &[&str] = &["M4.6 4.6h6.8v6.8H4.6z"];
+const ICON_KEY: &[&str] = &[
+    "M6.2 6.8a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 1 0 0-5.6",
+    "M8.4 7.6L13 3m-2.2 2.2L12.4 6.8M11.6 3.8l1.6 1.6",
+];
 
 fn icon_svg(paths: &[&str], size: f32) -> String {
     let strokes: String = paths

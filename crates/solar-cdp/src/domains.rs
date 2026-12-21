@@ -325,13 +325,69 @@ impl CdpClient {
         text: Option<&str>,
         modifiers: i32,
     ) -> Result<(), CdpError> {
+        self.input_key_event_with_commands(session_id, event_type, key, text, modifiers, &[])
+            .await
+    }
+
+    pub async fn input_key_event_with_commands(
+        &self,
+        session_id: &str,
+        event_type: KeyEventType,
+        key: &str,
+        text: Option<&str>,
+        modifiers: i32,
+        commands: &[&str],
+    ) -> Result<(), CdpError> {
+        let (code, vk) = dom_code_and_vk(key);
+        let is_non_printable = matches!(
+            key,
+            "Backspace"
+                | "Delete"
+                | "Tab"
+                | "Escape"
+                | "ArrowLeft"
+                | "ArrowUp"
+                | "ArrowRight"
+                | "ArrowDown"
+                | "Home"
+                | "End"
+                | "PageUp"
+                | "PageDown"
+        );
+        let effective_type = if matches!(event_type, KeyEventType::KeyDown)
+            && (is_non_printable || !commands.is_empty())
+        {
+            KeyEventType::RawKeyDown
+        } else {
+            event_type
+        };
+
         let mut payload = json!({
-            "type": event_type,
+            "type": effective_type,
             "key": key,
             "modifiers": modifiers
         });
-        if let Some(t) = text {
-            payload["text"] = json!(t);
+        if let Some(c) = code {
+            payload["code"] = json!(c);
+        }
+        if let Some(vk_code) = vk {
+            payload["windowsVirtualKeyCode"] = json!(vk_code);
+            payload["nativeVirtualKeyCode"] = json!(vk_code);
+        }
+        if !is_non_printable && commands.is_empty() {
+            if key == "Enter" && matches!(event_type, KeyEventType::KeyDown) {
+                payload["text"] = json!("\r");
+                payload["unmodifiedText"] = json!("\r");
+            } else if let Some(t) = text
+                && !t.is_empty()
+                && !t.chars().all(|ch| ch.is_control())
+            {
+                payload["text"] = json!(t);
+                payload["unmodifiedText"] = json!(t);
+            }
+        }
+        if !commands.is_empty() && matches!(event_type, KeyEventType::KeyDown | KeyEventType::RawKeyDown) {
+            payload["commands"] = json!(commands);
         }
         self.send_session(session_id, "Input.dispatchKeyEvent", payload)
             .await?;
@@ -358,5 +414,35 @@ impl CdpClient {
         )
         .await?;
         Ok(())
+    }
+}
+
+fn dom_code_and_vk(key: &str) -> (Option<&'static str>, Option<i32>) {
+    match key {
+        "Backspace" => (Some("Backspace"), Some(8)),
+        "Tab" => (Some("Tab"), Some(9)),
+        "Enter" => (Some("Enter"), Some(13)),
+        "Escape" => (Some("Escape"), Some(27)),
+        " " | "Space" => (Some("Space"), Some(32)),
+        "PageUp" => (Some("PageUp"), Some(33)),
+        "PageDown" => (Some("PageDown"), Some(34)),
+        "End" => (Some("End"), Some(35)),
+        "Home" => (Some("Home"), Some(36)),
+        "ArrowLeft" => (Some("ArrowLeft"), Some(37)),
+        "ArrowUp" => (Some("ArrowUp"), Some(38)),
+        "ArrowRight" => (Some("ArrowRight"), Some(39)),
+        "ArrowDown" => (Some("ArrowDown"), Some(40)),
+        "Delete" => (Some("Delete"), Some(46)),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_alphabetic() {
+                (None, Some(b.to_ascii_uppercase() as i32))
+            } else if b.is_ascii_digit() {
+                (None, Some(b as i32))
+            } else {
+                (None, None)
+            }
+        }
+        _ => (None, None),
     }
 }

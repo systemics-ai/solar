@@ -258,9 +258,11 @@ async fn execute_freehand_bash(
         }
     };
 
-    cmd.env("SOLAR_CDP_URL", cdp_ws_url)
+    cmd.env("PATH", crate::types::enriched_shell_path())
+        .env("SOLAR_CDP_URL", cdp_ws_url)
         .env("SOLAR_ACTIVE_URL", active_url)
-        .env("SOLAR_SESSION_DIR", session_dir);
+        .env("SOLAR_SESSION_DIR", session_dir)
+        .env_remove("CLAUDECODE");
 
     match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
         Ok(Ok(out)) => {

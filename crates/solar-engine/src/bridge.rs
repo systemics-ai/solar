@@ -986,15 +986,33 @@ impl BrowserEngine {
         text: Option<&str>,
         modifiers: i32,
     ) -> Result<(), EngineError> {
+        self.dispatch_key_with_commands(key, text, modifiers, &[])
+            .await
+    }
+
+    pub async fn dispatch_key_with_commands(
+        &self,
+        key: &str,
+        text: Option<&str>,
+        modifiers: i32,
+        commands: &[&str],
+    ) -> Result<(), EngineError> {
         let Some(sid) = self.active_session_id().await else {
             return Ok(());
         };
         let client = self.client().await?;
         client
-            .input_key_event(&sid, KeyEventType::KeyDown, key, text, modifiers)
+            .input_key_event_with_commands(
+                &sid,
+                KeyEventType::KeyDown,
+                key,
+                text,
+                modifiers,
+                commands,
+            )
             .await?;
         client
-            .input_key_event(&sid, KeyEventType::KeyUp, key, None, modifiers)
+            .input_key_event_with_commands(&sid, KeyEventType::KeyUp, key, None, modifiers, &[])
             .await?;
         Ok(())
     }

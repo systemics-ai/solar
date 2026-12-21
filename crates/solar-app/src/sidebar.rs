@@ -1,7 +1,9 @@
 use chrono::{DateTime, Utc};
 use solar_agent::{
-    AgentRunConfig, ExternalCliKind, FreehandSandboxMode, HarnessKind, ProviderKind, ResourceMeter,
+    AgentRunConfig, CustomAgentStore, CustomCliAgent, ExternalCliKind, FreehandSandboxMode,
+    HarnessKind, ProviderAuthStore, ProviderKind, ResourceMeter,
 };
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub enum ThreadItem {
@@ -27,54 +29,292 @@ pub enum ThreadItem {
 }
 
 #[derive(Debug, Clone)]
-pub struct AgentSidebarState {
-    pub open: bool,
-    pub settings_open: bool,
-    pub running: bool,
+pub struct DetectedCli {
+    pub kind: ExternalCliKind,
+    pub binary_path: Option<String>,
+}
+
+impl DetectedCli {
+    pub fn is_installed(&self) -> bool {
+        self.binary_path.is_some()
+    }
+
+    pub fn display_path(&self) -> String {
+        match &self.binary_path {
+            Some(path) => shorten_home(path),
+            None => "Not installed".into(),
+        }
+    }
+}
+
+pub fn shorten_home(path: &str) -> String {
+    if let Some(home) = dirs::home_dir() {
+        let h = home.to_string_lossy();
+        if let Some(rest) = path.strip_prefix(h.as_ref()) {
+            return format!("~{rest}");
+        }
+    }
+    path.to_owned()
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentThread {
+    pub id: Uuid,
+    pub title: String,
     pub config: AgentRunConfig,
     pub meter: ResourceMeter,
     pub transcript_path: Option<String>,
     pub items: Vec<ThreadItem>,
 }
 
-impl Default for AgentSidebarState {
-    fn default() -> Self {
-        let config = AgentRunConfig::default();
+impl AgentThread {
+    pub fn new(harness: HarnessKind, provider: ProviderKind, index: usize) -> Self {
+        let mut config = AgentRunConfig::default();
+        let label = harness.label();
+        config.harness = harness;
+        config.provider = provider;
+        config.model = provider.default_model().to_owned();
+        let title = if index <= 1 {
+            label
+        } else {
+            format!("{label} {index}")
+        };
         Self {
-            open: true,
-            settings_open: false,
-            running: false,
+            id: config.session_id,
+            title,
+            config,
             meter: ResourceMeter::default(),
             transcript_path: None,
             items: Vec::new(),
-            config,
+        }
+    }
+}
+
+pub struct AgentSidebarState {
+    pub open: bool,
+    pub settings_open: bool,
+    pub launcher_open: bool,
+    pub providers_open: bool,
+    pub custom_form_open: bool,
+    pub editing_token_provider: Option<ProviderKind>,
+    pub oauth_status: Option<String>,
+    pub oauth_pending_url: Option<String>,
+    pub running: bool,
+    pub threads: Vec<AgentThread>,
+    pub active_thread: usize,
+    pub detected_clis: Vec<DetectedCli>,
+    pub custom_store: CustomAgentStore,
+    pub auth_store: ProviderAuthStore,
+    next_thread_num: usize,
+}
+
+impl Default for AgentSidebarState {
+    fn default() -> Self {
+        let detected_clis = Self::scan_installed_clis();
+        let custom_store = CustomAgentStore::load_default();
+        let auth_store = ProviderAuthStore::load_default();
+        let default_cfg = AgentRunConfig::default();
+        // When no API key is exported, automatically default to the first installed CLI harness
+        // (e.g. Claude Code or Antigravity CLI) if present, otherwise Freehand.
+        let initial_harness = if default_cfg.provider == ProviderKind::BuiltInLocal {
+            detected_clis
+                .iter()
+                .find(|c| c.is_installed())
+                .map(|c| HarnessKind::ExternalCli(c.kind))
+                .unwrap_or(HarnessKind::Freehand)
+        } else {
+            HarnessKind::Freehand
+        };
+
+        let first = AgentThread::new(initial_harness, default_cfg.provider, 1);
+        Self {
+            open: true,
+            settings_open: false,
+            launcher_open: false,
+            providers_open: false,
+            custom_form_open: false,
+            editing_token_provider: None,
+            oauth_status: None,
+            oauth_pending_url: None,
+            running: false,
+            threads: vec![first],
+            active_thread: 0,
+            detected_clis,
+            custom_store,
+            auth_store,
+            next_thread_num: 2,
         }
     }
 }
 
 impl AgentSidebarState {
-    pub fn all_harnesses() -> &'static [HarnessKind] {
-        &[
-            HarnessKind::Freehand,
-            HarnessKind::BrowserAgent,
+    pub fn scan_installed_clis() -> Vec<DetectedCli> {
+        ExternalCliKind::all()
+            .iter()
+            .map(|&kind| DetectedCli {
+                kind,
+                binary_path: kind.resolve_binary().map(|p| p.display().to_string()),
+            })
+            .collect()
+    }
+
+    pub fn refresh_detected_clis(&mut self) {
+        self.detected_clis = Self::scan_installed_clis();
+    }
+
+    pub fn active(&self) -> &AgentThread {
+        &self.threads[self.active_thread.min(self.threads.len().saturating_sub(1))]
+    }
+
+    pub fn active_mut(&mut self) -> &mut AgentThread {
+        let idx = self.active_thread.min(self.threads.len().saturating_sub(1));
+        &mut self.threads[idx]
+    }
+
+    pub fn spawn_thread(&mut self, harness: HarnessKind) -> usize {
+        let provider = self.active().config.provider;
+        let num = self.next_thread_num;
+        self.next_thread_num += 1;
+        let ready_note = match &harness {
+            HarnessKind::ExternalCli(cli) => {
+                let path = self
+                    .detected_clis
+                    .iter()
+                    .find(|d| d.kind == *cli)
+                    .map(|d| d.display_path())
+                    .unwrap_or_else(|| cli.binary().into());
+                format!(
+                    "{} session ready ({path}). Active tab context & SOLAR_CDP_URL attached automatically.",
+                    cli.label()
+                )
+            }
+            HarnessKind::CustomCli(custom) => {
+                let resolved = custom
+                    .resolve_binary()
+                    .map(|p| shorten_home(&p.display().to_string()))
+                    .unwrap_or_else(|| format!("{} (not found on PATH)", custom.binary));
+                format!(
+                    "{} ready ({resolved} {}).",
+                    custom.name, custom.args_template
+                )
+            }
+            HarnessKind::Freehand => format!(
+                "Freehand session ready ({} · {}). Runs bash with live browser_context.json.",
+                provider.label(),
+                provider.default_model()
+            ),
+            HarnessKind::BrowserAgent => format!(
+                "Browser Agent session ready ({} · {}). Drives live Chromium tabs over CDP.",
+                provider.label(),
+                provider.default_model()
+            ),
+        };
+        let mut thread = AgentThread::new(harness, provider, num);
+        thread.items.push(ThreadItem::Notice {
+            text: ready_note,
+            is_error: false,
+        });
+        self.threads.push(thread);
+        self.active_thread = self.threads.len() - 1;
+        self.launcher_open = false;
+        self.providers_open = false;
+        self.custom_form_open = false;
+        self.settings_open = false;
+        self.active_thread
+    }
+
+    pub fn refresh_auth_store(&mut self) {
+        self.auth_store = ProviderAuthStore::load_default();
+    }
+
+    pub fn save_provider_token(&mut self, provider: ProviderKind, token: String) -> bool {
+        let trimmed = token.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.auth_store
+            .save_token(provider, trimmed.to_owned(), "api_key", None);
+        true
+    }
+
+    pub fn disconnect_provider(&mut self, provider: ProviderKind) {
+        self.auth_store.remove(provider);
+    }
+
+    pub fn is_provider_connected(&self, provider: ProviderKind) -> bool {
+        self.auth_store.is_connected(provider) || provider.has_credentials()
+    }
+
+    pub fn has_stored_token(&self, provider: ProviderKind) -> bool {
+        self.auth_store.is_connected(provider)
+    }
+
+    pub fn add_and_spawn_custom_agent(
+        &mut self,
+        name: String,
+        binary: String,
+        args_template: String,
+    ) -> Option<usize> {
+        let bin = binary.trim().to_owned();
+        if bin.is_empty() {
+            return None;
+        }
+        let label = if name.trim().is_empty() {
+            bin.clone()
+        } else {
+            name.trim().to_owned()
+        };
+        let args = if args_template.trim().is_empty() {
+            "{prompt}".to_owned()
+        } else {
+            args_template.trim().to_owned()
+        };
+        let saved = self.custom_store.add(CustomCliAgent::new(label, bin, args));
+        Some(self.spawn_thread(HarnessKind::CustomCli(saved)))
+    }
+
+    pub fn remove_custom_agent(&mut self, id: Uuid) {
+        self.custom_store.remove(id);
+    }
+
+    pub fn switch_thread(&mut self, idx: usize) {
+        if idx < self.threads.len() {
+            self.active_thread = idx;
+        }
+    }
+
+    pub fn close_thread(&mut self, idx: usize) {
+        if self.threads.len() <= 1 || idx >= self.threads.len() {
+            return;
+        }
+        self.threads.remove(idx);
+        if self.active_thread >= self.threads.len() {
+            self.active_thread = self.threads.len() - 1;
+        }
+    }
+
+    pub fn all_harnesses(&self) -> Vec<HarnessKind> {
+        let mut list = vec![
             HarnessKind::ExternalCli(ExternalCliKind::ClaudeCode),
+            HarnessKind::ExternalCli(ExternalCliKind::Antigravity),
             HarnessKind::ExternalCli(ExternalCliKind::Codex),
             HarnessKind::ExternalCli(ExternalCliKind::GeminiCli),
-        ]
+            HarnessKind::Freehand,
+            HarnessKind::BrowserAgent,
+        ];
+        for custom in self.custom_store.agents() {
+            list.push(HarnessKind::CustomCli(custom.clone()));
+        }
+        list
     }
 
     pub fn all_providers() -> &'static [ProviderKind] {
-        &[
-            ProviderKind::BuiltInLocal,
-            ProviderKind::Anthropic,
-            ProviderKind::OpenAi,
-            ProviderKind::Gemini,
-            ProviderKind::Ollama,
-        ]
+        ProviderKind::all()
     }
 
     pub fn toggle_freehand_sandbox(&mut self) {
-        self.config.freehand_sandbox = match &self.config.freehand_sandbox {
+        let mode = &mut self.active_mut().config.freehand_sandbox;
+        *mode = match mode {
             FreehandSandboxMode::LocalWorkspace => FreehandSandboxMode::DockerContainer {
                 image: "ubuntu:24.04".into(),
             },
@@ -83,7 +323,7 @@ impl AgentSidebarState {
     }
 
     pub fn sandbox_label(&self) -> &'static str {
-        match self.config.freehand_sandbox {
+        match self.active().config.freehand_sandbox {
             FreehandSandboxMode::LocalWorkspace => "Local Workspace",
             FreehandSandboxMode::DockerContainer { .. } => "Docker Sandbox",
         }

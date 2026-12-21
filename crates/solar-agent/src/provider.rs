@@ -3,7 +3,11 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::types::{LlmMessage, LlmResponse, MessageRole, ProviderKind, ToolCall, ToolDefinition};
+use crate::oauth::resolve_provider_auth;
+use crate::types::{
+    LlmMessage, LlmResponse, MessageRole, ProviderKind, ToolCall, ToolDefinition,
+    enriched_shell_path, resolve_cli_binary,
+};
 
 #[async_trait]
 pub trait ModelProvider: Send + Sync {
@@ -19,8 +23,13 @@ pub trait ModelProvider: Send + Sync {
 pub fn create_provider(kind: ProviderKind) -> Box<dyn ModelProvider> {
     match kind {
         ProviderKind::Anthropic => Box::new(AnthropicProvider::new()),
-        ProviderKind::OpenAi => Box::new(OpenAiCompatibleProvider::openai()),
-        ProviderKind::Ollama => Box::new(OpenAiCompatibleProvider::ollama()),
+        ProviderKind::OpenAi => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::OpenAi)),
+        ProviderKind::OpenRouter => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::OpenRouter)),
+        ProviderKind::Kimi => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::Kimi)),
+        ProviderKind::DeepSeek => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::DeepSeek)),
+        ProviderKind::Zai => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::Zai)),
+        ProviderKind::Qwen => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::Qwen)),
+        ProviderKind::Ollama => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::Ollama)),
         ProviderKind::Gemini => Box::new(GeminiProvider::new()),
         ProviderKind::BuiltInLocal => Box::new(BuiltInLocalProvider),
     }
@@ -47,8 +56,14 @@ impl ModelProvider for AnthropicProvider {
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
     ) -> Result<LlmResponse> {
-        let api_key = std::env::var("ANTHROPIC_API_KEY")
-            .map_err(|_| anyhow!("ANTHROPIC_API_KEY is not set in environment"))?;
+        let auth = resolve_provider_auth(ProviderKind::Anthropic)
+            .ok_or_else(|| anyhow!("Claude is not connected. Click OAuth in Solar Agents → Providers or set ANTHROPIC_API_KEY."))?;
+
+        // When signed in via Claude.ai OAuth CLI bridge, execute cleanly via `claude -p`
+        if auth.auth_method == "oauth_cli" || auth.token == "oauth:claude_cli" {
+            return complete_via_oauth_cli("claude", system_prompt, messages).await;
+        }
+        let api_key = auth.token;
 
         let api_messages: Vec<Value> = messages
             .iter()
@@ -174,28 +189,25 @@ impl ModelProvider for AnthropicProvider {
 
 pub struct OpenAiCompatibleProvider {
     http: reqwest::Client,
+    provider: ProviderKind,
     base_url: String,
-    api_key_env: Option<&'static str>,
+    requires_auth: bool,
 }
 
 impl OpenAiCompatibleProvider {
-    pub fn openai() -> Self {
-        let base_url = std::env::var("OPENAI_BASE_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_owned());
+    pub fn for_provider(provider: ProviderKind) -> Self {
+        let base_url = match provider {
+            ProviderKind::OpenAi => std::env::var("OPENAI_BASE_URL")
+                .unwrap_or_else(|_| provider.base_url().to_owned()),
+            ProviderKind::Ollama => std::env::var("OLLAMA_BASE_URL")
+                .unwrap_or_else(|_| provider.base_url().to_owned()),
+            _ => provider.base_url().to_owned(),
+        };
         Self {
             http: reqwest::Client::new(),
+            provider,
             base_url,
-            api_key_env: Some("OPENAI_API_KEY"),
-        }
-    }
-
-    pub fn ollama() -> Self {
-        let base_url = std::env::var("OLLAMA_BASE_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".to_owned());
-        Self {
-            http: reqwest::Client::new(),
-            base_url,
-            api_key_env: None,
+            requires_auth: provider != ProviderKind::Ollama,
         }
     }
 }
@@ -263,20 +275,56 @@ impl ModelProvider for OpenAiCompatibleProvider {
             })
             .collect();
 
+        let auth = if self.requires_auth {
+            Some(resolve_provider_auth(self.provider).ok_or_else(|| {
+                anyhow!(
+                    "{} is not connected. Click OAuth / Key in Solar Agents → Providers or set {}.",
+                    self.provider.label(),
+                    self.provider.env_key_names().join(" / ")
+                )
+            })?)
+        } else {
+            None
+        };
+
+        let effective_base = auth
+            .as_ref()
+            .and_then(|a| a.api_base_url.as_deref())
+            .unwrap_or(self.base_url.as_str());
+        let effective_model = if model.trim().is_empty() {
+            auth.as_ref()
+                .and_then(|a| a.model_override.as_deref())
+                .unwrap_or_else(|| self.provider.default_model())
+        } else {
+            model
+        };
+
         let mut body = json!({
-            "model": model,
+            "model": effective_model,
             "messages": api_messages
         });
         if !api_tools.is_empty() {
             body["tools"] = Value::Array(api_tools);
         }
 
-        let endpoint = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
+        let endpoint = format!("{}/chat/completions", effective_base.trim_end_matches('/'));
         let mut req = self.http.post(&endpoint).json(&body);
-        if let Some(env_name) = self.api_key_env {
-            let api_key = std::env::var(env_name)
-                .map_err(|_| anyhow!("{env_name} is not set in environment"))?;
-            req = req.bearer_auth(api_key);
+        if self.provider == ProviderKind::OpenRouter {
+            req = req
+                .header("HTTP-Referer", "https://github.com/systemics-ai/solar")
+                .header("X-Title", "Solar Browser");
+        }
+        if let Some(a) = &auth {
+            if self.provider == ProviderKind::Kimi && a.auth_method == "oauth_device" {
+                req = req
+                    .header("User-Agent", "KimiCLI/1.3.0")
+                    .header("X-Msh-Platform", "kimi_cli")
+                    .header("X-Msh-Version", "1.3.0");
+            }
+            if self.provider == ProviderKind::Qwen && a.auth_method == "oauth_device" {
+                req = req.header("User-Agent", "QwenCode/0.5.0 (Macintosh; arm64)");
+            }
+            req = req.bearer_auth(&a.token);
         }
 
         let resp = req.send().await?;
@@ -368,8 +416,14 @@ impl ModelProvider for GeminiProvider {
         messages: &[LlmMessage],
         tools: &[ToolDefinition],
     ) -> Result<LlmResponse> {
-        let api_key = std::env::var("GEMINI_API_KEY")
-            .map_err(|_| anyhow!("GEMINI_API_KEY is not set in environment"))?;
+        let auth = resolve_provider_auth(ProviderKind::Gemini)
+            .ok_or_else(|| anyhow!("Gemini is not connected. Click OAuth in Solar Agents → Providers or set GEMINI_API_KEY."))?;
+
+        // When signed in via Antigravity OAuth, execute cleanly via `agy -p`
+        if auth.auth_method == "oauth_antigravity" || auth.token == "oauth:antigravity" {
+            return complete_via_oauth_cli("agy", system_prompt, messages).await;
+        }
+        let api_key = auth.token;
 
         let contents: Vec<Value> = messages
             .iter()
@@ -559,4 +613,73 @@ fn extract_first_url(text: &str) -> Option<String> {
     text.split_whitespace()
         .find(|tok| tok.starts_with("http://") || tok.starts_with("https://"))
         .map(|s| s.trim_matches(|c: char| matches!(c, ',' | '.' | ')' | '"')).to_owned())
+}
+
+/// Runs a single chat turn via an authenticated local OAuth CLI (`claude` or `agy`)
+/// so users signed in with Claude.ai or Gemini/Antigravity OAuth can chat natively in Solar.
+async fn complete_via_oauth_cli(
+    cli_name: &str,
+    system_prompt: &str,
+    messages: &[LlmMessage],
+) -> Result<LlmResponse> {
+    let bin = resolve_cli_binary(cli_name)
+        .ok_or_else(|| anyhow!("`{cli_name}` CLI binary not found on PATH"))?;
+
+    let mut prompt = String::new();
+    if !system_prompt.trim().is_empty() {
+        prompt.push_str("System context:\n");
+        prompt.push_str(system_prompt.trim());
+        prompt.push_str("\n\n");
+    }
+    for m in messages {
+        match m.role {
+            MessageRole::User => {
+                prompt.push_str("User: ");
+                prompt.push_str(&m.content);
+                prompt.push('\n');
+            }
+            MessageRole::Assistant => {
+                prompt.push_str("Assistant: ");
+                prompt.push_str(&m.content);
+                prompt.push('\n');
+            }
+            MessageRole::Tool => {
+                prompt.push_str("Tool output: ");
+                prompt.push_str(&m.content);
+                prompt.push('\n');
+            }
+            MessageRole::System => {}
+        }
+    }
+
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(90),
+        tokio::process::Command::new(&bin)
+            .args(["-p", &prompt, "--output-format", "text"])
+            .env("PATH", enriched_shell_path())
+            .env_remove("CLAUDECODE")
+            .output(),
+    )
+    .await
+    .map_err(|_| anyhow!("`{cli_name}` OAuth chat timed out after 90s"))?
+    .map_err(|e| anyhow!("Failed to invoke `{cli_name}`: {e}"))?;
+
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+    if !out.status.success() && stdout.is_empty() {
+        return Err(anyhow!(
+            "`{cli_name}` exited with {:?}: {stderr}",
+            out.status.code()
+        ));
+    }
+
+    let text = if stdout.is_empty() { stderr } else { stdout };
+    let est_in = (prompt.len() / 4) as u64;
+    let est_out = (text.len() / 4) as u64;
+    Ok(LlmResponse {
+        text,
+        tool_calls: vec![],
+        input_tokens: est_in,
+        output_tokens: est_out,
+    })
 }
