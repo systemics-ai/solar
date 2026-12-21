@@ -3302,7 +3302,7 @@ impl SolarBrowser {
                                 .and_then(|r| r.account_label.clone())
                                 .unwrap_or_else(|| {
                                     if connected && !stored && !prov.env_key_names().is_empty() {
-                                        format!("env: {} · {}", prov.env_key_names()[0], prov.default_model())
+                                        format!("env: {}", prov.env_key_names()[0])
                                     } else {
                                         prov.default_model().to_owned()
                                     }
@@ -3347,19 +3347,28 @@ impl SolarBrowser {
                                             div()
                                                 .flex()
                                                 .flex_row()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
                                                 .items_center()
                                                 .gap(px(7.0))
-                                                .child(div().size(px(6.0)).rounded_full().bg(
-                                                    if connected {
-                                                        theme.success
-                                                    } else {
-                                                        theme.text_muted
-                                                    },
-                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(if connected {
+                                                            theme.success
+                                                        } else {
+                                                            theme.text_muted
+                                                        }),
+                                                )
                                                 .child(
                                                     div()
                                                         .flex()
                                                         .flex_col()
+                                                        .min_w_0()
+                                                        .overflow_hidden()
                                                         .child(
                                                             div()
                                                                 .text_size(px(11.5))
@@ -3370,6 +3379,7 @@ impl SolarBrowser {
                                                             div()
                                                                 .text_size(px(9.5))
                                                                 .text_color(theme.text_muted)
+                                                                .truncate()
                                                                 .child(sub_label),
                                                         ),
                                                 ),
@@ -3378,6 +3388,7 @@ impl SolarBrowser {
                                             div()
                                                 .flex()
                                                 .flex_row()
+                                                .flex_shrink_0()
                                                 .items_center()
                                                 .gap(px(4.0))
                                                 .when(is_cloud, |el| {
