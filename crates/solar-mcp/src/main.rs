@@ -16,6 +16,7 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 struct RuntimeDiscovery {
     cdp_ws_url: Option<String>,
     cdp_http_url: Option<String>,
+    control_http_url: Option<String>,
     debug_port: Option<u16>,
     host_pid: Option<u32>,
     app_pid: Option<u32>,
@@ -35,23 +36,31 @@ struct PageTab {
 struct SolarBridge {
     cdp_ws_url: String,
     cdp_http_url: String,
+    control_http_url: Option<String>,
     client: CdpClient,
     active_target_id: Option<String>,
     active_session_id: Option<String>,
 }
 
 impl SolarBridge {
-    async fn discover_endpoints() -> Result<(String, String)> {
+    async fn discover_endpoints() -> Result<(String, String, Option<String>)> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .build()?;
 
-        // 1. Explicit SOLAR_CDP_URL env var
+        // 1. Explicit SOLAR_CDP_URL env var (also keep control_http_url from SOLAR_CONTROL_URL or runtime.json)
         if let Ok(ws) = std::env::var("SOLAR_CDP_URL")
             && !ws.trim().is_empty()
         {
             let http_url = ws_to_http_base(&ws).unwrap_or_else(|| "http://127.0.0.1:9222".into());
-            return Ok((ws.trim().to_owned(), http_url));
+            let env_ctrl = std::env::var("SOLAR_CONTROL_URL").ok();
+            let disc = load_runtime_discovery();
+            let ctrl = resolve_control_url_from_discovery(
+                &http_url,
+                env_ctrl.as_deref(),
+                disc.as_ref(),
+            );
+            return Ok((ws.trim().to_owned(), http_url, ctrl));
         }
 
         // 2. Solar runtime.json discovery file
@@ -67,7 +76,7 @@ impl SolarBridge {
             && let Ok(v) = ver.json::<Value>().await
             && let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str)
         {
-            return Ok((ws.to_owned(), http_url));
+            return Ok((ws.to_owned(), http_url, disc.control_http_url));
         }
 
         // 3. Fallback: inspect running Solar Chromium host process for --remote-debugging-port
@@ -78,7 +87,7 @@ impl SolarBridge {
                 && let Ok(v) = ver.json::<Value>().await
                 && let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str)
             {
-                return Ok((ws.to_owned(), http_url));
+                return Ok((ws.to_owned(), http_url, None));
             }
         }
 
@@ -88,15 +97,47 @@ impl SolarBridge {
     }
 
     async fn connect() -> Result<Self> {
-        let (ws_url, http_url) = Self::discover_endpoints().await?;
+        let (ws_url, http_url, control_http_url) = Self::discover_endpoints().await?;
         let client = CdpClient::connect(&ws_url).await?;
         Ok(Self {
             cdp_ws_url: ws_url,
             cdp_http_url: http_url,
+            control_http_url,
             client,
             active_target_id: None,
             active_session_id: None,
         })
+    }
+
+    async fn open_target_id(&self, url: &str) -> Result<String> {
+        if let Some(ctrl) = &self.control_http_url {
+            let http = reqwest::Client::builder()
+                .timeout(Duration::from_secs(6))
+                .build()?;
+            let target_url = if url.is_empty() || url == "about:blank" {
+                "data:text/html,<!doctype html><html><body></body></html>"
+            } else {
+                url
+            };
+            let resp = http
+                .post(format!("{ctrl}/tabs/open"))
+                .json(&json!({ "url": target_url }))
+                .send()
+                .await?;
+            if !resp.status().is_success() {
+                return Err(anyhow!("Solar control API /tabs/open failed: HTTP {}", resp.status()));
+            }
+            let body: Value = resp.json().await?;
+            if let Some(tid) = body.get("target_id").and_then(Value::as_str)
+                && !tid.is_empty()
+            {
+                return Ok(tid.to_owned());
+            }
+            return Err(anyhow!(
+                "Solar control API /tabs/open did not return a target_id: {body}"
+            ));
+        }
+        Ok(self.client.create_target("about:blank").await?)
     }
 
     async fn list_tabs(&self) -> Result<Vec<PageTab>> {
@@ -144,7 +185,7 @@ impl SolarBridge {
         {
             tab.id.clone()
         } else {
-            self.client.create_target("about:blank").await?
+            self.open_target_id("about:blank").await?
         };
 
         let sid = self.client.attach_to_target(&chosen_id).await?;
@@ -171,14 +212,19 @@ impl SolarBridge {
 
     async fn open_tab(&mut self, url: &str) -> Result<Value> {
         let started = Instant::now();
-        let tid = self.client.create_target("about:blank").await?;
+        let using_control_api = self.control_http_url.is_some();
+        let tid = self.open_target_id(url).await?;
         let sid = self.client.attach_to_target(&tid).await?;
         let _ = self.client.page_enable(&sid).await;
-        let _ = self.client.activate_target(&tid).await;
+        if !using_control_api {
+            let _ = self.client.activate_target(&tid).await;
+        }
         self.active_target_id = Some(tid.clone());
         self.active_session_id = Some(sid.clone());
         if !url.is_empty() && url != "about:blank" {
-            self.client.page_navigate(&sid, url).await?;
+            if !using_control_api {
+                self.client.page_navigate(&sid, url).await?;
+            }
             tokio::time::sleep(Duration::from_millis(120)).await;
             self.wait_document_ready(&sid, 8000).await;
         }
@@ -586,6 +632,98 @@ fn ws_to_http_base(ws_url: &str) -> Option<String> {
     let host = parsed.host_str()?;
     let port = parsed.port()?;
     Some(format!("http://{host}:{port}"))
+}
+
+fn load_runtime_discovery() -> Option<RuntimeDiscovery> {
+    let runtime_path = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Solar")
+        .join("runtime.json");
+    let raw = std::fs::read_to_string(&runtime_path).ok()?;
+    serde_json::from_str::<RuntimeDiscovery>(&raw).ok()
+}
+
+fn resolve_control_url_from_discovery(
+    http_url: &str,
+    env_ctrl: Option<&str>,
+    disc: Option<&RuntimeDiscovery>,
+) -> Option<String> {
+    if let Some(c) = env_ctrl.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(c.to_owned());
+    }
+    disc.filter(|d| d.cdp_http_url.as_deref() == Some(http_url))
+        .and_then(|d| d.control_http_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct CliFlags {
+    positionals: Vec<String>,
+    target: Option<String>,
+    selector: Option<String>,
+    text: Option<String>,
+    url: Option<String>,
+    xy: Option<(f64, f64)>,
+    max: Option<usize>,
+    timeout_ms: Option<u64>,
+    modifiers: i32,
+    clear: bool,
+    submit: bool,
+}
+
+fn parse_cli_flags(args: &[String]) -> Result<CliFlags> {
+    let mut flags = CliFlags::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--target" => {
+                i += 1;
+                flags.target = Some(args.get(i).ok_or_else(|| anyhow!("--target requires a value"))?.clone());
+            }
+            "--selector" => {
+                i += 1;
+                flags.selector = Some(args.get(i).ok_or_else(|| anyhow!("--selector requires a value"))?.clone());
+            }
+            "--text" => {
+                i += 1;
+                flags.text = Some(args.get(i).ok_or_else(|| anyhow!("--text requires a value"))?.clone());
+            }
+            "--url" => {
+                i += 1;
+                flags.url = Some(args.get(i).ok_or_else(|| anyhow!("--url requires a value"))?.clone());
+            }
+            "--xy" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| anyhow!("--xy requires x,y"))?;
+                let (xs, ys) = raw.split_once(',').ok_or_else(|| anyhow!("--xy must be formatted as x,y"))?;
+                let x: f64 = xs.trim().parse().map_err(|_| anyhow!("Invalid x coordinate in --xy: {raw}"))?;
+                let y: f64 = ys.trim().parse().map_err(|_| anyhow!("Invalid y coordinate in --xy: {raw}"))?;
+                flags.xy = Some((x, y));
+            }
+            "--max" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| anyhow!("--max requires an integer"))?;
+                flags.max = Some(raw.parse().map_err(|_| anyhow!("Invalid --max value: {raw}"))?);
+            }
+            "--timeout" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| anyhow!("--timeout requires milliseconds"))?;
+                flags.timeout_ms = Some(raw.parse().map_err(|_| anyhow!("Invalid --timeout value: {raw}"))?);
+            }
+            "--modifiers" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| anyhow!("--modifiers requires an integer"))?;
+                flags.modifiers = raw.parse().map_err(|_| anyhow!("Invalid --modifiers value: {raw}"))?;
+            }
+            "--clear" => flags.clear = true,
+            "--submit" => flags.submit = true,
+            other => flags.positionals.push(other.to_owned()),
+        }
+        i += 1;
+    }
+    Ok(flags)
 }
 
 fn detect_solar_debug_port_from_ps() -> Option<u16> {
@@ -1093,36 +1231,135 @@ async fn main() -> Result<()> {
                     "connected": true,
                     "cdp_ws_url": b.cdp_ws_url,
                     "cdp_http_url": b.cdp_http_url,
+                    "control_http_url": b.control_http_url,
                     "tabs": tabs
                 }))?
             );
             Ok(())
         }
-        Some("snapshot") => {
+        Some("tabs") => {
+            let b = SolarBridge::connect().await?;
+            let tabs = b.list_tabs().await?;
+            println!("{}", serde_json::to_string_pretty(&json!({ "tabs": tabs }))?);
+            Ok(())
+        }
+        Some("open") => {
+            let url = args
+                .get(2)
+                .ok_or_else(|| anyhow!("Usage: solar-mcp open <url>"))?;
             let mut b = SolarBridge::connect().await?;
-            if let Some(url) = args.get(2) {
-                b.navigate(url, None).await?;
+            let out = b.open_tab(url).await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("snapshot") => {
+            let flags = parse_cli_flags(&args[2..])?;
+            let mut b = SolarBridge::connect().await?;
+            if let Some(url) = flags.positionals.first() {
+                b.navigate(url, flags.target.as_deref()).await?;
             }
-            let snap = b.snapshot(None, 60).await?;
+            let max_el = flags.max.unwrap_or(60).min(200);
+            let snap = b.snapshot(flags.target.as_deref(), max_el).await?;
             println!("{}", serde_json::to_string_pretty(&snap)?);
             Ok(())
         }
         Some("navigate") => {
-            let url = args
-                .get(2)
-                .ok_or_else(|| anyhow!("Usage: solar-mcp navigate <url>"))?;
+            let flags = parse_cli_flags(&args[2..])?;
+            let url = flags
+                .positionals
+                .first()
+                .ok_or_else(|| anyhow!("Usage: solar-mcp navigate <url> [--target <id>]"))?;
             let mut b = SolarBridge::connect().await?;
-            let out = b.navigate(url, None).await?;
+            let out = b.navigate(url, flags.target.as_deref()).await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("click") => {
+            let flags = parse_cli_flags(&args[2..])?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b
+                .click(
+                    flags.selector.as_deref(),
+                    flags.text.as_deref(),
+                    flags.xy,
+                    flags.target.as_deref(),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("type") => {
+            let flags = parse_cli_flags(&args[2..])?;
+            let text = flags
+                .positionals
+                .first()
+                .or(flags.text.as_ref())
+                .ok_or_else(|| {
+                    anyhow!(
+                        "Usage: solar-mcp type <text> [--selector <css>] [--clear] [--submit] [--target <id>]"
+                    )
+                })?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b
+                .type_text(
+                    text,
+                    flags.selector.as_deref(),
+                    flags.clear,
+                    flags.submit,
+                    flags.target.as_deref(),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("key") => {
+            let flags = parse_cli_flags(&args[2..])?;
+            let key = flags
+                .positionals
+                .first()
+                .ok_or_else(|| anyhow!("Usage: solar-mcp key <KeyName> [--modifiers <n>] [--target <id>]"))?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b
+                .press_key(key, flags.modifiers, flags.target.as_deref())
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("wait") => {
+            let flags = parse_cli_flags(&args[2..])?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b
+                .wait_for(
+                    flags.selector.as_deref(),
+                    flags.text.as_deref(),
+                    flags.url.as_deref(),
+                    flags.timeout_ms.unwrap_or(5000),
+                    flags.target.as_deref(),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("eval") => {
+            let flags = parse_cli_flags(&args[2..])?;
+            let expr = flags
+                .positionals
+                .first()
+                .ok_or_else(|| anyhow!("Usage: solar-mcp eval <js> [--target <id>]"))?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b.eval_js(expr, flags.target.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&out)?);
             Ok(())
         }
         Some("screenshot") => {
-            let out_path = args
-                .get(2)
+            let flags = parse_cli_flags(&args[2..])?;
+            let out_path = flags
+                .positionals
+                .first()
                 .map(String::as_str)
                 .unwrap_or("/tmp/solar-screenshot.png");
             let mut b = SolarBridge::connect().await?;
-            let (png, ms) = b.screenshot(Some(out_path), None).await?;
+            let (png, ms) = b.screenshot(Some(out_path), flags.target.as_deref()).await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({
@@ -1141,14 +1378,21 @@ async fn main() -> Result<()> {
         }
         Some("--help" | "-h" | "help") => {
             println!(
-                "solar-mcp v{SERVER_VERSION} — Native MCP server & fast UI test runner for Solar Browser\n\n\
+                "solar-mcp v{SERVER_VERSION} — Native MCP server & fast browser CLI for Solar Browser\n\n\
                  Usage:\n  \
-                   solar-mcp [serve]               Run MCP JSON-RPC 2.0 server over stdio\n  \
-                   solar-mcp status                Print live Solar CDP status & tabs\n  \
-                   solar-mcp snapshot [url]        Capture structured interactive DOM snapshot\n  \
-                   solar-mcp navigate <url>        Navigate active Solar tab\n  \
-                   solar-mcp screenshot [out.png]  Capture PNG screenshot of active tab\n  \
-                   solar-mcp test <suite.json>     Run declarative fast UI test suite"
+                   solar-mcp [serve]                                      Run MCP JSON-RPC 2.0 server over stdio\n  \
+                   solar-mcp status                                       Print live Solar CDP status & tabs\n  \
+                   solar-mcp tabs                                         List open Solar tabs\n  \
+                   solar-mcp open <url>                                   Open a new Solar tab via control API\n  \
+                   solar-mcp navigate <url> [--target <id>]               Navigate active or target tab\n  \
+                   solar-mcp snapshot [url] [--target <id>] [--max <n>]   Structured interactive DOM snapshot\n  \
+                   solar-mcp click [--selector <css>|--text <t>|--xy x,y] Click element (--target <id>)\n  \
+                   solar-mcp type <text> [--selector <css>] [--clear] [--submit]\n  \
+                   solar-mcp key <KeyName> [--modifiers <n>]              Send keyboard key press\n  \
+                   solar-mcp wait [--selector <css>] [--text <t>] [--url <s>] [--timeout <ms>]\n  \
+                   solar-mcp eval <js> [--target <id>]                    Evaluate JS and print JSON result\n  \
+                   solar-mcp screenshot [out.png] [--target <id>]         Capture PNG screenshot of tab\n  \
+                   solar-mcp test <suite.json>                            Run declarative fast UI test suite"
             );
             Ok(())
         }
@@ -1192,5 +1436,58 @@ mod tests {
         assert_eq!(suite.name, "Smoke");
         assert!(suite.open_new_tab);
         assert_eq!(suite.steps.len(), 2);
+    }
+
+    #[test]
+    fn parses_direct_cli_flags() {
+        let args: Vec<String> = [
+            "hello",
+            "--selector",
+            "#q",
+            "--clear",
+            "--submit",
+            "--target",
+            "T1",
+            "--xy",
+            "12.5,34",
+            "--max",
+            "80",
+            "--timeout",
+            "2500",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_cli_flags(&args).unwrap();
+        assert_eq!(parsed.positionals, vec!["hello"]);
+        assert_eq!(parsed.selector.as_deref(), Some("#q"));
+        assert_eq!(parsed.target.as_deref(), Some("T1"));
+        assert_eq!(parsed.xy, Some((12.5, 34.0)));
+        assert_eq!(parsed.max, Some(80));
+        assert_eq!(parsed.timeout_ms, Some(2500));
+        assert!(parsed.clear);
+        assert!(parsed.submit);
+    }
+
+    #[test]
+    fn resolves_control_url_from_env_or_matching_runtime() {
+        let disc = RuntimeDiscovery {
+            cdp_ws_url: Some("ws://127.0.0.1:63822/devtools/browser/a".into()),
+            cdp_http_url: Some("http://127.0.0.1:63822".into()),
+            control_http_url: Some("http://127.0.0.1:63823".into()),
+            debug_port: Some(63822),
+            host_pid: Some(1),
+            app_pid: Some(1),
+            browser_version: None,
+        };
+        assert_eq!(
+            resolve_control_url_from_discovery("http://127.0.0.1:63822", Some("http://127.0.0.1:9999"), Some(&disc)).as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+        assert_eq!(
+            resolve_control_url_from_discovery("http://127.0.0.1:63822", None, Some(&disc)).as_deref(),
+            Some("http://127.0.0.1:63823")
+        );
+        assert!(resolve_control_url_from_discovery("http://127.0.0.1:77777", None, Some(&disc)).is_none());
     }
 }

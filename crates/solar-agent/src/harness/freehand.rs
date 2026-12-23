@@ -10,10 +10,11 @@ use solar_engine::BrowserEngine;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
+use crate::feedback::FeedbackStore;
 use crate::provider::create_provider_for_config;
 use crate::types::{
     AgentEvent, AgentRunConfig, FreehandSandboxMode, LlmMessage, MessageRole, ResourceMeter,
-    ToolDefinition,
+    ToolDefinition, resolve_solar_mcp_binary,
 };
 
 /// Minimalist ~170-word Freehand system prompt inspired by Microsoft Research's Freehand harness.
@@ -28,7 +29,7 @@ Workspace files available right now:
 
 Every tool result ends with a `[meter: ...]` status line showing elapsed wall-clock time, token consumption, estimated cost, and step count. Use it to pace your work efficiently.
 
-Work autonomously, verify results directly via `bash`, and deliver a concise, accurate final answer when done."#;
+Work autonomously, verify results directly via `bash`, and deliver a concise, accurate final answer when done. Write your final answer for a human reader in clean Markdown with clear headings, well-spaced prose paragraphs, bold emphasis, and lists or tables where helpful — never output raw HTML tags."#;
 
 pub struct FreehandHarness;
 
@@ -113,6 +114,17 @@ impl FreehandHarness {
         }];
 
         let cdp_ws_url = engine.cdp_ws_url().await.unwrap_or_default();
+        let control_http_url = engine.control_http_url().await.unwrap_or_default();
+        let solar_mcp_bin = resolve_solar_mcp_binary()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let system_prompt = if config.use_feedback_optimization
+            && let Some(pref) = FeedbackStore::load_default().build_preference_guidance(4)
+        {
+            format!("{FREEHAND_SYSTEM_PROMPT}\n\n{pref}")
+        } else {
+            FREEHAND_SYSTEM_PROMPT.to_owned()
+        };
 
         for step in 1..=config.max_steps {
             if *cancel_rx.borrow() {
@@ -129,7 +141,7 @@ impl FreehandHarness {
             let resp = provider
                 .complete(
                     &config.model,
-                    FREEHAND_SYSTEM_PROMPT,
+                    &system_prompt,
                     &messages,
                     std::slice::from_ref(&bash_tool),
                 )
@@ -185,6 +197,8 @@ impl FreehandHarness {
                     &session_dir,
                     &config.freehand_sandbox,
                     &cdp_ws_url,
+                    &control_http_url,
+                    &solar_mcp_bin,
                     &active_url,
                 )
                 .await;
@@ -232,6 +246,8 @@ async fn execute_freehand_bash(
     session_dir: &Path,
     sandbox: &FreehandSandboxMode,
     cdp_ws_url: &str,
+    control_http_url: &str,
+    solar_mcp_bin: &str,
     active_url: &str,
 ) -> (String, bool) {
     let mut cmd = match sandbox {
@@ -260,9 +276,10 @@ async fn execute_freehand_bash(
 
     cmd.env("PATH", crate::types::enriched_shell_path())
         .env("SOLAR_CDP_URL", cdp_ws_url)
+        .env("SOLAR_CONTROL_URL", control_http_url)
+        .env("SOLAR_MCP_BIN", solar_mcp_bin)
         .env("SOLAR_ACTIVE_URL", active_url)
-        .env("SOLAR_SESSION_DIR", session_dir)
-        .env_remove("CLAUDECODE");
+        .env("SOLAR_SESSION_DIR", session_dir);
 
     match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
         Ok(Ok(out)) => {

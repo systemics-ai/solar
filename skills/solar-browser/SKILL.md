@@ -37,9 +37,20 @@ Solar exposes its live Chromium CDP host via `~/Library/Application Support/Sola
 When MCP tools are not loaded in the current session, invoke `solar-mcp` directly (installed at `~/.local/bin/solar-mcp` and `/Applications/Solar.app/Contents/MacOS/solar-mcp`):
 
 ```bash
-# Live status & structured UI snapshot
+# Live status & tab management
 solar-mcp status
-solar-mcp snapshot https://example.com
+solar-mcp tabs
+solar-mcp open https://example.com
+solar-mcp navigate https://example.com [--target <id>]
+
+# Inspect, interact, wait & evaluate
+solar-mcp snapshot [url] [--target <id>] [--max <n>]
+solar-mcp click [--selector <css> | --text <label> | --xy <x,y>] [--target <id>]
+solar-mcp type <text> [--selector <css>] [--clear] [--submit] [--target <id>]
+solar-mcp key <KeyName> [--modifiers <n>] [--target <id>]
+solar-mcp wait [--selector <css>] [--text <str>] [--url <sub>] [--timeout <ms>] [--target <id>]
+solar-mcp eval <js> [--target <id>]
+solar-mcp screenshot [out.png] [--target <id>]
 
 # Run a declarative fast UI test suite (exits 0 on pass, 1 on failure)
 solar-mcp test examples/ui-smoke-test.json

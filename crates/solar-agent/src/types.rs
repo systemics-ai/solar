@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::swarm::{SwarmConfig, SwarmNodeStatus, SwarmTier};
+
 /// Build a macOS/Unix `PATH` that includes standard developer & CLI locations
 /// (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, etc.)
 /// which GUI `.app` bundles launched via Finder/Spotlight do not inherit from login shells.
@@ -81,9 +83,163 @@ pub fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
     None
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Locate the native `solar-mcp` binary (bundle sibling first, then PATH, then `~/.local/bin`).
+pub fn resolve_solar_mcp_binary() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("solar-mcp");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if let Some(found) = resolve_cli_binary("solar-mcp") {
+        return Some(found);
+    }
+    dirs::home_dir()
+        .map(|h| h.join(".local/bin/solar-mcp"))
+        .filter(|p| p.is_file())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelCatalogSource {
+    LiveApi,
+    CliDiscovery,
+    LocalRuntime,
+    Fallback,
+}
+
+impl ModelCatalogSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::LiveApi => "Live API",
+            Self::CliDiscovery => "CLI",
+            Self::LocalRuntime => "Local",
+            Self::Fallback => "Default",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DiscoveredModel {
+    pub id: String,
+    pub label: String,
+    pub source: ModelCatalogSource,
+}
+
+impl DiscoveredModel {
+    pub fn new(id: impl Into<String>, label: impl Into<String>, source: ModelCatalogSource) -> Self {
+        let id = id.into().trim().to_owned();
+        let label_raw = label.into();
+        let label = if label_raw.trim().is_empty() {
+            id.rsplit('/').next().unwrap_or(&id).to_owned()
+        } else {
+            label_raw.trim().to_owned()
+        };
+        Self { id, label, source }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ModelDiscoveryTarget {
+    Provider(ProviderKind),
+    CustomEndpoint {
+        id: Uuid,
+        name: String,
+        base_url: String,
+        api_key: String,
+    },
+    ExternalCli(ExternalCliKind),
+}
+
+impl ModelDiscoveryTarget {
+    pub fn cache_key(&self) -> String {
+        match self {
+            Self::Provider(p) => format!("provider:{}", p.slug()),
+            Self::CustomEndpoint { id, .. } => format!("custom:{id}"),
+            Self::ExternalCli(cli) => format!("cli:{}", cli.binary()),
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        match self {
+            Self::Provider(p) => p.label().to_owned(),
+            Self::CustomEndpoint { name, .. } => name.clone(),
+            Self::ExternalCli(cli) => cli.label().to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelSelection {
+    Unselected,
+    Discovered {
+        provider_key: String,
+        model: DiscoveredModel,
+    },
+}
+
+impl ModelSelection {
+    pub fn model_id(&self) -> Option<&str> {
+        match self {
+            Self::Unselected => None,
+            Self::Discovered { model, .. } => Some(&model.id),
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Unselected => "Select model",
+            Self::Discovered { model, .. } => &model.label,
+        }
+    }
+}
+
+pub fn is_disallowed_model_id(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    lower.contains("claude") || lower.contains("anthropic")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AgentSpeedProfile {
+    #[default]
+    Fast,
+    Balanced,
+    Deep,
+}
+
+impl AgentSpeedProfile {
+    pub fn all() -> &'static [AgentSpeedProfile] {
+        &[Self::Fast, Self::Balanced, Self::Deep]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Fast => "Fast",
+            Self::Balanced => "Balanced",
+            Self::Deep => "Deep",
+        }
+    }
+
+    pub fn effort_flag(&self) -> &'static str {
+        match self {
+            Self::Fast => "low",
+            Self::Balanced => "medium",
+            Self::Deep => "high",
+        }
+    }
+
+    pub fn agy_model(&self) -> &'static str {
+        match self {
+            Self::Fast => "gemini-4-carbon-low",
+            Self::Balanced => "gemini-4-carbon-medium",
+            Self::Deep => "gemini-4-neon-high",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExternalCliKind {
-    ClaudeCode,
     Antigravity,
     Codex,
     GeminiCli,
@@ -91,17 +247,11 @@ pub enum ExternalCliKind {
 
 impl ExternalCliKind {
     pub fn all() -> &'static [ExternalCliKind] {
-        &[
-            Self::ClaudeCode,
-            Self::Antigravity,
-            Self::Codex,
-            Self::GeminiCli,
-        ]
+        &[Self::Antigravity, Self::Codex, Self::GeminiCli]
     }
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::ClaudeCode => "Claude Code",
             Self::Antigravity => "Antigravity CLI",
             Self::Codex => "Codex CLI",
             Self::GeminiCli => "Gemini CLI",
@@ -110,7 +260,6 @@ impl ExternalCliKind {
 
     pub fn binary(&self) -> &'static str {
         match self {
-            Self::ClaudeCode => "claude",
             Self::Antigravity => "agy",
             Self::Codex => "codex",
             Self::GeminiCli => "gemini",
@@ -299,6 +448,8 @@ pub enum HarnessKind {
     ExternalCli(ExternalCliKind),
     /// User-defined custom CLI agent with custom binary and CLI arguments/options.
     CustomCli(CustomCliAgent),
+    /// Multi-agent hierarchical swarm orchestrating parallel specialist workers.
+    Swarm(SwarmConfig),
 }
 
 impl HarnessKind {
@@ -308,6 +459,7 @@ impl HarnessKind {
             Self::BrowserAgent => "Browser Agent".into(),
             Self::ExternalCli(cli) => cli.label().into(),
             Self::CustomCli(custom) => custom.name.clone(),
+            Self::Swarm(cfg) => format!("Swarm · {}", cfg.name),
         }
     }
 
@@ -327,13 +479,17 @@ impl HarnessKind {
                     format!("{} {}", custom.binary, custom.args_template)
                 }
             }
+            Self::Swarm(cfg) => format!(
+                "{} · {} workers",
+                cfg.hierarchy.label(),
+                cfg.enabled_workers().len()
+            ),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ProviderKind {
-    Anthropic,
     OpenAi,
     Gemini,
     OpenRouter,
@@ -349,9 +505,8 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub fn all() -> &'static [ProviderKind] {
         &[
-            Self::Anthropic,
-            Self::OpenAi,
             Self::Gemini,
+            Self::OpenAi,
             Self::OpenRouter,
             Self::Kimi,
             Self::DeepSeek,
@@ -365,9 +520,8 @@ impl ProviderKind {
 
     pub fn oauth_providers() -> &'static [ProviderKind] {
         &[
-            Self::Anthropic,
-            Self::OpenAi,
             Self::Gemini,
+            Self::OpenAi,
             Self::OpenRouter,
             Self::Kimi,
             Self::DeepSeek,
@@ -378,7 +532,6 @@ impl ProviderKind {
 
     pub fn slug(&self) -> &'static str {
         match self {
-            Self::Anthropic => "claude",
             Self::OpenAi => "chatgpt",
             Self::Gemini => "gemini",
             Self::OpenRouter => "openrouter",
@@ -394,7 +547,6 @@ impl ProviderKind {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Anthropic => "Claude",
             Self::OpenAi => "ChatGPT",
             Self::Gemini => "Gemini",
             Self::OpenRouter => "OpenRouter",
@@ -414,11 +566,6 @@ impl ProviderKind {
 
     pub fn available_models(&self) -> &'static [&'static str] {
         match self {
-            Self::Anthropic => &[
-                "claude-sonnet-4-20250514",
-                "claude-opus-4-20250514",
-                "claude-3-5-haiku-20241022",
-            ],
             Self::OpenAi => &[
                 "gpt-5.2",
                 "gpt-5-mini",
@@ -434,7 +581,6 @@ impl ProviderKind {
                 "gemini-4-carbon-high",
             ],
             Self::OpenRouter => &[
-                "anthropic/claude-sonnet-4.5",
                 "openai/gpt-5.2",
                 "google/gemini-2.5-pro",
                 "deepseek/deepseek-chat",
@@ -455,7 +601,6 @@ impl ProviderKind {
 
     pub fn base_url(&self) -> &'static str {
         match self {
-            Self::Anthropic => "https://api.anthropic.com",
             Self::OpenAi => "https://api.openai.com/v1",
             Self::Gemini => "https://generativelanguage.googleapis.com/v1beta",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
@@ -472,7 +617,6 @@ impl ProviderKind {
 
     pub fn signin_url(&self) -> &'static str {
         match self {
-            Self::Anthropic => "https://console.anthropic.com/settings/keys",
             Self::OpenAi => "https://platform.openai.com/api-keys",
             Self::Gemini => "https://aistudio.google.com/apikey",
             Self::OpenRouter => "https://openrouter.ai/settings/keys",
@@ -487,10 +631,7 @@ impl ProviderKind {
     }
 
     pub fn supports_native_pkce_oauth(&self) -> bool {
-        matches!(
-            self,
-            Self::Anthropic | Self::Gemini | Self::Kimi | Self::Qwen | Self::OpenRouter
-        )
+        matches!(self, Self::Gemini | Self::Kimi | Self::Qwen | Self::OpenRouter)
     }
 
     pub fn oauth_endpoints(&self) -> Option<(&'static str, &'static str, &'static str)> {
@@ -505,11 +646,6 @@ impl ProviderKind {
                 "https://auth.openai.com/oauth/token",
                 "openid profile email offline_access",
             )),
-            Self::Anthropic => Some((
-                "https://claude.ai/oauth/authorize",
-                "https://console.anthropic.com/v1/oauth/token",
-                "user:inference user:profile",
-            )),
             _ => None,
         }
     }
@@ -517,7 +653,6 @@ impl ProviderKind {
     pub fn env_key_names(&self) -> &'static [&'static str] {
         match self {
             Self::BuiltInLocal | Self::Ollama => &[],
-            Self::Anthropic => &["ANTHROPIC_API_KEY"],
             Self::OpenAi => &["OPENAI_API_KEY", "CHATGPT_API_KEY"],
             Self::Gemini => &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
             Self::OpenRouter => &["OPENROUTER_API_KEY"],
@@ -746,6 +881,10 @@ pub struct LlmResponse {
     pub output_tokens: u64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRunConfig {
     pub session_id: Uuid,
@@ -758,16 +897,20 @@ pub struct AgentRunConfig {
     pub include_all_tabs: bool,
     pub max_steps: usize,
     pub freehand_sandbox: FreehandSandboxMode,
+    #[serde(default)]
+    pub speed_profile: AgentSpeedProfile,
+    #[serde(default = "default_true")]
+    pub use_feedback_optimization: bool,
 }
 
 impl Default for AgentRunConfig {
     fn default() -> Self {
-        let provider = if ProviderKind::Anthropic.has_credentials() {
-            ProviderKind::Anthropic
+        let provider = if ProviderKind::Gemini.has_credentials() {
+            ProviderKind::Gemini
         } else if ProviderKind::OpenAi.has_credentials() {
             ProviderKind::OpenAi
-        } else if ProviderKind::Gemini.has_credentials() {
-            ProviderKind::Gemini
+        } else if ProviderKind::OpenRouter.has_credentials() {
+            ProviderKind::OpenRouter
         } else {
             ProviderKind::BuiltInLocal
         };
@@ -781,6 +924,8 @@ impl Default for AgentRunConfig {
             include_all_tabs: false,
             max_steps: 12,
             freehand_sandbox: FreehandSandboxMode::LocalWorkspace,
+            speed_profile: AgentSpeedProfile::Fast,
+            use_feedback_optimization: true,
         }
     }
 }
@@ -800,6 +945,15 @@ pub enum AgentEvent {
         name: String,
         output_preview: String,
         ok: bool,
+    },
+    SwarmNodeUpdated {
+        node_id: String,
+        parent_id: Option<String>,
+        role: String,
+        tier: SwarmTier,
+        status: SwarmNodeStatus,
+        summary: String,
+        elapsed_ms: u64,
     },
     MeterUpdated(ResourceMeter),
     AssistantDelta {

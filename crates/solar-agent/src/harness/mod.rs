@@ -1,6 +1,7 @@
 pub mod browser;
 pub mod external_cli;
 pub mod freehand;
+pub mod swarm;
 
 use anyhow::Result;
 use solar_engine::BrowserEngine;
@@ -8,7 +9,7 @@ use tokio::sync::{mpsc, watch};
 
 use crate::types::{AgentEvent, AgentRunConfig, HarnessKind};
 
-pub async fn run_agent(
+pub(crate) async fn run_leaf_agent(
     prompt: String,
     config: AgentRunConfig,
     engine: BrowserEngine,
@@ -16,7 +17,7 @@ pub async fn run_agent(
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let result = match config.harness.clone() {
-        HarnessKind::Freehand => {
+        HarnessKind::Freehand | HarnessKind::Swarm(_) => {
             freehand::FreehandHarness::run(prompt, config, engine, tx.clone(), cancel_rx).await
         }
         HarnessKind::BrowserAgent => {
@@ -51,4 +52,25 @@ pub async fn run_agent(
         let _ = tx.send(AgentEvent::Error(err.to_string()));
     }
     Ok(())
+}
+
+pub async fn run_agent(
+    prompt: String,
+    config: AgentRunConfig,
+    engine: BrowserEngine,
+    tx: mpsc::UnboundedSender<AgentEvent>,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<()> {
+    match config.harness.clone() {
+        HarnessKind::Swarm(swarm_cfg) => {
+            let result =
+                swarm::SwarmHarness::run(swarm_cfg, prompt, config, engine, tx.clone(), cancel_rx)
+                    .await;
+            if let Err(err) = result {
+                let _ = tx.send(AgentEvent::Error(err.to_string()));
+            }
+            Ok(())
+        }
+        _ => run_leaf_agent(prompt, config, engine, tx, cancel_rx).await,
+    }
 }

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use solar_engine::BrowserEngine;
 use tokio::sync::{mpsc, watch};
 
+use crate::feedback::FeedbackStore;
 use crate::provider::create_provider_for_config;
 use crate::types::{
     AgentEvent, AgentRunConfig, LlmMessage, MessageRole, ResourceMeter, ToolDefinition,
@@ -13,7 +14,7 @@ use crate::types::{
 
 const BROWSER_AGENT_SYSTEM_PROMPT: &str = r#"You are Solar, an autonomous AI browser agent operating directly on the user's live Chromium tabs via Chrome DevTools Protocol.
 Use the provided browser tools to navigate, inspect DOM and accessibility snapshots, click interactive elements, type text, scroll, and manage tabs.
-Always ground your conclusions in observed page state and provide concise, actionable answers."#;
+Always ground your conclusions in observed page state and provide concise, actionable answers. Write your final answer for a human reader in clean Markdown with clear headings, well-spaced prose paragraphs, bold emphasis, and lists or tables where helpful — never output raw HTML tags."#;
 
 pub struct StructuredBrowserHarness;
 
@@ -122,6 +123,14 @@ impl StructuredBrowserHarness {
             tool_calls: vec![],
         }];
 
+        let system_prompt = if config.use_feedback_optimization
+            && let Some(pref) = FeedbackStore::load_default().build_preference_guidance(4)
+        {
+            format!("{BROWSER_AGENT_SYSTEM_PROMPT}\n\n{pref}")
+        } else {
+            BROWSER_AGENT_SYSTEM_PROMPT.to_owned()
+        };
+
         for step in 1..=config.max_steps {
             if *cancel_rx.borrow() {
                 let _ = tx.send(AgentEvent::Status {
@@ -135,7 +144,7 @@ impl StructuredBrowserHarness {
             let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));
 
             let resp = provider
-                .complete(&config.model, BROWSER_AGENT_SYSTEM_PROMPT, &messages, &tools)
+                .complete(&config.model, &system_prompt, &messages, &tools)
                 .await?;
 
             meter.record_usage(resp.input_tokens, resp.output_tokens);

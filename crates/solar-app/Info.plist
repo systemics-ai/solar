@@ -32,6 +32,20 @@
 	<true/>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Solar uses Touch ID to unlock and autofill saved passwords.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Solar uses Bluetooth to verify passkeys and security keys with your phone or nearby devices.</string>
+	<key>NSBluetoothPeripheralUsageDescription</key>
+	<string>Solar uses Bluetooth to communicate with passkeys and Web Bluetooth devices.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Solar accesses the camera for websites that request video calls or QR scanning.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Solar accesses the microphone for websites that request audio or voice calls.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Solar shares your location only with websites you approve.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Solar accesses devices on your local network when requested by websites.</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

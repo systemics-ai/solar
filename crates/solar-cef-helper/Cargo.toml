@@ -1,0 +1,12 @@
+[package]
+name = "solar-cef-helper"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[[bin]]
+name = "solar-helper"
+path = "src/main.rs"
+
+[dependencies]
+cef.workspace = true

@@ -1,0 +1,1465 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char, c_void};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use cef::rc::Rc as _;
+use cef::{
+    App, BeforeDownloadCallback, Browser, BrowserProcessHandler, BrowserSettings, CefString,
+    CefStringUserfree, Client, CommandLine, ContextMenuHandler, ContextMenuParams,
+    DictionaryValue, DisplayHandler, DownloadHandler, DownloadItem, DownloadItemCallback,
+    EventFlags, FindHandler, Frame, ImplApp, ImplBeforeDownloadCallback, ImplBrowser,
+    ImplBrowserHost, ImplBrowserProcessHandler, ImplClient, ImplCommandLine,
+    ImplContextMenuHandler, ImplContextMenuParams, ImplDisplayHandler, ImplDownloadHandler,
+    ImplDownloadItem, ImplFindHandler, ImplFrame, ImplLifeSpanHandler, ImplLoadHandler,
+    ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler, ImplPermissionPromptCallback,
+    LifeSpanHandler, LoadHandler, LogSeverity, MediaAccessCallback, MenuModel,
+    PermissionHandler, PermissionPromptCallback, PermissionRequestResult,
+    PermissionRequestTypes, PopupFeatures, Rect, RuntimeStyle, Settings, WindowInfo,
+    WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler,
+    WrapDisplayHandler, WrapDownloadHandler, WrapFindHandler, WrapLifeSpanHandler,
+    WrapLoadHandler, WrapPermissionHandler, wrap_app, wrap_browser_process_handler, wrap_client,
+    wrap_context_menu_handler, wrap_display_handler, wrap_download_handler, wrap_find_handler,
+    wrap_life_span_handler, wrap_load_handler, wrap_permission_handler,
+};
+use dispatch2::DispatchQueue;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Imp, Sel};
+use objc2::{class, msg_send, sel};
+use objc2_app_kit::{
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
+    NSAutoresizingMaskOptions, NSView,
+};
+use objc2_foundation::NSString;
+use objc2_quartz_core::CALayer;
+use solar_engine::{BrowserEngine, DownloadEvent, TabId};
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+
+// ---------------------------------------------------------------------------
+// CoreFoundation run-loop timer bindings for external CEF message pump
+// ---------------------------------------------------------------------------
+type CFRunLoopRef = *mut c_void;
+type CFRunLoopTimerRef = *mut c_void;
+type CFStringRef = *const c_void;
+type CFAllocatorRef = *const c_void;
+type CFAbsoluteTime = f64;
+type CFTimeInterval = f64;
+type CFIndex = isize;
+type CFOptionFlags = usize;
+type CFRunLoopTimerCallBack = extern "C" fn(timer: CFRunLoopTimerRef, info: *mut c_void);
+
+#[repr(C)]
+struct CFRunLoopTimerContext {
+    version: CFIndex,
+    info: *mut c_void,
+    retain: Option<extern "C" fn(*const c_void) -> *const c_void>,
+    release: Option<extern "C" fn(*const c_void)>,
+    copy_description: Option<extern "C" fn(*const c_void) -> CFStringRef>,
+}
+
+unsafe extern "C" {
+    static kCFRunLoopCommonModes: CFStringRef;
+    fn CFRunLoopGetMain() -> CFRunLoopRef;
+    fn CFAbsoluteTimeGetCurrent() -> CFAbsoluteTime;
+    fn CFRunLoopTimerCreate(
+        allocator: CFAllocatorRef,
+        fire_date: CFAbsoluteTime,
+        interval: CFTimeInterval,
+        flags: CFOptionFlags,
+        order: CFIndex,
+        callout: CFRunLoopTimerCallBack,
+        context: *mut CFRunLoopTimerContext,
+    ) -> CFRunLoopTimerRef;
+    fn CFRunLoopAddTimer(rl: CFRunLoopRef, timer: CFRunLoopTimerRef, mode: CFStringRef);
+    fn CFRunLoopTimerSetNextFireDate(timer: CFRunLoopTimerRef, fire_date: CFAbsoluteTime);
+    fn CFRunLoopTimerInvalidate(timer: CFRunLoopTimerRef);
+    fn CFRunLoopWakeUp(rl: CFRunLoopRef);
+    fn CFRelease(cf: *const c_void);
+}
+
+// ---------------------------------------------------------------------------
+// Objective-C runtime bindings for CrAppProtocol / CefAppProtocol patching
+// ---------------------------------------------------------------------------
+#[repr(C)]
+struct ObjcProtocol {
+    _opaque: [u8; 0],
+}
+#[repr(C)]
+struct ObjcMethod {
+    _opaque: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> *mut AnyClass;
+    fn objc_getProtocol(name: *const c_char) -> *const ObjcProtocol;
+    fn objc_allocateProtocol(name: *const c_char) -> *mut ObjcProtocol;
+    fn objc_registerProtocol(proto: *mut ObjcProtocol);
+    fn protocol_addProtocol(proto: *mut ObjcProtocol, addition: *const ObjcProtocol);
+    fn protocol_addMethodDescription(
+        proto: *mut ObjcProtocol,
+        name: Sel,
+        types: *const c_char,
+        is_required_method: bool,
+        is_instance_method: bool,
+    );
+    fn class_addProtocol(cls: *mut AnyClass, proto: *const ObjcProtocol) -> bool;
+    fn class_addMethod(
+        cls: *mut AnyClass,
+        name: Sel,
+        imp: Imp,
+        types: *const c_char,
+    ) -> bool;
+    fn class_getInstanceMethod(cls: *const AnyClass, name: Sel) -> *mut ObjcMethod;
+    fn method_getImplementation(m: *mut ObjcMethod) -> Imp;
+    fn class_conformsToProtocol(cls: *const AnyClass, proto: *const ObjcProtocol) -> bool;
+}
+
+// ---------------------------------------------------------------------------
+// Public events & path discovery
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub enum CefUiEvent {
+    TitleChanged(TabId, String),
+    UrlChanged(TabId, String),
+    LoadingChanged {
+        tab_id: TabId,
+        is_loading: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    FindResult {
+        tab_id: TabId,
+        count: usize,
+        active_ordinal: usize,
+    },
+    OpenPopupTab(String),
+    FullscreenChanged(TabId, bool),
+    PermissionRequested {
+        id: u64,
+        origin: String,
+        label: String,
+        is_media: bool,
+    },
+    PermissionDismissed(u64),
+    #[allow(dead_code)]
+    BrowserCreated(TabId),
+    BrowserClosed(TabId),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CefPaths {
+    pub framework_dir: PathBuf,
+    pub framework_binary: PathBuf,
+    pub main_bundle: Option<PathBuf>,
+    pub helper_executable: Option<PathBuf>,
+}
+
+/// Resolve CEF framework, bundle, and helper paths for either a packaged `Solar.app`
+/// or a standalone dev binary pointed at `CEF_PATH`.
+pub fn resolve_cef_paths_for_exe(exe_path: &Path, env_cef_path: Option<&Path>) -> Option<CefPaths> {
+    const FW_NAME: &str = "Chromium Embedded Framework.framework";
+    const FW_BIN: &str = "Chromium Embedded Framework";
+
+    // Case 1: packaged app bundle (<App>.app/Contents/MacOS/<exe>)
+    if let Some(macos_dir) = exe_path.parent()
+        && let Some(contents_dir) = macos_dir.parent()
+        && contents_dir.file_name().and_then(|s| s.to_str()) == Some("Contents")
+    {
+        let fw_dir = contents_dir.join("Frameworks").join(FW_NAME);
+        let fw_bin = fw_dir.join(FW_BIN);
+        if fw_bin.exists() {
+            let helper = contents_dir
+                .join("Frameworks")
+                .join("Solar Helper.app")
+                .join("Contents")
+                .join("MacOS")
+                .join("Solar Helper");
+            let main_bundle = contents_dir.parent().map(Path::to_path_buf);
+            return Some(CefPaths {
+                framework_dir: fw_dir,
+                framework_binary: fw_bin,
+                main_bundle,
+                helper_executable: helper.exists().then_some(helper),
+            });
+        }
+    }
+
+    // Case 2: CEF_PATH environment variable (or default ~/.local/share/cef-158)
+    let fallback_dir = dirs::home_dir().map(|h| h.join(".local/share/cef-158"));
+    let base = env_cef_path
+        .map(Path::to_path_buf)
+        .or(fallback_dir)?;
+    let fw_dir = base.join(FW_NAME);
+    let fw_bin = fw_dir.join(FW_BIN);
+    if fw_bin.exists() {
+        return Some(CefPaths {
+            framework_dir: fw_dir,
+            framework_binary: fw_bin,
+            main_bundle: None,
+            helper_executable: None,
+        });
+    }
+    None
+}
+
+pub fn resolve_cef_paths() -> Option<CefPaths> {
+    let exe = std::env::current_exe().ok()?;
+    let env_path = std::env::var_os("CEF_PATH").map(PathBuf::from);
+    resolve_cef_paths_for_exe(&exe, env_path.as_deref())
+}
+
+pub fn allocate_debug_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|l| l.local_addr().ok().map(|a| a.port()))
+        .unwrap_or(0)
+}
+
+pub fn cef_profile_dir() -> PathBuf {
+    let dir = dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Solar")
+        .join("Profiles")
+        .join("cef-default");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+// ---------------------------------------------------------------------------
+// CEF framework loader (must remain alive for the entire process lifetime)
+// ---------------------------------------------------------------------------
+
+pub enum CefLibraryGuard {
+    Bundle(#[allow(dead_code)] cef::library_loader::LibraryLoader),
+    External,
+}
+
+impl Drop for CefLibraryGuard {
+    fn drop(&mut self) {
+        if matches!(self, Self::External) {
+            let _ = cef::unload_library();
+        }
+    }
+}
+
+pub fn load_cef_framework() -> Option<CefLibraryGuard> {
+    let exe = std::env::current_exe().ok()?;
+    let paths = resolve_cef_paths()?;
+
+    if paths.main_bundle.is_some() {
+        let loader = cef::library_loader::LibraryLoader::new(&exe, false);
+        if loader.load() {
+            let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
+            info!(framework = %paths.framework_dir.display(), "Loaded bundled CEF 158 framework");
+            return Some(CefLibraryGuard::Bundle(loader));
+        }
+        warn!(framework = %paths.framework_dir.display(), "Failed to load bundled CEF framework");
+        return None;
+    }
+
+    // Fallback: direct dlopen for dev binaries outside a .app bundle
+    use std::os::unix::ffi::OsStrExt;
+    let cpath = std::ffi::CString::new(paths.framework_binary.as_os_str().as_bytes()).ok()?;
+    let loaded = unsafe { cef::load_library(Some(&*cpath.as_ptr().cast())) == 1 };
+    if loaded {
+        let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
+        info!(framework = %paths.framework_binary.display(), "Loaded external CEF 158 framework");
+        Some(CefLibraryGuard::External)
+    } else {
+        warn!(framework = %paths.framework_binary.display(), "Failed to load external CEF framework");
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CrAppProtocol / CrAppControlProtocol / CefAppProtocol on GPUIApplication
+// ---------------------------------------------------------------------------
+
+static HANDLING_SEND_EVENT: AtomicBool = AtomicBool::new(false);
+static ORIG_SEND_EVENT_IMP: OnceLock<usize> = OnceLock::new();
+
+struct HandlingSendEventGuard(bool);
+impl Drop for HandlingSendEventGuard {
+    fn drop(&mut self) {
+        HANDLING_SEND_EVENT.store(self.0, Ordering::Release);
+    }
+}
+
+extern "C" fn app_is_handling_send_event(_this: *mut AnyObject, _cmd: Sel) -> Bool {
+    Bool::new(HANDLING_SEND_EVENT.load(Ordering::Acquire))
+}
+
+extern "C" fn app_set_handling_send_event(_this: *mut AnyObject, _cmd: Sel, handling: Bool) {
+    HANDLING_SEND_EVENT.store(handling.as_bool(), Ordering::Release);
+}
+
+extern "C-unwind" fn app_send_event(this: *mut AnyObject, cmd: Sel, event: *mut AnyObject) {
+    let prev = HANDLING_SEND_EVENT.swap(true, Ordering::AcqRel);
+    let _guard = HandlingSendEventGuard(prev);
+    if let Some(&raw_imp) = ORIG_SEND_EVENT_IMP.get()
+        && raw_imp != 0
+    {
+        let orig: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) =
+            unsafe { std::mem::transmute(raw_imp) };
+        orig(this, cmd, event);
+    }
+}
+
+unsafe fn ensure_protocol(
+    name: &CStr,
+    parent: Option<*const ObjcProtocol>,
+    method: Option<(Sel, &CStr)>,
+) -> *const ObjcProtocol {
+    unsafe {
+        let existing = objc_getProtocol(name.as_ptr());
+        if !existing.is_null() {
+            return existing;
+        }
+        let proto = objc_allocateProtocol(name.as_ptr());
+        if proto.is_null() {
+            return std::ptr::null();
+        }
+        if let Some(p) = parent
+            && !p.is_null()
+        {
+            protocol_addProtocol(proto, p);
+        }
+        if let Some((sel, types)) = method {
+            protocol_addMethodDescription(proto, sel, types.as_ptr(), true, true);
+        }
+        objc_registerProtocol(proto);
+        proto
+    }
+}
+
+/// Patch `GPUIApplication` (registered by `gpui_platform_macos`) to conform to Chromium's
+/// `CrAppProtocol`, `CrAppControlProtocol`, and `CefAppProtocol`.
+pub fn install_cr_app_protocol() -> bool {
+    unsafe {
+        let cls = objc_getClass(c"GPUIApplication".as_ptr());
+        if cls.is_null() {
+            warn!("GPUIApplication class not found; cannot install CrAppProtocol");
+            return false;
+        }
+
+        let cr_app = ensure_protocol(
+            c"CrAppProtocol",
+            None,
+            Some((sel!(isHandlingSendEvent), c"B@:")),
+        );
+        let cr_ctrl = ensure_protocol(
+            c"CrAppControlProtocol",
+            Some(cr_app),
+            Some((sel!(setHandlingSendEvent:), c"v@:B")),
+        );
+        let cef_app = ensure_protocol(c"CefAppProtocol", Some(cr_ctrl), None);
+
+        for proto in [cr_app, cr_ctrl, cef_app] {
+            if !proto.is_null() {
+                let _ = class_addProtocol(cls, proto);
+            }
+        }
+
+        let ns_app_cls: *const AnyClass = class!(NSApplication);
+        let orig_method = class_getInstanceMethod(ns_app_cls, sel!(sendEvent:));
+        if !orig_method.is_null() {
+            let imp = method_getImplementation(orig_method);
+            let _ = ORIG_SEND_EVENT_IMP.set(imp as usize);
+        }
+
+        let is_imp: Imp = std::mem::transmute(
+            app_is_handling_send_event as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+        );
+        let set_imp: Imp = std::mem::transmute(
+            app_set_handling_send_event as extern "C" fn(*mut AnyObject, Sel, Bool),
+        );
+        let send_imp: Imp = std::mem::transmute(
+            app_send_event as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+        );
+
+        let _ = class_addMethod(cls, sel!(isHandlingSendEvent), is_imp, c"B@:".as_ptr());
+        let _ = class_addMethod(cls, sel!(setHandlingSendEvent:), set_imp, c"v@:B".as_ptr());
+        let _ = class_addMethod(cls, sel!(sendEvent:), send_imp, c"v@:@".as_ptr());
+
+        let conforms = !cr_app.is_null()
+            && !cef_app.is_null()
+            && class_conformsToProtocol(cls, cr_app)
+            && class_conformsToProtocol(cls, cef_app);
+        info!(conforms, "Patched GPUIApplication with CrAppProtocol / CefAppProtocol");
+        conforms
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Global CEF message pump (CFRunLoopTimer in kCFRunLoopCommonModes)
+// and centralized main-thread Browser registry for zero-leak shutdown.
+// ---------------------------------------------------------------------------
+
+static PUMP_TIMER: AtomicUsize = AtomicUsize::new(0);
+static CEF_INITIALIZED: AtomicBool = AtomicBool::new(false);
+static PUMP_PENDING: AtomicBool = AtomicBool::new(false);
+static PUMP_REENTERED: AtomicBool = AtomicBool::new(false);
+
+static NEXT_PERM_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static IN_PUMP_WORK: Cell<bool> = const { Cell::new(false) };
+    static BROWSERS_BY_TAB: RefCell<HashMap<TabId, Browser>> = RefCell::new(HashMap::new());
+    static PENDING_MEDIA_PERMS: RefCell<HashMap<u64, (u32, MediaAccessCallback)>> = RefCell::new(HashMap::new());
+    static PENDING_SITE_PERMS: RefCell<HashMap<u64, PermissionPromptCallback>> = RefCell::new(HashMap::new());
+}
+
+extern "C" fn pump_timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
+    do_pump_work_guarded();
+}
+
+pub fn do_pump_work_guarded() {
+    if !CEF_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let already_in = IN_PUMP_WORK.with(|f| {
+        if f.get() {
+            true
+        } else {
+            f.set(true);
+            false
+        }
+    });
+    if already_in {
+        PUMP_REENTERED.store(true, Ordering::Release);
+        return;
+    }
+    PUMP_PENDING.store(false, Ordering::Release);
+    cef::do_message_loop_work();
+    IN_PUMP_WORK.with(|f| f.set(false));
+    if PUMP_REENTERED.swap(false, Ordering::AcqRel) || PUMP_PENDING.load(Ordering::Acquire) {
+        schedule_pump_work_main(0);
+    }
+}
+
+/// Must be called on the main AppKit thread during `init_cef`.
+fn ensure_pump_timer() -> CFRunLoopTimerRef {
+    let existing = PUMP_TIMER.load(Ordering::Acquire) as CFRunLoopTimerRef;
+    if !existing.is_null() {
+        return existing;
+    }
+    unsafe {
+        // Use a 50ms repeating safety cadence so CrBrowserMain and DevTools HTTP
+        // can never stall even if a run-loop wakeup races with timer firing.
+        let initial_fire = CFAbsoluteTimeGetCurrent() + 0.016;
+        let timer = CFRunLoopTimerCreate(
+            std::ptr::null(),
+            initial_fire,
+            0.050,
+            0,
+            0,
+            pump_timer_callback,
+            std::ptr::null_mut(),
+        );
+        if !timer.is_null() {
+            CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopCommonModes);
+            PUMP_TIMER.store(timer as usize, Ordering::Release);
+        }
+        timer
+    }
+}
+
+/// Main-thread-only timer update to avoid cross-thread CoreFoundation races.
+fn schedule_pump_work_main(delay_ms: i64) {
+    let timer = PUMP_TIMER.load(Ordering::Acquire) as CFRunLoopTimerRef;
+    if timer.is_null() {
+        return;
+    }
+    let clamped_ms = delay_ms.clamp(0, 33) as f64;
+    unsafe {
+        let fire_at = CFAbsoluteTimeGetCurrent() + (clamped_ms / 1000.0);
+        CFRunLoopTimerSetNextFireDate(timer, fire_at);
+        CFRunLoopWakeUp(CFRunLoopGetMain());
+    }
+}
+
+/// Thread-safe: CEF invokes `on_schedule_message_pump_work` from background threads.
+fn schedule_pump_work(delay_ms: i64) {
+    PUMP_PENDING.store(true, Ordering::Release);
+    DispatchQueue::main().exec_async(move || {
+        if delay_ms <= 0 {
+            do_pump_work_guarded();
+        } else {
+            schedule_pump_work_main(delay_ms);
+        }
+    });
+}
+
+fn teardown_pump_timer() {
+    let timer = PUMP_TIMER.swap(0, Ordering::AcqRel) as CFRunLoopTimerRef;
+    if !timer.is_null() {
+        unsafe {
+            CFRunLoopTimerInvalidate(timer);
+            CFRelease(timer);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CEF App & BrowserProcessHandler
+// ---------------------------------------------------------------------------
+
+wrap_browser_process_handler! {
+    struct SolarBrowserProcessHandler;
+
+    impl BrowserProcessHandler {
+        fn on_schedule_message_pump_work(&self, delay_ms: i64) {
+            schedule_pump_work(delay_ms);
+        }
+    }
+}
+
+wrap_app! {
+    struct SolarCefApp;
+
+    impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            if let Some(cmd) = command_line {
+                // Prevent ad-hoc macOS Keychain password prompts while keeping
+                // Chromium's UA, headers, renderer, and features 100% genuine.
+                cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            }
+        }
+
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(SolarBrowserProcessHandler::new())
+        }
+    }
+}
+
+pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
+    let paths = resolve_cef_paths()
+        .ok_or_else(|| "CEF 158 framework not found in bundle or CEF_PATH".to_owned())?;
+
+    let args = cef::args::Args::new();
+    let profile_str = profile_dir.to_string_lossy().to_string();
+    let fw_str = paths.framework_dir.to_string_lossy().to_string();
+    let bundle_str = paths
+        .main_bundle
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let helper_str = paths
+        .helper_executable
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    let mut settings = Settings {
+        size: std::mem::size_of::<cef::sys::cef_settings_t>(),
+        no_sandbox: 1,
+        multi_threaded_message_loop: 0,
+        external_message_pump: 1,
+        windowless_rendering_enabled: 0,
+        persist_session_cookies: 1,
+        remote_debugging_port: debug_port as i32,
+        root_cache_path: CefString::from(profile_str.as_str()),
+        cache_path: CefString::from(profile_str.as_str()),
+        framework_dir_path: CefString::from(fw_str.as_str()),
+        log_severity: LogSeverity::WARNING,
+        ..Default::default()
+    };
+    if !bundle_str.is_empty() {
+        settings.main_bundle_path = CefString::from(bundle_str.as_str());
+    }
+    if !helper_str.is_empty() {
+        settings.browser_subprocess_path = CefString::from(helper_str.as_str());
+    }
+
+    let _ = ensure_pump_timer();
+    let mut app = SolarCefApp::new();
+    let ok = cef::initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if ok == 0 {
+        teardown_pump_timer();
+        return Err("cef::initialize returned 0".into());
+    }
+
+    CEF_INITIALIZED.store(true, Ordering::Release);
+    schedule_pump_work(0);
+    info!(
+        debug_port,
+        profile = %profile_dir.display(),
+        framework = %fw_str,
+        helper = %helper_str,
+        "Initialized native headed Chromium 158 (CEF)"
+    );
+    Ok(())
+}
+
+pub fn is_cef_initialized() -> bool {
+    CEF_INITIALIZED.load(Ordering::Acquire)
+}
+
+pub fn shutdown_cef() {
+    if !CEF_INITIALIZED.load(Ordering::Acquire) {
+        return;
+    }
+    let browsers: Vec<Browser> =
+        BROWSERS_BY_TAB.with(|map| map.borrow().values().cloned().collect());
+    for b in &browsers {
+        if let Some(host) = b.host() {
+            host.close_browser(1);
+        }
+    }
+    drop(browsers);
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < deadline {
+        if BROWSERS_BY_TAB.with(|map| map.borrow().is_empty()) {
+            break;
+        }
+        do_pump_work_guarded();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    BROWSERS_BY_TAB.with(|map| map.borrow_mut().clear());
+    PENDING_MEDIA_PERMS.with(|map| map.borrow_mut().clear());
+    PENDING_SITE_PERMS.with(|map| map.borrow_mut().clear());
+    teardown_pump_timer();
+    CEF_INITIALIZED.store(false, Ordering::Release);
+    cef::shutdown();
+    info!("CEF 158 shut down cleanly");
+}
+
+// ---------------------------------------------------------------------------
+// SolarTabHostView (NSView subclass hosting CEF's native CALayer view)
+// ---------------------------------------------------------------------------
+
+static ORIG_VIEW_LAYOUT_IMP: OnceLock<usize> = OnceLock::new();
+static ORIG_VIEW_DID_ADD_SUBVIEW_IMP: OnceLock<usize> = OnceLock::new();
+
+fn resize_subviews_to_bounds(view_ptr: *mut AnyObject) {
+    if view_ptr.is_null() {
+        return;
+    }
+    unsafe {
+        let view = &*(view_ptr.cast::<NSView>());
+        let bounds = view.bounds();
+        let mask =
+            NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
+        for subview in view.subviews().iter() {
+            subview.setAutoresizingMask(mask);
+            subview.setFrame(bounds);
+        }
+    }
+}
+
+extern "C-unwind" fn host_view_layout(this: *mut AnyObject, cmd: Sel) {
+    if let Some(&raw_imp) = ORIG_VIEW_LAYOUT_IMP.get()
+        && raw_imp != 0
+    {
+        let orig: extern "C-unwind" fn(*mut AnyObject, Sel) =
+            unsafe { std::mem::transmute(raw_imp) };
+        orig(this, cmd);
+    }
+    resize_subviews_to_bounds(this);
+}
+
+extern "C-unwind" fn host_view_did_add_subview(
+    this: *mut AnyObject,
+    cmd: Sel,
+    subview: *mut AnyObject,
+) {
+    if let Some(&raw_imp) = ORIG_VIEW_DID_ADD_SUBVIEW_IMP.get()
+        && raw_imp != 0
+    {
+        let orig: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) =
+            unsafe { std::mem::transmute(raw_imp) };
+        orig(this, cmd, subview);
+    }
+    resize_subviews_to_bounds(this);
+}
+
+fn solar_tab_host_view_class() -> &'static AnyClass {
+    static CLS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLS.get_or_init(|| {
+        let name = c"SolarTabHostView";
+        if let Some(existing) = AnyClass::get(name) {
+            return existing;
+        }
+        let ns_view_cls: *const AnyClass = class!(NSView);
+        unsafe {
+            let m_layout = class_getInstanceMethod(ns_view_cls, sel!(layout));
+            if !m_layout.is_null() {
+                let _ = ORIG_VIEW_LAYOUT_IMP.set(method_getImplementation(m_layout) as usize);
+            }
+            let m_add = class_getInstanceMethod(ns_view_cls, sel!(didAddSubview:));
+            if !m_add.is_null() {
+                let _ = ORIG_VIEW_DID_ADD_SUBVIEW_IMP.set(method_getImplementation(m_add) as usize);
+            }
+        }
+        let mut decl = ClassBuilder::new(name, class!(NSView))
+            .expect("Failed to register SolarTabHostView");
+        unsafe {
+            decl.add_method(
+                sel!(layout),
+                host_view_layout as extern "C-unwind" fn(*mut AnyObject, Sel),
+            );
+            decl.add_method(
+                sel!(didAddSubview:),
+                host_view_did_add_subview
+                    as extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject),
+            );
+        }
+        decl.register()
+    })
+}
+
+/// Host view that clips CEF's native Metal `CALayer` to the viewport's inner corner radius.
+/// Leave `backgroundColor` clear so GPUI's `BlurredView` and post-NativeView SDF corner mask
+/// composite cleanly around the rounded curve with zero rectangular seams.
+pub fn create_tab_host_view(corner_radius: f64) -> Retained<NSView> {
+    let cls = solar_tab_host_view_class();
+    let view: Retained<NSView> = unsafe { msg_send![cls, new] };
+    view.setWantsLayer(true);
+    view.setAutoresizesSubviews(true);
+    unsafe {
+        let _: () = msg_send![&*view, setClipsToBounds: true];
+        let layer: *mut CALayer = msg_send![&*view, layer];
+        if let Some(layer) = layer.as_ref() {
+            layer.setCornerRadius(corner_radius);
+            layer.setMasksToBounds(true);
+        }
+    }
+    view
+}
+
+pub fn ns_view_as_non_null(view: &NSView) -> NonNull<c_void> {
+    let ptr: *const NSView = view;
+    unsafe { NonNull::new_unchecked(ptr as *mut c_void) }
+}
+
+pub fn set_app_appearance(dark: bool) {
+    unsafe {
+        let name_str = if dark {
+            NSAppearanceNameDarkAqua
+        } else {
+            NSAppearanceNameAqua
+        };
+        if let Some(appearance) = NSAppearance::appearanceNamed(name_str) {
+            let app: *mut NSApplication = msg_send![class!(NSApplication), sharedApplication];
+            if let Some(app) = app.as_ref() {
+                app.setAppearance(Some(&appearance));
+            }
+        }
+    }
+}
+
+pub fn tab_set_focus(tab_id: TabId, focus: bool) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            host.set_focus(if focus { 1 } else { 0 });
+            schedule_pump_work(0);
+        }
+    });
+}
+
+#[allow(dead_code)]
+pub fn set_tab_view_corner_radius(view: &NSView, radius: f64) {
+    unsafe {
+        let layer: *mut CALayer = msg_send![view, layer];
+        if let Some(layer) = layer.as_ref() {
+            layer.setCornerRadius(radius);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CEF Client Handlers (LifeSpan, Display, Load, Find, Download)
+// ---------------------------------------------------------------------------
+
+fn cef_str_opt(s: Option<&CefString>) -> String {
+    s.map(ToString::to_string).unwrap_or_default()
+}
+
+fn cef_userfree_to_string(s: CefStringUserfree) -> String {
+    CefString::from(&s).to_string()
+}
+
+wrap_life_span_handler! {
+    struct SolarLifeSpanHandler {
+        tab_id: TabId,
+        tx: mpsc::UnboundedSender<CefUiEvent>,
+    }
+
+    impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: ::std::os::raw::c_int,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            _user_gesture: ::std::os::raw::c_int,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
+        ) -> ::std::os::raw::c_int {
+            if target_disposition == WindowOpenDisposition::NEW_POPUP {
+                // Preserve window.opener / postMessage for OAuth & payment popups.
+                return 0;
+            }
+            let url = cef_str_opt(target_url);
+            if !url.is_empty() {
+                let _ = self.tx.send(CefUiEvent::OpenPopupTab(url));
+            }
+            1 // Open standard link popups as Solar tabs
+        }
+
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(b) = browser {
+                let b_clone = b.clone();
+                BROWSERS_BY_TAB.with(|map| {
+                    map.borrow_mut().insert(self.tab_id, b_clone);
+                });
+                let _ = self.tx.send(CefUiEvent::BrowserCreated(self.tab_id));
+            }
+        }
+
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            BROWSERS_BY_TAB.with(|map| {
+                map.borrow_mut().remove(&self.tab_id);
+            });
+            let _ = self.tx.send(CefUiEvent::BrowserClosed(self.tab_id));
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct SolarDisplayHandler {
+        tab_id: TabId,
+        tx: mpsc::UnboundedSender<CefUiEvent>,
+    }
+
+    impl DisplayHandler {
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if frame.is_some_and(|f| f.is_main() != 0) {
+                let u = cef_str_opt(url);
+                if !u.is_empty() && u != "about:blank" {
+                    let _ = self.tx.send(CefUiEvent::UrlChanged(self.tab_id, u));
+                }
+            }
+        }
+
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            let t = cef_str_opt(title);
+            if !t.trim().is_empty() {
+                let _ = self.tx.send(CefUiEvent::TitleChanged(self.tab_id, t));
+            }
+        }
+
+        fn on_fullscreen_mode_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            fullscreen: ::std::os::raw::c_int,
+        ) {
+            let _ = self
+                .tx
+                .send(CefUiEvent::FullscreenChanged(self.tab_id, fullscreen != 0));
+        }
+    }
+}
+
+const CMD_OPEN_LINK_NEW_TAB: i32 = 26501; // MENU_ID_USER_FIRST (26500) + 1
+const CMD_INSPECT_ELEMENT: i32 = 26502; // MENU_ID_USER_FIRST (26500) + 2
+
+fn describe_media_permissions(mask: u32) -> String {
+    let mut parts = Vec::new();
+    if mask & (1 | 4) != 0 {
+        parts.push("microphone");
+    }
+    if mask & (2 | 8) != 0 {
+        parts.push("camera");
+    }
+    if parts.is_empty() {
+        "media".to_owned()
+    } else {
+        parts.join(" & ")
+    }
+}
+
+fn describe_site_permissions(mask: u32) -> String {
+    let mut parts = Vec::new();
+    if mask & (*PermissionRequestTypes::GEOLOCATION.as_ref() as u32) != 0 {
+        parts.push("location");
+    }
+    if mask & (*PermissionRequestTypes::NOTIFICATIONS.as_ref() as u32) != 0 {
+        parts.push("notifications");
+    }
+    if mask & (*PermissionRequestTypes::CLIPBOARD.as_ref() as u32) != 0 {
+        parts.push("clipboard");
+    }
+    if mask & (*PermissionRequestTypes::CAMERA_STREAM.as_ref() as u32) != 0 {
+        parts.push("camera");
+    }
+    if mask & (*PermissionRequestTypes::MIC_STREAM.as_ref() as u32) != 0 {
+        parts.push("microphone");
+    }
+    if mask & (*PermissionRequestTypes::LOCAL_NETWORK.as_ref() as u32) != 0 {
+        parts.push("local network");
+    }
+    if parts.is_empty() {
+        "site permission".to_owned()
+    } else {
+        parts.join(" & ")
+    }
+}
+
+wrap_permission_handler! {
+    struct SolarPermissionHandler {
+        tx: mpsc::UnboundedSender<CefUiEvent>,
+    }
+
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(cb) = callback else {
+                return 0;
+            };
+            let id = NEXT_PERM_ID.fetch_add(1, Ordering::Relaxed);
+            PENDING_MEDIA_PERMS.with(|map| {
+                map.borrow_mut().insert(id, (requested_permissions, cb.clone()));
+            });
+            let _ = self.tx.send(CefUiEvent::PermissionRequested {
+                id,
+                origin: cef_str_opt(requesting_origin),
+                label: describe_media_permissions(requested_permissions),
+                is_media: true,
+            });
+            1
+        }
+
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> ::std::os::raw::c_int {
+            let Some(cb) = callback else {
+                return 0;
+            };
+            PENDING_SITE_PERMS.with(|map| {
+                map.borrow_mut().insert(prompt_id, cb.clone());
+            });
+            let _ = self.tx.send(CefUiEvent::PermissionRequested {
+                id: prompt_id,
+                origin: cef_str_opt(requesting_origin),
+                label: describe_site_permissions(requested_permissions),
+                is_media: false,
+            });
+            1
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            _result: PermissionRequestResult,
+        ) {
+            PENDING_SITE_PERMS.with(|map| {
+                map.borrow_mut().remove(&prompt_id);
+            });
+            let _ = self.tx.send(CefUiEvent::PermissionDismissed(prompt_id));
+        }
+    }
+}
+
+wrap_context_menu_handler! {
+    struct SolarContextMenuHandler {
+        tab_id: TabId,
+        tx: mpsc::UnboundedSender<CefUiEvent>,
+    }
+
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            let Some(model) = model else {
+                return;
+            };
+            let has_link = params
+                .map(|p| !cef_userfree_to_string(p.link_url()).is_empty())
+                .unwrap_or(false);
+            if has_link {
+                model.add_item(
+                    CMD_OPEN_LINK_NEW_TAB,
+                    Some(&CefString::from("Open Link in New Tab")),
+                );
+            }
+            model.add_separator();
+            model.add_item(
+                CMD_INSPECT_ELEMENT,
+                Some(&CefString::from("Inspect Element")),
+            );
+        }
+
+        fn on_context_menu_command(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            command_id: ::std::os::raw::c_int,
+            _event_flags: EventFlags,
+        ) -> ::std::os::raw::c_int {
+            if command_id == CMD_OPEN_LINK_NEW_TAB {
+                if let Some(p) = params {
+                    let url = cef_userfree_to_string(p.link_url());
+                    if !url.is_empty() {
+                        let _ = self.tx.send(CefUiEvent::OpenPopupTab(url));
+                        return 1;
+                    }
+                }
+            } else if command_id == CMD_INSPECT_ELEMENT {
+                tab_show_dev_tools(self.tab_id);
+                return 1;
+            }
+            0
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct SolarLoadHandler {
+        tab_id: TabId,
+        tx: mpsc::UnboundedSender<CefUiEvent>,
+    }
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            can_go_back: ::std::os::raw::c_int,
+            can_go_forward: ::std::os::raw::c_int,
+        ) {
+            let _ = self.tx.send(CefUiEvent::LoadingChanged {
+                tab_id: self.tab_id,
+                is_loading: is_loading != 0,
+                can_go_back: can_go_back != 0,
+                can_go_forward: can_go_forward != 0,
+            });
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct SolarFindHandler {
+        tab_id: TabId,
+        tx: mpsc::UnboundedSender<CefUiEvent>,
+    }
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            _final_update: ::std::os::raw::c_int,
+        ) {
+            let _ = self.tx.send(CefUiEvent::FindResult {
+                tab_id: self.tab_id,
+                count: count.max(0) as usize,
+                active_ordinal: active_match_ordinal.max(0) as usize,
+            });
+        }
+    }
+}
+
+wrap_download_handler! {
+    struct SolarDownloadHandler {
+        engine: BrowserEngine,
+    }
+
+    impl DownloadHandler {
+        fn can_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            _url: Option<&CefString>,
+            _request_method: Option<&CefString>,
+        ) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn on_before_download(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            suggested_name: Option<&CefString>,
+            callback: Option<&mut BeforeDownloadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let name = cef_str_opt(suggested_name);
+            let filename = if name.is_empty() {
+                "download".to_owned()
+            } else {
+                name
+            };
+            let dest = dirs::download_dir()
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join(&filename);
+            if let Some(item) = download_item {
+                self.engine.emit_download_event(DownloadEvent::Started {
+                    guid: format!("cef-{}", item.id()),
+                    url: cef_userfree_to_string(item.url()),
+                    suggested_filename: filename,
+                });
+            }
+            if let Some(cb) = callback {
+                let dest_str = dest.to_string_lossy();
+                cb.cont(Some(&CefString::from(dest_str.as_ref())), 0);
+            }
+            1
+        }
+
+        fn on_download_updated(
+            &self,
+            _browser: Option<&mut Browser>,
+            download_item: Option<&mut DownloadItem>,
+            _callback: Option<&mut DownloadItemCallback>,
+        ) {
+            if let Some(item) = download_item {
+                let state = if item.is_complete() != 0 {
+                    "completed"
+                } else if item.is_canceled() != 0 {
+                    "interrupted"
+                } else {
+                    "inProgress"
+                };
+                self.engine.emit_download_event(DownloadEvent::Progress {
+                    guid: format!("cef-{}", item.id()),
+                    total_bytes: item.total_bytes().max(0) as u64,
+                    received_bytes: item.received_bytes().max(0) as u64,
+                    state: state.to_owned(),
+                });
+            }
+        }
+    }
+}
+
+wrap_client! {
+    struct SolarCefClient {
+        life_span: LifeSpanHandler,
+        display: DisplayHandler,
+        load: LoadHandler,
+        find: FindHandler,
+        download: DownloadHandler,
+        permission: PermissionHandler,
+        context_menu: ContextMenuHandler,
+    }
+
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(self.life_span.clone())
+        }
+        fn display_handler(&self) -> Option<DisplayHandler> {
+            Some(self.display.clone())
+        }
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(self.load.clone())
+        }
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(self.find.clone())
+        }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.download.clone())
+        }
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(self.permission.clone())
+        }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(self.context_menu.clone())
+        }
+    }
+}
+
+pub fn create_native_browser(
+    tab_id: TabId,
+    url: &str,
+    host_ns_view: &NSView,
+    width: u32,
+    height: u32,
+    _dark: bool,
+    tx: mpsc::UnboundedSender<CefUiEvent>,
+    engine: BrowserEngine,
+) -> bool {
+    if !is_cef_initialized() {
+        return false;
+    }
+    let parent_ptr = ns_view_as_non_null(host_ns_view).as_ptr();
+    let bounds = Rect {
+        x: 0,
+        y: 0,
+        width: width.max(320) as i32,
+        height: height.max(240) as i32,
+    };
+    let mut window_info = WindowInfo::default().set_as_child(parent_ptr, &bounds);
+    window_info.runtime_style = RuntimeStyle::ALLOY;
+
+    let mut client = SolarCefClient::new(
+        SolarLifeSpanHandler::new(tab_id, tx.clone()),
+        SolarDisplayHandler::new(tab_id, tx.clone()),
+        SolarLoadHandler::new(tab_id, tx.clone()),
+        SolarFindHandler::new(tab_id, tx.clone()),
+        SolarDownloadHandler::new(engine),
+        SolarPermissionHandler::new(tx.clone()),
+        SolarContextMenuHandler::new(tab_id, tx),
+    );
+    // Keep Chromium's default white canvas so unstyled web pages render black-on-white cleanly;
+    // GPUI's post-NativeView SDF corner mask handles the rounded chrome spandrels.
+    let browser_settings = BrowserSettings::default();
+    let target_url = CefString::from(url);
+
+    let browser = cef::browser_host_create_browser_sync(
+        Some(&window_info),
+        Some(&mut client),
+        Some(&target_url),
+        Some(&browser_settings),
+        None,
+        None,
+    );
+    if let Some(b) = browser {
+        BROWSERS_BY_TAB.with(|map| {
+            map.borrow_mut().insert(tab_id, b);
+        });
+        schedule_pump_work(0);
+        true
+    } else {
+        false
+    }
+}
+
+fn with_tab_browser<R>(tab_id: TabId, f: impl FnOnce(&Browser) -> R) -> Option<R> {
+    let browser = BROWSERS_BY_TAB.with(|map| map.borrow().get(&tab_id).cloned())?;
+    Some(f(&browser))
+}
+
+pub fn tab_navigate(tab_id: TabId, url: &str) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(frame) = browser.main_frame() {
+            frame.load_url(Some(&CefString::from(url)));
+            schedule_pump_work(0);
+        }
+    });
+}
+
+pub fn tab_go_back(tab_id: TabId) {
+    with_tab_browser(tab_id, |browser| {
+        browser.go_back();
+        schedule_pump_work(0);
+    });
+}
+
+pub fn tab_go_forward(tab_id: TabId) {
+    with_tab_browser(tab_id, |browser| {
+        browser.go_forward();
+        schedule_pump_work(0);
+    });
+}
+
+pub fn tab_reload(tab_id: TabId) {
+    with_tab_browser(tab_id, |browser| {
+        browser.reload();
+        schedule_pump_work(0);
+    });
+}
+
+pub fn tab_reload_ignore_cache(tab_id: TabId) {
+    with_tab_browser(tab_id, |browser| {
+        browser.reload_ignore_cache();
+        schedule_pump_work(0);
+    });
+}
+
+pub fn tab_print(tab_id: TabId) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            host.print();
+            schedule_pump_work(0);
+        }
+    });
+}
+
+pub fn tab_zoom_delta(tab_id: TabId, delta: f64) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            let next = (host.zoom_level() + delta).clamp(-4.0, 5.0);
+            host.set_zoom_level(next);
+            schedule_pump_work(0);
+        }
+    });
+}
+
+pub fn tab_zoom_reset(tab_id: TabId) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            host.set_zoom_level(0.0);
+            schedule_pump_work(0);
+        }
+    });
+}
+
+pub fn respond_permission_prompt(id: u64, is_media: bool, allow: bool) {
+    if is_media {
+        let entry = PENDING_MEDIA_PERMS.with(|map| map.borrow_mut().remove(&id));
+        if let Some((bits, cb)) = entry {
+            if allow {
+                cb.cont(bits);
+            } else {
+                cb.cancel();
+            }
+            schedule_pump_work(0);
+        }
+    } else {
+        let entry = PENDING_SITE_PERMS.with(|map| map.borrow_mut().remove(&id));
+        if let Some(cb) = entry {
+            cb.cont(if allow {
+                PermissionRequestResult::ACCEPT
+            } else {
+                PermissionRequestResult::DENY
+            });
+            schedule_pump_work(0);
+        }
+    }
+}
+
+pub fn tab_close(tab_id: TabId) {
+    if let Some(browser) = BROWSERS_BY_TAB.with(|map| map.borrow().get(&tab_id).cloned())
+        && let Some(host) = browser.host()
+    {
+        host.close_browser(1);
+        schedule_pump_work(0);
+    }
+}
+
+pub fn tab_find(tab_id: TabId, query: &str, forward: bool, find_next: bool) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            if query.is_empty() {
+                host.stop_finding(1);
+            } else {
+                host.find(
+                    Some(&CefString::from(query)),
+                    if forward { 1 } else { 0 },
+                    0,
+                    if find_next { 1 } else { 0 },
+                );
+            }
+            schedule_pump_work(0);
+        }
+    });
+}
+
+pub fn tab_stop_finding(tab_id: TabId) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            host.stop_finding(1);
+            schedule_pump_work(0);
+        }
+    });
+}
+
+pub fn tab_show_dev_tools(tab_id: TabId) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            let window_info = WindowInfo::default();
+            let settings = BrowserSettings::default();
+            host.show_dev_tools(Some(&window_info), None, Some(&settings), None);
+            schedule_pump_work(0);
+        }
+    });
+}
+
+#[allow(dead_code)]
+pub fn make_app_appearance_name(dark: bool) -> Retained<NSString> {
+    if dark {
+        unsafe { NSAppearanceNameDarkAqua.to_owned() }
+    } else {
+        unsafe { NSAppearanceNameAqua.to_owned() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_cef_paths_detects_env_framework() {
+        let tmp = std::env::temp_dir().join("solar-cef-path-test");
+        let fw_bin = tmp
+            .join("Chromium Embedded Framework.framework")
+            .join("Chromium Embedded Framework");
+        std::fs::create_dir_all(fw_bin.parent().unwrap()).unwrap();
+        std::fs::write(&fw_bin, b"stub").unwrap();
+
+        let fake_exe = tmp.join("target/debug/solar");
+        let resolved = resolve_cef_paths_for_exe(&fake_exe, Some(&tmp)).unwrap();
+        assert_eq!(resolved.framework_binary, fw_bin);
+        assert!(resolved.main_bundle.is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_cef_paths_prefers_app_bundle() {
+        let tmp = std::env::temp_dir().join("solar-cef-bundle-test");
+        let app = tmp.join("Solar.app");
+        let exe = app.join("Contents/MacOS/solar");
+        let fw_bin = app
+            .join("Contents/Frameworks/Chromium Embedded Framework.framework")
+            .join("Chromium Embedded Framework");
+        let helper = app.join("Contents/Frameworks/Solar Helper.app/Contents/MacOS/Solar Helper");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(fw_bin.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"bin").unwrap();
+        std::fs::write(&fw_bin, b"fw").unwrap();
+        std::fs::write(&helper, b"helper").unwrap();
+
+        let resolved = resolve_cef_paths_for_exe(&exe, None).unwrap();
+        assert_eq!(resolved.main_bundle.as_deref(), Some(app.as_path()));
+        assert_eq!(resolved.helper_executable.as_deref(), Some(helper.as_path()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

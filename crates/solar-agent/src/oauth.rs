@@ -10,7 +10,10 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::types::{ProviderKind, enriched_shell_path, resolve_cli_binary};
+use crate::types::{
+    DiscoveredModel, ExternalCliKind, ModelCatalogSource, ModelDiscoveryTarget, ProviderKind,
+    enriched_shell_path, is_disallowed_model_id, resolve_cli_binary,
+};
 
 const QWEN_OAUTH_CLIENT_ID: &str = "f0304373b74a44d2b584a3fb70ca9e56";
 const QWEN_OAUTH_SCOPE: &str = "openid profile email model.completion";
@@ -68,7 +71,16 @@ impl ProviderAuthStore {
     pub fn load_from(path: PathBuf) -> Self {
         let records = std::fs::read_to_string(&path)
             .ok()
-            .and_then(|raw| serde_json::from_str::<HashMap<String, ProviderAuthRecord>>(&raw).ok())
+            .and_then(|raw| serde_json::from_str::<HashMap<String, serde_json::Value>>(&raw).ok())
+            .map(|map| {
+                map.into_iter()
+                    .filter_map(|(k, v)| {
+                        serde_json::from_value::<ProviderAuthRecord>(v)
+                            .ok()
+                            .map(|rec| (k, rec))
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         Self { path, records }
     }
@@ -279,17 +291,259 @@ fn normalize_qwen_resource_url(raw: &str) -> String {
     }
 }
 
-/// Query any OpenAI-compatible `GET <base_url>/models` endpoint and return discovered model IDs.
-pub async fn fetch_openai_compatible_models(
+fn is_non_chat_utility_model(id: &str) -> bool {
+    let lower = id.to_ascii_lowercase();
+    [
+        "embedding",
+        "whisper",
+        "tts-",
+        "dall-e",
+        "moderation",
+        "sora",
+        "realtime",
+        "transcribe",
+        "image-",
+        "omni-moderation",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn friendly_model_label(id: &str, display_name: Option<&str>) -> String {
+    if let Some(name) = display_name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    id.rsplit('/').next().unwrap_or(id).to_owned()
+}
+
+pub fn parse_openai_models_json(
+    data: &serde_json::Value,
+    source: ModelCatalogSource,
+) -> Vec<DiscoveredModel> {
+    let Some(arr) = data.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let all_allowed: Vec<DiscoveredModel> = arr
+        .iter()
+        .filter_map(|m| {
+            let id = m.get("id").and_then(|v| v.as_str())?.trim();
+            if id.is_empty() || is_disallowed_model_id(id) {
+                return None;
+            }
+            let name = m.get("name").and_then(|v| v.as_str());
+            Some(DiscoveredModel::new(id, friendly_model_label(id, name), source))
+        })
+        .collect();
+    let chat_only: Vec<DiscoveredModel> = all_allowed
+        .iter()
+        .filter(|m| !is_non_chat_utility_model(&m.id))
+        .cloned()
+        .collect();
+    let mut models = if chat_only.is_empty() {
+        all_allowed
+    } else {
+        chat_only
+    };
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    models
+}
+
+pub fn parse_agy_models_output(stdout: &str) -> Vec<DiscoveredModel> {
+    let mut models = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("Fetching") || line.starts_with("Available") {
+            continue;
+        }
+        let (id, label) = if let Some((id_part, label_part)) = line.split_once('\t') {
+            (id_part.trim(), label_part.trim())
+        } else if let Some((id_part, label_part)) = line.split_once("  ") {
+            (id_part.trim(), label_part.trim())
+        } else {
+            let id_part = line.split_whitespace().next().unwrap_or("");
+            (id_part, "")
+        };
+        if id.is_empty() || id.contains(' ') || is_disallowed_model_id(id) || is_disallowed_model_id(label) {
+            continue;
+        }
+        models.push(DiscoveredModel::new(
+            id,
+            friendly_model_label(id, (!label.is_empty()).then_some(label)),
+            ModelCatalogSource::CliDiscovery,
+        ));
+    }
+    models.dedup_by(|a, b| a.id == b.id);
+    models
+}
+
+pub fn parse_gemini_models_json(data: &serde_json::Value) -> Vec<DiscoveredModel> {
+    let Some(arr) = data.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut models: Vec<DiscoveredModel> = arr
+        .iter()
+        .filter_map(|m| {
+            let supports_generate = m
+                .get("supportedGenerationMethods")
+                .and_then(|v| v.as_array())
+                .map(|methods| {
+                    methods
+                        .iter()
+                        .any(|x| x.as_str() == Some("generateContent"))
+                })
+                .unwrap_or(true);
+            if !supports_generate {
+                return None;
+            }
+            let raw_name = m.get("name").and_then(|v| v.as_str())?.trim();
+            let id = raw_name.strip_prefix("models/").unwrap_or(raw_name).trim();
+            if id.is_empty() || is_disallowed_model_id(id) {
+                return None;
+            }
+            let display = m.get("displayName").and_then(|v| v.as_str());
+            Some(DiscoveredModel::new(
+                id,
+                friendly_model_label(id, display),
+                ModelCatalogSource::LiveApi,
+            ))
+        })
+        .collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    models
+}
+
+pub fn parse_ollama_tags_json(data: &serde_json::Value) -> Vec<DiscoveredModel> {
+    let Some(arr) = data.get("models").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut models: Vec<DiscoveredModel> = arr
+        .iter()
+        .filter_map(|m| {
+            let id = m
+                .get("name")
+                .or_else(|| m.get("model"))
+                .and_then(|v| v.as_str())?
+                .trim();
+            if id.is_empty() || is_disallowed_model_id(id) {
+                return None;
+            }
+            Some(DiscoveredModel::new(
+                id,
+                friendly_model_label(id, None),
+                ModelCatalogSource::LocalRuntime,
+            ))
+        })
+        .collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    models
+}
+
+fn fallback_models_for_provider(provider: ProviderKind) -> Vec<DiscoveredModel> {
+    provider
+        .available_models()
+        .iter()
+        .filter(|id| !is_disallowed_model_id(id))
+        .map(|&id| {
+            DiscoveredModel::new(
+                id,
+                friendly_model_label(id, None),
+                ModelCatalogSource::Fallback,
+            )
+        })
+        .collect()
+}
+
+async fn discover_agy_cli_models() -> Result<Vec<DiscoveredModel>, String> {
+    let agy_bin = resolve_cli_binary("agy")
+        .ok_or_else(|| "Antigravity CLI (`agy`) not found.".to_owned())?;
+    let out = tokio::time::timeout(
+        Duration::from_secs(12),
+        tokio::process::Command::new(&agy_bin)
+            .arg("models")
+            .env("PATH", enriched_shell_path())
+            .output(),
+    )
+    .await
+    .map_err(|_| "Timed out discovering Antigravity models.".to_owned())?
+    .map_err(|e| format!("Failed to run `agy models`: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(if stderr.is_empty() {
+            format!("`agy models` exited with {:?}", out.status.code())
+        } else {
+            stderr
+        });
+    }
+    let models = parse_agy_models_output(&String::from_utf8_lossy(&out.stdout));
+    if models.is_empty() {
+        return Err("No compatible models returned by `agy models`.".to_owned());
+    }
+    Ok(models)
+}
+
+async fn discover_gemini_api_models(api_key: &str) -> Result<Vec<DiscoveredModel>, String> {
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models?key={}",
+        api_key.trim()
+    );
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = http
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Gemini /models: {e}"))?;
+    let status = resp.status();
+    let data: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Invalid Gemini /models response ({status}): {e}"))?;
+    if !status.is_success() {
+        return Err(format!("Gemini /models returned {status}: {data}"));
+    }
+    let models = parse_gemini_models_json(&data);
+    if models.is_empty() {
+        return Err("No generateContent models returned by Gemini.".to_owned());
+    }
+    Ok(models)
+}
+
+async fn discover_openai_models_with_headers(
     base_url: &str,
     api_key: Option<&str>,
-) -> Result<Vec<String>, String> {
+    provider: Option<ProviderKind>,
+    auth_method: Option<&str>,
+    source: ModelCatalogSource,
+) -> Result<Vec<DiscoveredModel>, String> {
     let url = format!("{}/models", base_url.trim().trim_end_matches('/'));
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| e.to_string())?;
     let mut req = http.get(&url).header("Accept", "application/json");
+    if provider == Some(ProviderKind::OpenRouter) {
+        req = req
+            .header("HTTP-Referer", "https://github.com/systemics-ai/solar")
+            .header("X-Title", "Solar Browser");
+    }
+    if provider == Some(ProviderKind::Kimi) && auth_method == Some("oauth_device") {
+        req = req
+            .header("User-Agent", "KimiCLI/1.3.0")
+            .header("X-Msh-Platform", KIMI_OAUTH_PLATFORM)
+            .header("X-Msh-Version", KIMI_OAUTH_VERSION);
+    }
+    if provider == Some(ProviderKind::Qwen) && auth_method == Some("oauth_device") {
+        req = req.header("User-Agent", QWEN_OAUTH_UA);
+    }
     if let Some(key) = api_key
         && !key.trim().is_empty()
     {
@@ -307,18 +561,182 @@ pub async fn fetch_openai_compatible_models(
     if !status.is_success() {
         return Err(format!("GET {url} returned {status}: {data}"));
     }
-    let mut models: Vec<String> = data
-        .get("data")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|m| m.get("id").and_then(|v| v.as_str()).map(ToOwned::to_owned))
-                .collect()
+    Ok(parse_openai_models_json(&data, source))
+}
+
+async fn discover_ollama_models(base_url: &str) -> Result<Vec<DiscoveredModel>, String> {
+    let origin = url::Url::parse(base_url.trim())
+        .ok()
+        .map(|u| {
+            let mut o = format!("{}://{}", u.scheme(), u.host_str().unwrap_or("127.0.0.1"));
+            if let Some(p) = u.port() {
+                o.push_str(&format!(":{p}"));
+            }
+            o
         })
-        .unwrap_or_default();
-    models.sort();
-    models.dedup();
-    Ok(models)
+        .unwrap_or_else(|| "http://127.0.0.1:11434".to_owned());
+    let tags_url = format!("{origin}/api/tags");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    if let Ok(resp) = http.get(&tags_url).send().await
+        && resp.status().is_success()
+        && let Ok(data) = resp.json::<serde_json::Value>().await
+    {
+        let models = parse_ollama_tags_json(&data);
+        if !models.is_empty() {
+            return Ok(models);
+        }
+    }
+    discover_openai_models_with_headers(
+        base_url,
+        None,
+        Some(ProviderKind::Ollama),
+        None,
+        ModelCatalogSource::LocalRuntime,
+    )
+    .await
+}
+
+/// Unified live model discovery across providers, custom OpenAI-compatible endpoints, and CLIs.
+pub async fn discover_models_for_target(
+    target: ModelDiscoveryTarget,
+) -> Result<Vec<DiscoveredModel>, String> {
+    match target {
+        ModelDiscoveryTarget::ExternalCli(ExternalCliKind::Antigravity) => {
+            discover_agy_cli_models().await
+        }
+        ModelDiscoveryTarget::ExternalCli(ExternalCliKind::GeminiCli) => {
+            if let Some(auth) = resolve_provider_auth(ProviderKind::Gemini)
+                && auth.auth_method != "oauth_antigravity"
+                && auth.token != "oauth:antigravity"
+            {
+                if let Ok(models) = discover_gemini_api_models(&auth.token).await {
+                    return Ok(models);
+                }
+            }
+            Ok(vec![
+                DiscoveredModel::new(
+                    "gemini-2.5-pro",
+                    "Gemini 2.5 Pro",
+                    ModelCatalogSource::Fallback,
+                ),
+                DiscoveredModel::new(
+                    "gemini-2.5-flash",
+                    "Gemini 2.5 Flash",
+                    ModelCatalogSource::Fallback,
+                ),
+            ])
+        }
+        ModelDiscoveryTarget::ExternalCli(ExternalCliKind::Codex) => {
+            if let Some(auth) = resolve_provider_auth(ProviderKind::OpenAi) {
+                let base = auth
+                    .api_base_url
+                    .as_deref()
+                    .unwrap_or_else(|| ProviderKind::OpenAi.base_url());
+                if let Ok(models) = discover_openai_models_with_headers(
+                    base,
+                    Some(&auth.token),
+                    Some(ProviderKind::OpenAi),
+                    Some(&auth.auth_method),
+                    ModelCatalogSource::LiveApi,
+                )
+                .await
+                    && !models.is_empty()
+                {
+                    return Ok(models);
+                }
+            }
+            Ok(fallback_models_for_provider(ProviderKind::OpenAi))
+        }
+        ModelDiscoveryTarget::Provider(ProviderKind::BuiltInLocal) => Ok(vec![DiscoveredModel::new(
+            "solar-local-planner",
+            "Solar Local Planner",
+            ModelCatalogSource::LocalRuntime,
+        )]),
+        ModelDiscoveryTarget::Provider(ProviderKind::Ollama) => {
+            let base = lookup_env_var("OLLAMA_BASE_URL")
+                .unwrap_or_else(|| ProviderKind::Ollama.base_url().to_owned());
+            discover_ollama_models(&base).await
+        }
+        ModelDiscoveryTarget::Provider(ProviderKind::Gemini) => {
+            let auth = resolve_provider_auth(ProviderKind::Gemini);
+            if let Some(ref a) = auth
+                && a.auth_method != "oauth_antigravity"
+                && a.token != "oauth:antigravity"
+            {
+                return discover_gemini_api_models(&a.token).await;
+            }
+            if resolve_cli_binary("agy").is_some() {
+                return discover_agy_cli_models().await;
+            }
+            Ok(fallback_models_for_provider(ProviderKind::Gemini))
+        }
+        ModelDiscoveryTarget::CustomEndpoint {
+            base_url, api_key, ..
+        } => {
+            let resolved_key = if api_key.trim().is_empty() {
+                None
+            } else if let Some(var) = api_key
+                .trim()
+                .strip_prefix('$')
+                .or_else(|| api_key.trim().strip_prefix("env:"))
+            {
+                lookup_env_var(var.trim())
+            } else {
+                Some(api_key.trim().to_owned())
+            };
+            discover_openai_models_with_headers(
+                &base_url,
+                resolved_key.as_deref(),
+                Some(ProviderKind::CustomOpenAi),
+                None,
+                ModelCatalogSource::LiveApi,
+            )
+            .await
+        }
+        ModelDiscoveryTarget::Provider(provider) => {
+            let auth = resolve_provider_auth(provider);
+            let base_url = auth
+                .as_ref()
+                .and_then(|a| a.api_base_url.clone())
+                .or_else(|| match provider {
+                    ProviderKind::OpenAi => lookup_env_var("OPENAI_BASE_URL"),
+                    ProviderKind::CustomOpenAi => lookup_env_var("OPENAI_COMPAT_BASE_URL"),
+                    _ => None,
+                })
+                .unwrap_or_else(|| provider.base_url().to_owned());
+            let models = discover_openai_models_with_headers(
+                &base_url,
+                auth.as_ref().map(|a| a.token.as_str()),
+                Some(provider),
+                auth.as_ref().map(|a| a.auth_method.as_str()),
+                ModelCatalogSource::LiveApi,
+            )
+            .await?;
+            if models.is_empty() {
+                return Ok(fallback_models_for_provider(provider));
+            }
+            Ok(models)
+        }
+    }
+}
+
+/// Query any OpenAI-compatible `GET <base_url>/models` endpoint and return discovered model IDs.
+pub async fn fetch_openai_compatible_models(
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let models = discover_openai_models_with_headers(
+        base_url,
+        api_key,
+        None,
+        None,
+        ModelCatalogSource::LiveApi,
+    )
+    .await?;
+    Ok(models.into_iter().map(|m| m.id).collect())
 }
 
 /// Generate a RFC 7636 PKCE `(code_verifier, code_challenge_s256)` pair.
@@ -346,8 +764,7 @@ pub enum OAuthLaunch {
         user_code: String,
         rx: oneshot::Receiver<Result<ProviderAuthRecord, String>>,
     },
-    /// Authenticated via official local CLI OAuth bridge (Claude.ai OAuth via `claude`,
-    /// Gemini / Antigravity OAuth via `agy`).
+    /// Authenticated via official local CLI OAuth bridge (Gemini / Antigravity OAuth via `agy`).
     CliOAuthBridge {
         record: ProviderAuthRecord,
         message: String,
@@ -360,7 +777,6 @@ pub enum OAuthLaunch {
 /// Start an in-browser OAuth flow for `provider`:
 /// - **Kimi**: Real RFC 8628 Device Authorization (`auth.kimi.com`)
 /// - **Qwen**: Real RFC 8628 Device Authorization + PKCE (`chat.qwen.ai`)
-/// - **Claude**: Official Claude.ai OAuth bridge (`claude auth status` / `claude auth login`)
 /// - **Gemini (Antigravity)**: Official Antigravity OAuth bridge (`agy` / `agy login`)
 /// - **OpenRouter**: Native localhost PKCE OAuth (`openrouter.ai/auth`)
 /// - **Other providers**: Standard PKCE when `SOLAR_<SLUG>_OAUTH_CLIENT_ID` is set, else web sign-in portal.
@@ -368,11 +784,6 @@ pub async fn start_provider_auth(provider: ProviderKind) -> Result<OAuthLaunch, 
     match provider {
         ProviderKind::Kimi => return start_kimi_device_oauth().await,
         ProviderKind::Qwen => return start_qwen_device_oauth().await,
-        ProviderKind::Anthropic => {
-            if let Ok(bridge) = start_claude_oauth_bridge().await {
-                return Ok(bridge);
-            }
-        }
         ProviderKind::Gemini => {
             if let Ok(bridge) = start_gemini_antigravity_oauth_bridge().await {
                 return Ok(bridge);
@@ -395,68 +806,6 @@ pub async fn start_provider_auth(provider: ProviderKind) -> Result<OAuthLaunch, 
     Ok(OAuthLaunch::WebSignIn {
         signin_url: provider.signin_url().to_owned(),
     })
-}
-
-async fn start_claude_oauth_bridge() -> Result<OAuthLaunch, String> {
-    let claude_bin = resolve_cli_binary("claude")
-        .ok_or_else(|| "Claude CLI not installed".to_owned())?;
-
-    // Check existing claude.ai OAuth status first
-    let status_out = tokio::process::Command::new(&claude_bin)
-        .args(["auth", "status"])
-        .env("PATH", enriched_shell_path())
-        .env_remove("CLAUDECODE")
-        .output()
-        .await
-        .map_err(|e| format!("Failed to check Claude OAuth status: {e}"))?;
-
-    let stdout = String::from_utf8_lossy(&status_out.stdout);
-    let parsed = serde_json::from_str::<serde_json::Value>(stdout.trim()).ok();
-    let logged_in = parsed
-        .as_ref()
-        .and_then(|v| v.get("loggedIn"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    if logged_in {
-        let email = parsed
-            .as_ref()
-            .and_then(|v| v.get("email"))
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned);
-        let auth_method = parsed
-            .as_ref()
-            .and_then(|v| v.get("authMethod"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("claude.ai");
-        let label = match &email {
-            Some(e) => format!("{auth_method} ({e})"),
-            None => format!("{auth_method} OAuth"),
-        };
-        let mut store = ProviderAuthStore::load_default();
-        let record = store.save_record(ProviderAuthRecord {
-            provider: ProviderKind::Anthropic,
-            access_token: "oauth:claude_cli".into(),
-            auth_method: "oauth_cli".into(),
-            account_label: Some(label.clone()),
-            refresh_token: None,
-            api_base_url: None,
-            model_override: None,
-            updated_at: Utc::now(),
-        });
-        return Ok(OAuthLaunch::CliOAuthBridge {
-            record,
-            message: format!("Claude connected via {label}! Ready to chat."),
-        });
-    }
-
-    // Not signed in yet: launch `claude auth login` in background to open official browser OAuth
-    let _ = tokio::process::Command::new(&claude_bin)
-        .args(["auth", "login"])
-        .env("PATH", enriched_shell_path())
-        .env_remove("CLAUDECODE")
-        .spawn();
-    Err("Launched `claude auth login` — complete sign-in in your browser, then click OAuth again.".into())
 }
 
 async fn start_gemini_antigravity_oauth_bridge() -> Result<OAuthLaunch, String> {

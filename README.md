@@ -3,10 +3,10 @@
 **A native macOS agent-first browser built in Rust with GPUI, macOS Liquid Glass, built-in AI OAuth, live CLI agent harnesses, and a native MCP server for fast UI testing.**
 
 [![Release v0.1.0](https://img.shields.io/github/v/release/systemics-ai/solar?color=f59e0b&label=macOS%20arm64)](https://github.com/systemics-ai/solar/releases/latest)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-amber.svg)](LICENSE)
 
 <p align="center">
-  <img src="docs/assets/solar-dark-chat.png" alt="Solar Browser — Dark Liquid Glass with streaming Claude Code chat" width="100%" />
+  <img src="docs/assets/solar-dark-chat.png" alt="Solar Browser — Dark Liquid Glass with streaming agent chat" width="100%" />
 </p>
 
 <details>
@@ -23,9 +23,9 @@
 - **Native macOS Liquid Glass Chrome (GPUI)** — Hardware-accelerated translucent chrome (`WindowBackgroundAppearance::Blurred`) with full **Light & Dark Mode** parity synced automatically with macOS appearance and live webpage `prefers-color-scheme`.
 - **Out-of-Process Chromium Engine (CDP)** — Drives an isolated Chromium host over native Rust WebSocket CDP with Retina-scaled screencasting, tab hibernation, automatic crash recovery, bookmarks, downloads, find-in-page (`Cmd+F`), and detachable tab windows.
 - **Fluid Streaming Agent Chat** — Conversational sidebar with real-time token streaming, animated 3-dot thinking wave + elapsed timer, auto-scroll to the latest message, multi-thread sessions, and live active-tab context injection (`SOLAR_CDP_URL` + `browser_context.json`).
-- **One-Click CLI Agent Launcher & Custom CLI Tools (`+`)** — Automatically detects installed agent CLIs (`Claude Code`, `Antigravity CLI`, `Codex CLI`, `Gemini CLI`) across Homebrew, `~/.local/bin`, Cargo, Bun, and NVM, plus lets you define persistent **Custom CLI Agents** with custom binaries and argument templates (`{prompt}`, `{url}`, `{cdp_url}`, `{context_file}`).
-- **Built-in AI Providers, OAuth & Model Picker** — Sign in or connect directly to **Claude**, **ChatGPT**, **Gemini (Antigravity)**, **OpenRouter**, **Kimi**, **DeepSeek**, **Z.ai**, **Qwen**, **Ollama**, and **Local** with US/international endpoints, automatic shell env-var detection, secure local credential storage (`0600`), and per-provider model switching.
-- **Native MCP Server, Agent Skill & Fast UI Test Runner (`solar-mcp`)** — Ships with a zero-dependency Rust MCP server (`solar-mcp`), a Claude Code plugin (`.claude-plugin/plugin.json` + `.mcp.json`), and the `solar-browser` skill so external agents can inspect DOM snapshots, click/type, assert UI state, and run declarative UI test suites against Solar in ~200ms.
+- **One-Click CLI Agent Launcher & Custom CLI Tools (`+`)** — Automatically detects installed agent CLIs (`Antigravity CLI`, `Codex CLI`, `Gemini CLI`) across Homebrew, `~/.local/bin`, Cargo, Bun, and NVM, plus lets you define persistent **Custom CLI Agents** with custom binaries and argument templates (`{prompt}`, `{url}`, `{cdp_url}`, `{context_file}`).
+- **Built-in AI Providers, OAuth & Model Picker** — Sign in or connect directly to **Gemini (Antigravity)**, **ChatGPT**, **OpenRouter**, **Kimi**, **DeepSeek**, **Z.ai**, **Qwen**, **Ollama**, and **Local** with US/international endpoints, automatic shell env-var detection, secure local credential storage (`0600`), and per-provider model switching.
+- **Native MCP Server, Agent Skill & Fast UI Test Runner (`solar-mcp`)** — Ships with a zero-dependency Rust MCP server (`solar-mcp`), `.mcp.json`, and the `solar-browser` skill so external agents can inspect DOM snapshots, click/type, assert UI state, and run declarative UI test suites against Solar in ~200ms.
 
 ---
 
@@ -43,7 +43,6 @@ All cloud endpoints default to US / international API hosts, and credentials are
 
 | Provider | Authentication | Endpoint |
 | --- | --- | --- |
-| **Claude** | `claude.ai` OAuth bridge or `ANTHROPIC_API_KEY` | `https://api.anthropic.com` |
 | **Gemini (Antigravity)** | Antigravity (`agy`) OAuth bridge or `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta` |
 | **OpenRouter** | Native PKCE OAuth or `OPENROUTER_API_KEY` + multi-model picker | `https://openrouter.ai/api/v1` |
 | **Kimi** | RFC 8628 Device OAuth (`auth.kimi.com`) or `KIMI_API_KEY` | `https://api.kimi.com/coding/v1` / `https://api.moonshot.ai/v1` |
@@ -68,8 +67,8 @@ bash scripts/install_agent_plugin.sh
 
 This installs:
 - `~/.local/bin/solar-mcp` — Native MCP stdio server & CLI fast UI test runner
-- `~/.agents/skills/solar-browser/SKILL.md` and `~/.claude/skills/solar-browser/SKILL.md` — Agent skill for Solar control & fast UI testing
-- `solar` MCP server registration for **Claude Code** (`claude mcp add`) and **Antigravity** (`agy mcp add`)
+- `~/.agents/skills/solar-browser/SKILL.md` — Agent skill for Solar control & fast UI testing
+- `solar` MCP server registration for **Antigravity** (`agy mcp add`), **Codex**, and **Cursor**
 
 ### 12 MCP Tools Exposed by `solar-mcp`
 
@@ -147,4 +146,4 @@ bash scripts/package_macos.sh release
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).

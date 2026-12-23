@@ -85,6 +85,7 @@ pub struct SolarTextInput {
     cursor_color: Hsla,
     selection_color: Hsla,
     font_size: Pixels,
+    masked: bool,
 }
 
 impl EventEmitter<TextInputEvent> for SolarTextInput {}
@@ -115,7 +116,13 @@ impl SolarTextInput {
             cursor_color,
             selection_color,
             font_size,
+            masked: false,
         }
+    }
+
+    pub fn with_masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
     }
 
     pub fn set_colors(
@@ -278,6 +285,9 @@ impl SolarTextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -286,6 +296,9 @@ impl SolarTextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
+        if self.masked {
+            return;
+        }
         if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
@@ -357,7 +370,17 @@ impl SolarTextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.last_scroll_x)
+        let layout_idx = line.closest_index_for_x(position.x - bounds.left() + self.last_scroll_x);
+        if self.masked {
+            let char_idx = layout_idx / '•'.len_utf8();
+            self.content
+                .char_indices()
+                .nth(char_idx)
+                .map(|(i, _)| i)
+                .unwrap_or(self.content.len())
+        } else {
+            layout_idx
+        }
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -670,10 +693,24 @@ impl gpui::Element for SolarTextElement {
         let cursor = input.cursor_offset().min(content.len());
         let style = window.text_style();
 
-        let (display_text, color) = if content.is_empty() {
+        let (display_text, color): (SharedString, Hsla) = if content.is_empty() {
             (input.placeholder.clone(), input.placeholder_color)
+        } else if input.masked {
+            ("•".repeat(content.chars().count()).into(), input.text_color)
         } else {
             (content.clone(), input.text_color)
+        };
+
+        let display_len = display_text.len();
+        let map_offset = |byte_idx: usize| -> usize {
+            if !input.masked || content.is_empty() {
+                return byte_idx.min(display_len);
+            }
+            let mut b = byte_idx.min(content.len());
+            while b > 0 && !content.is_char_boundary(b) {
+                b -= 1;
+            }
+            content[..b].chars().count() * '•'.len_utf8()
         };
 
         let run = TextRun {
@@ -684,7 +721,8 @@ impl gpui::Element for SolarTextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = if let Some(marked) = input.marked_range.as_ref()
+        let runs = if !input.masked
+            && let Some(marked) = input.marked_range.as_ref()
             && !content.is_empty()
             && marked.end <= display_text.len()
         {
@@ -720,7 +758,7 @@ impl gpui::Element for SolarTextElement {
         let cursor_pos = if content.is_empty() {
             px(0.0)
         } else {
-            line.x_for_index(cursor)
+            line.x_for_index(map_offset(cursor))
         };
 
         // Keep the active caret inside the visible field width for long URLs/prompts.
@@ -746,9 +784,13 @@ impl gpui::Element for SolarTextElement {
                 )),
             )
         } else {
-            let sel_start = (bounds.left() + line.x_for_index(selected_range.start) - scroll_x)
+            let sel_start = (bounds.left()
+                + line.x_for_index(map_offset(selected_range.start))
+                - scroll_x)
                 .max(bounds.left());
-            let sel_end = (bounds.left() + line.x_for_index(selected_range.end) - scroll_x)
+            let sel_end = (bounds.left()
+                + line.x_for_index(map_offset(selected_range.end))
+                - scroll_x)
                 .min(bounds.right());
             (
                 Some(fill(

@@ -2,7 +2,7 @@
 name = "solar-mcp"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [[bin]]
 name = "solar-mcp"
@@ -11,7 +11,6 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 base64.workspace = true
-chrono.workspace = true
 dirs.workspace = true
 reqwest.workspace = true
 serde.workspace = true

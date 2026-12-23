@@ -31,6 +31,7 @@ pub struct ChromiumConfig {
     pub headless: bool,
     pub viewport_width: u32,
     pub viewport_height: u32,
+    pub device_scale_factor: f64,
 }
 
 impl Default for ChromiumConfig {
@@ -42,6 +43,7 @@ impl Default for ChromiumConfig {
             headless: true,
             viewport_width: 1280,
             viewport_height: 820,
+            device_scale_factor: if cfg!(target_os = "macos") { 2.0 } else { 1.0 },
         }
     }
 }
@@ -179,6 +181,7 @@ impl ChromiumHost {
         let profile_dir = profile_directory(&config.profile_name);
         clear_stale_profile_lock(&profile_dir);
 
+        let scale = config.device_scale_factor.clamp(1.0, 3.0);
         let mut cmd = Command::new(&binary_path);
         cmd.arg(format!("--remote-debugging-port={port}"))
             .arg(format!("--user-data-dir={}", profile_dir.display()))
@@ -189,6 +192,8 @@ impl ChromiumHost {
             .arg("--disable-renderer-backgrounding")
             .arg("--disable-features=Translate,OptimizationHints")
             .arg("--password-store=basic")
+            .arg("--lang=en-US")
+            .arg(format!("--force-device-scale-factor={scale}"))
             .arg(format!(
                 "--window-size={},{}",
                 config.viewport_width, config.viewport_height

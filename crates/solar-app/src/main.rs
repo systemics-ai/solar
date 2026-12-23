@@ -1,6 +1,8 @@
 mod browser;
+mod cef_runtime;
 mod controllers;
 mod input;
+mod markdown;
 mod sidebar;
 mod theme;
 mod viewport;
@@ -8,24 +10,43 @@ mod viewport;
 use std::sync::Arc;
 
 use gpui::{
-    App, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, point, prelude::*, px, size,
+    App, Bounds, Focusable, Menu, MenuItem, OsAction, TitlebarOptions,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 use solar_engine::BrowserEngine;
+use tracing::{info, warn};
 
-use crate::browser::SolarBrowser;
+use crate::browser::{
+    CloseTab, DetachActiveTab, FindInPage, FindNext, FindPrevious, FocusOmnibox, HardReloadTab,
+    NavigateBack, NavigateForward, NewTab, NextTab, PrevTab, PrintPage, QuitApp, ReloadTab,
+    SolarBrowser, ToggleBookmarksBar, ToggleDevTools, ToggleDownloads, TogglePasswords,
+    ToggleSidebar, ToggleTheme, TouchIdAutofill, ZoomIn, ZoomOut, ZoomReset,
+};
 use crate::controllers::ShortcutRegistry;
-use crate::input::register_input_keybindings;
+use crate::input::{Copy, Cut, Paste, SelectAll, register_input_keybindings};
 use crate::theme::ThemeMode;
 
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "solar_cdp=info,solar_engine=info,solar_agent=info,solar_app=info".into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                "solar_cdp=info,solar_engine=info,solar_agent=info,solar_app=info".into()
+            }),
         )
         .init();
+
+    // Load Chromium Embedded Framework 158 and keep it alive for the entire process lifetime.
+    #[cfg(target_os = "macos")]
+    let _cef_guard = {
+        let guard = cef_runtime::load_cef_framework();
+        if guard.is_some() {
+            cef_runtime::install_cr_app_protocol();
+        } else {
+            warn!("CEF 158 framework unavailable; Solar will fall back to external CDP mode");
+        }
+        guard
+    };
 
     let (initial_url, forced_theme) = parse_cli_args();
 
@@ -39,19 +60,97 @@ fn main() {
     let engine = BrowserEngine::new_uninitialized();
     let quit_runtime = Arc::clone(&runtime);
     let quit_engine = engine.clone();
+    let init_runtime = Arc::clone(&runtime);
+    let init_engine = engine.clone();
 
     application().run(move |cx: &mut App| {
+        // Initialize in-process headed Chromium 158 on the AppKit main thread.
+        #[cfg(target_os = "macos")]
+        {
+            let debug_port = cef_runtime::allocate_debug_port();
+            let profile_dir = cef_runtime::cef_profile_dir();
+            match cef_runtime::init_cef(debug_port, &profile_dir) {
+                Ok(()) => {
+                    info!(debug_port, "Solar running on native headed Chromium 158 (CEF)");
+                    init_runtime.block_on(init_engine.attach_native_cef_host(
+                        debug_port,
+                        "Chromium/158 (CEF Native)".into(),
+                        profile_dir,
+                    ));
+                }
+                Err(err) => {
+                    warn!("Failed to initialize CEF 158 ({err}); falling back to CDP mode");
+                }
+            }
+        }
+
         cx.on_app_quit(move |_| {
             let rt = Arc::clone(&quit_runtime);
             let eng = quit_engine.clone();
+            #[cfg(target_os = "macos")]
+            let is_native = cef_runtime::is_cef_initialized();
+            #[cfg(not(target_os = "macos"))]
+            let is_native = false;
             async move {
-                rt.block_on(eng.shutdown());
+                if is_native {
+                    #[cfg(target_os = "macos")]
+                    cef_runtime::shutdown_cef();
+                    rt.block_on(eng.shutdown_native());
+                } else {
+                    rt.block_on(eng.shutdown());
+                }
             }
         })
         .detach();
 
         register_input_keybindings(cx);
         ShortcutRegistry::bind_all(cx);
+        cx.set_menus(vec![
+            Menu::new("Solar").items(vec![MenuItem::action("Quit Solar", QuitApp)]),
+            Menu::new("File").items(vec![
+                MenuItem::action("New Tab", NewTab),
+                MenuItem::action("Close Tab", CloseTab),
+                MenuItem::action("Detach Tab", DetachActiveTab),
+                MenuItem::separator(),
+                MenuItem::action("Open Location…", FocusOmnibox),
+                MenuItem::action("Print…", PrintPage),
+            ]),
+            Menu::new("Edit").items(vec![
+                MenuItem::os_action("Cut", Cut, OsAction::Cut),
+                MenuItem::os_action("Copy", Copy, OsAction::Copy),
+                MenuItem::os_action("Paste", Paste, OsAction::Paste),
+                MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+                MenuItem::separator(),
+                MenuItem::action("Find…", FindInPage),
+                MenuItem::action("Find Next", FindNext),
+                MenuItem::action("Find Previous", FindPrevious),
+            ]),
+            Menu::new("View").items(vec![
+                MenuItem::action("Reload Page", ReloadTab),
+                MenuItem::action("Hard Reload Page", HardReloadTab),
+                MenuItem::separator(),
+                MenuItem::action("Zoom In", ZoomIn),
+                MenuItem::action("Zoom Out", ZoomOut),
+                MenuItem::action("Actual Size", ZoomReset),
+                MenuItem::separator(),
+                MenuItem::action("Toggle Bookmarks Bar", ToggleBookmarksBar),
+                MenuItem::action("Toggle Agent Sidebar", ToggleSidebar),
+                MenuItem::action("Toggle Theme", ToggleTheme),
+                MenuItem::separator(),
+                MenuItem::action("Developer Tools", ToggleDevTools),
+            ]),
+            Menu::new("History").items(vec![
+                MenuItem::action("Back", NavigateBack),
+                MenuItem::action("Forward", NavigateForward),
+            ]),
+            Menu::new("Window").items(vec![
+                MenuItem::action("Downloads", ToggleDownloads),
+                MenuItem::action("Passwords & Touch ID", TogglePasswords),
+                MenuItem::action("Autofill with Touch ID", TouchIdAutofill),
+                MenuItem::action("Next Tab", NextTab),
+                MenuItem::action("Previous Tab", PrevTab),
+            ]),
+        ]);
 
         let bounds = Bounds::centered(None, size(px(1440.0), px(920.0)), cx);
         let rt = Arc::clone(&runtime);

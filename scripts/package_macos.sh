@@ -144,11 +144,11 @@ cat > "$STAGE/pkg-resources/welcome.html" <<HTML
 </head>
 <body>
   <h1>Install <span class="accent">Solar</span> ${VERSION}</h1>
-  <p>Solar is a native Metal-accelerated Rust browser with macOS Liquid Glass chrome, out-of-process Chromium rendering, and integrated AI agent harnesses.</p>
+  <p>Solar is a native Metal-accelerated Rust browser with macOS Liquid Glass chrome, embedded headed Chromium 158 rendering, and integrated AI agent harnesses.</p>
   <ul>
     <li>Installs <strong>Solar.app</strong> into <code>/Applications</code></li>
     <li>Supports macOS 14.0+ on Apple Silicon (${ARCH})</li>
-    <li>Requires Google Chrome or Chromium installed for web rendering (or <code>SOLAR_CHROME_BIN</code>)</li>
+    <li>Includes bundled Chromium Embedded Framework 158 and <code>solar-mcp</code></li>
   </ul>
 </body>
 </html>

@@ -2,9 +2,11 @@ use gpui::{App, KeyBinding};
 
 use crate::browser::{
     BookmarkActiveTab, CloseTab, DetachActiveTab, FindInPage, FindNext, FindPrevious,
-    FocusOmnibox, NavigateBack, NavigateForward, NewTab, NextTab, PrevTab, QuitApp, ReloadTab,
-    SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4, SwitchTab5, SwitchTab6, SwitchTab7,
-    SwitchTab8, SwitchTab9, ToggleBookmarksBar, ToggleDownloads, ToggleSidebar, ToggleTheme,
+    FocusOmnibox, HardReloadTab, NavigateBack, NavigateForward, NewTab, NextTab, PrevTab,
+    PrintPage, QuitApp, ReloadTab, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4, SwitchTab5,
+    SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9, ToggleBookmarksBar, ToggleDevTools,
+    ToggleDownloads, TogglePasswords, ToggleSidebar, ToggleTheme, TouchIdAutofill, ZoomIn,
+    ZoomOut, ZoomReset,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -21,6 +23,11 @@ impl ShortcutRegistry {
     pub const SPECS: &'static [ShortcutSpec] = &[
         ShortcutSpec { keystroke: "cmd-l", label: "Focus Omnibox", category: "Navigation" },
         ShortcutSpec { keystroke: "cmd-r", label: "Reload Page", category: "Navigation" },
+        ShortcutSpec { keystroke: "cmd-shift-r", label: "Hard Reload Page", category: "Navigation" },
+        ShortcutSpec { keystroke: "cmd-p", label: "Print Page", category: "Page" },
+        ShortcutSpec { keystroke: "cmd-=", label: "Zoom In", category: "View" },
+        ShortcutSpec { keystroke: "cmd--", label: "Zoom Out", category: "View" },
+        ShortcutSpec { keystroke: "cmd-0", label: "Actual Size", category: "View" },
         ShortcutSpec { keystroke: "cmd-[", label: "Back", category: "Navigation" },
         ShortcutSpec { keystroke: "cmd-]", label: "Forward", category: "Navigation" },
         ShortcutSpec { keystroke: "cmd-t", label: "New Tab", category: "Tabs" },
@@ -34,7 +41,10 @@ impl ShortcutRegistry {
         ShortcutSpec { keystroke: "cmd-d", label: "Bookmark Page", category: "Chrome" },
         ShortcutSpec { keystroke: "cmd-shift-b", label: "Toggle Bookmarks Bar", category: "Chrome" },
         ShortcutSpec { keystroke: "cmd-shift-j", label: "Toggle Downloads", category: "Chrome" },
+        ShortcutSpec { keystroke: "cmd-shift-p", label: "Passwords & Touch ID", category: "Chrome" },
+        ShortcutSpec { keystroke: "cmd-\\", label: "Autofill with Touch ID", category: "Chrome" },
         ShortcutSpec { keystroke: "cmd-shift-a", label: "Toggle Agent Sidebar", category: "Agent" },
+        ShortcutSpec { keystroke: "cmd-alt-i", label: "Toggle DevTools", category: "Developer" },
         ShortcutSpec { keystroke: "cmd-shift-t", label: "Toggle Theme", category: "Appearance" },
         ShortcutSpec { keystroke: "cmd-q", label: "Quit Solar", category: "App" },
     ];
@@ -45,6 +55,11 @@ impl ShortcutRegistry {
             KeyBinding::new("cmd-t", NewTab, None),
             KeyBinding::new("cmd-w", CloseTab, None),
             KeyBinding::new("cmd-r", ReloadTab, None),
+            KeyBinding::new("cmd-shift-r", HardReloadTab, None),
+            KeyBinding::new("cmd-p", PrintPage, None),
+            KeyBinding::new("cmd-=", ZoomIn, None),
+            KeyBinding::new("cmd--", ZoomOut, None),
+            KeyBinding::new("cmd-0", ZoomReset, None),
             KeyBinding::new("cmd-[", NavigateBack, None),
             KeyBinding::new("cmd-]", NavigateForward, None),
             KeyBinding::new("ctrl-tab", NextTab, None),
@@ -65,7 +80,10 @@ impl ShortcutRegistry {
             KeyBinding::new("cmd-d", BookmarkActiveTab, None),
             KeyBinding::new("cmd-shift-b", ToggleBookmarksBar, None),
             KeyBinding::new("cmd-shift-j", ToggleDownloads, None),
+            KeyBinding::new("cmd-shift-p", TogglePasswords, None),
+            KeyBinding::new("cmd-\\", TouchIdAutofill, None),
             KeyBinding::new("cmd-shift-a", ToggleSidebar, None),
+            KeyBinding::new("cmd-alt-i", ToggleDevTools, None),
             KeyBinding::new("cmd-shift-t", ToggleTheme, None),
             KeyBinding::new("cmd-q", QuitApp, None),
         ]);
@@ -87,5 +105,22 @@ mod tests {
                 spec.keystroke
             );
         }
+    }
+
+    #[test]
+    fn shortcut_registry_keystrokes_parse_in_gpui() {
+        for spec in ShortcutRegistry::SPECS {
+            assert!(
+                gpui::Keystroke::parse(spec.keystroke).is_ok(),
+                "GPUI failed to parse keystroke: {}",
+                spec.keystroke
+            );
+        }
+        assert!(gpui::Keystroke::parse("cmd-\\").is_ok());
+        assert!(gpui::Keystroke::parse("cmd-=").is_ok());
+        assert!(gpui::Keystroke::parse("cmd--").is_ok());
+        assert!(gpui::Keystroke::parse("cmd-0").is_ok());
+        assert!(gpui::Keystroke::parse("cmd-p").is_ok());
+        assert!(gpui::Keystroke::parse("cmd-shift-r").is_ok());
     }
 }

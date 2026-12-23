@@ -22,7 +22,6 @@ pub trait ModelProvider: Send + Sync {
 
 pub fn create_provider(kind: ProviderKind) -> Box<dyn ModelProvider> {
     match kind {
-        ProviderKind::Anthropic => Box::new(AnthropicProvider::new()),
         ProviderKind::OpenAi => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::OpenAi)),
         ProviderKind::OpenRouter => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::OpenRouter)),
         ProviderKind::Kimi => Box::new(OpenAiCompatibleProvider::for_provider(ProviderKind::Kimi)),
@@ -43,158 +42,6 @@ pub fn create_provider_for_config(config: &AgentRunConfig) -> Box<dyn ModelProvi
         return Box::new(OpenAiCompatibleProvider::for_custom_endpoint(ep.clone()));
     }
     create_provider(config.provider)
-}
-
-pub struct AnthropicProvider {
-    http: reqwest::Client,
-}
-
-impl AnthropicProvider {
-    pub fn new() -> Self {
-        Self {
-            http: reqwest::Client::new(),
-        }
-    }
-}
-
-#[async_trait]
-impl ModelProvider for AnthropicProvider {
-    async fn complete(
-        &self,
-        model: &str,
-        system_prompt: &str,
-        messages: &[LlmMessage],
-        tools: &[ToolDefinition],
-    ) -> Result<LlmResponse> {
-        let auth = resolve_provider_auth(ProviderKind::Anthropic)
-            .ok_or_else(|| anyhow!("Claude is not connected. Click OAuth in Solar Agents → Providers or set ANTHROPIC_API_KEY."))?;
-
-        // When signed in via Claude.ai OAuth CLI bridge, execute cleanly via `claude -p`
-        if auth.auth_method == "oauth_cli" || auth.token == "oauth:claude_cli" {
-            return complete_via_oauth_cli("claude", system_prompt, messages).await;
-        }
-        let api_key = auth.token;
-
-        let api_messages: Vec<Value> = messages
-            .iter()
-            .filter(|m| !matches!(m.role, MessageRole::System))
-            .map(|m| match m.role {
-                MessageRole::User => json!({ "role": "user", "content": m.content }),
-                MessageRole::Assistant => {
-                    if m.tool_calls.is_empty() {
-                        json!({ "role": "assistant", "content": m.content })
-                    } else {
-                        let mut blocks = Vec::new();
-                        if !m.content.is_empty() {
-                            blocks.push(json!({ "type": "text", "text": m.content }));
-                        }
-                        for tc in &m.tool_calls {
-                            blocks.push(json!({
-                                "type": "tool_use",
-                                "id": tc.id,
-                                "name": tc.name,
-                                "input": tc.arguments
-                            }));
-                        }
-                        json!({ "role": "assistant", "content": blocks })
-                    }
-                }
-                MessageRole::Tool => json!({
-                    "role": "user",
-                    "content": [{
-                        "type": "tool_result",
-                        "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                        "content": m.content
-                    }]
-                }),
-                MessageRole::System => Value::Null,
-            })
-            .collect();
-
-        let api_tools: Vec<Value> = tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "name": t.name,
-                    "description": t.description,
-                    "input_schema": t.parameters
-                })
-            })
-            .collect();
-
-        let mut body = json!({
-            "model": model,
-            "max_tokens": 4096,
-            "system": system_prompt,
-            "messages": api_messages
-        });
-        if !api_tools.is_empty() {
-            body["tools"] = Value::Array(api_tools);
-        }
-
-        let resp = self
-            .http
-            .post("https://api.anthropic.com/v1/messages")
-            .header("x-api-key", api_key)
-            .header("anthropic-version", "2023-06-01")
-            .json(&body)
-            .send()
-            .await?;
-
-        let status = resp.status();
-        let data: Value = resp.json().await?;
-        if !status.is_success() {
-            return Err(anyhow!("Anthropic API error ({status}): {data}"));
-        }
-
-        let mut text_parts = Vec::new();
-        let mut tool_calls = Vec::new();
-        if let Some(blocks) = data.get("content").and_then(Value::as_array) {
-            for b in blocks {
-                match b.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        if let Some(t) = b.get("text").and_then(Value::as_str) {
-                            text_parts.push(t.to_owned());
-                        }
-                    }
-                    Some("tool_use") => {
-                        tool_calls.push(ToolCall {
-                            id: b
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("tool_1")
-                                .to_owned(),
-                            name: b
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned(),
-                            arguments: b.get("input").cloned().unwrap_or(json!({})),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        let input_tokens = data
-            .get("usage")
-            .and_then(|u| u.get("input_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let output_tokens = data
-            .get("usage")
-            .and_then(|u| u.get("output_tokens"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-
-        Ok(LlmResponse {
-            text: text_parts.join("\n"),
-            tool_calls,
-            input_tokens,
-            output_tokens,
-        })
-    }
 }
 
 pub struct OpenAiCompatibleProvider {
@@ -588,7 +435,7 @@ impl ModelProvider for BuiltInLocalProvider {
             let excerpt: String = last.content.chars().take(1800).collect();
             return Ok(LlmResponse {
                 text: format!(
-                    "Completed inspection via local planner.\n\nObserved output:\n{excerpt}\n\nTip: Export ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, or switch to Ollama for full frontier LLM reasoning."
+                    "Completed inspection via local planner.\n\nObserved output:\n{excerpt}\n\nTip: Export GEMINI_API_KEY, OPENAI_API_KEY, OPENROUTER_API_KEY, or switch to Ollama for full frontier LLM reasoning."
                 ),
                 tool_calls: vec![],
                 input_tokens: (last.content.len() / 4) as u64 + 120,
@@ -663,8 +510,8 @@ fn extract_first_url(text: &str) -> Option<String> {
         .map(|s| s.trim_matches(|c: char| matches!(c, ',' | '.' | ')' | '"')).to_owned())
 }
 
-/// Runs a single chat turn via an authenticated local OAuth CLI (`claude` or `agy`)
-/// so users signed in with Claude.ai or Gemini/Antigravity OAuth can chat natively in Solar.
+/// Runs a single chat turn via an authenticated local OAuth CLI (`agy`)
+/// so users signed in with Gemini/Antigravity OAuth can chat natively in Solar.
 async fn complete_via_oauth_cli(
     cli_name: &str,
     system_prompt: &str,
@@ -702,27 +549,13 @@ async fn complete_via_oauth_cli(
 
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.args(["-p", &prompt, "--output-format", "text"]);
-    if cli_name == "claude" {
-        cmd.args([
-            "--strict-mcp-config",
-            "--mcp-config",
-            r#"{"mcpServers":{}}"#,
-            "--disable-slash-commands",
-            "--setting-sources",
-            "",
-            "--no-session-persistence",
-            "--tools",
-            "",
-        ]);
-    } else if cli_name == "agy" {
+    if cli_name == "agy" {
         cmd.arg("--disable-slash-commands");
     }
 
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(90),
-        cmd.env("PATH", enriched_shell_path())
-            .env_remove("CLAUDECODE")
-            .output(),
+        cmd.env("PATH", enriched_shell_path()).output(),
     )
     .await
     .map_err(|_| anyhow!("`{cli_name}` OAuth chat timed out after 90s"))?

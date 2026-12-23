@@ -1,29 +1,45 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, RenderImage, ScrollEvent, ScrollHandle, Task,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, div,
-    img, point, prelude::*, px, size, svg,
+    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, Edges, Entity,
+    FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, NativeView, PaintQuad, RenderImage, ScrollEvent, ScrollHandle, Task,
+    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions,
+    canvas, div, img, point, prelude::*, px, size, svg,
 };
+use objc2::rc::Retained;
+use objc2_app_kit::NSView;
 use solar_agent::{
-    AgentEvent, CustomOpenAiEndpoint, HarnessKind, OAuthLaunch, ProviderKind, WorkflowPreset,
-    builtin_workflows, fetch_openai_compatible_models, resolve_provider_auth, run_agent,
-    start_provider_auth,
+    AgentEvent, AgentSpeedProfile, CustomOpenAiEndpoint, ExternalCliKind, FeedbackRating,
+    FeedbackRecord, HarnessKind, OAuthLaunch, ProviderKind, SwarmConfig, SwarmHierarchyMode,
+    SwarmNodeStatus, SwarmProfileKind, SwarmTier, WorkflowPreset, builtin_workflows,
+    discover_models_for_target, run_agent, start_provider_auth,
 };
 use solar_engine::{
-    BrowserEngine, ChromiumConfig, EngineStatus, MouseButtonKind, MouseEventType, TabId, TabInfo,
+    BrowserEngine, ChromiumConfig, EngineStatus, MouseButtonKind, MouseEventType, NativeCommand,
+    TabId, TabInfo, TabLifecycle, normalize_omnibox_input,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
 
+use crate::cef_runtime::{self, CefUiEvent};
 use crate::controllers::{
-    BookmarkController, DownloadController, DownloadState, FindBarController,
+    BookmarkController, DetectedPasswordManager, DownloadController, DownloadState,
+    FindBarController, InputRect, LoginFieldKind, LoginSignalKind, PasswordManagerKind,
+    SavedAccountHint, StoredCredential, TouchIdAvailability, authenticate_touch_id,
+    build_autofill_js, build_fill_generated_password_js, build_fill_otp_js,
+    check_touch_id_availability, detect_available_managers, extract_host, generate_strong_password,
+    host_candidates_for_url, is_onepassword_app_installed, is_onepassword_cli_installed,
+    list_saved_accounts_for_url, login_detector_poll_js, lookup_onepassword_only_for_url,
+    open_onepassword_app, parse_login_signals, save_keychain_credential,
+    save_onepassword_credential, unlock_and_lookup_credentials_for_url,
 };
 use crate::input::{SolarTextInput, TextInputEvent};
-use crate::sidebar::{AgentSidebarState, ThreadItem};
+use crate::sidebar::{AgentSidebarState, ModelCatalogState, SwarmNodeState, ThreadItem};
 use crate::theme::{SolarTheme, ThemeMode};
 use crate::viewport::{ViewportBoundsObserver, viewport_frame_to_render_image};
 
@@ -46,6 +62,11 @@ actions!(
         SwitchTab8,
         SwitchTab9,
         ReloadTab,
+        HardReloadTab,
+        PrintPage,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         NavigateBack,
         NavigateForward,
         FindInPage,
@@ -53,12 +74,107 @@ actions!(
         FindPrevious,
         BookmarkActiveTab,
         ToggleBookmarksBar,
+        ToggleDevTools,
         ToggleDownloads,
+        TogglePasswords,
+        TouchIdAutofill,
         ToggleSidebar,
         ToggleTheme,
         QuitApp,
     ]
 );
+
+enum PasswordUiEvent {
+    AutofillFinished {
+        status: String,
+        is_error: bool,
+        matches: Vec<StoredCredential>,
+        cache_host: Option<String>,
+    },
+    SaveFinished {
+        status: String,
+        is_error: bool,
+    },
+    BannerSaveFinished {
+        status: String,
+        is_error: bool,
+    },
+    LoginFormDetected {
+        host: String,
+        url: String,
+        has_user_input: bool,
+        has_pass_input: bool,
+        saved_accounts: Vec<SavedAccountHint>,
+    },
+    LoginInputFocused {
+        host: String,
+        url: String,
+        field_kind: LoginFieldKind,
+        rect: InputRect,
+        saved_accounts: Vec<SavedAccountHint>,
+    },
+    LoginInputBlurred,
+    DraftUpdated {
+        host: String,
+        url: String,
+        username: String,
+        password: String,
+    },
+    CredentialsSubmitted {
+        host: String,
+        username: String,
+        password: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PendingPermissionPrompt {
+    id: u64,
+    origin: String,
+    host: String,
+    label: String,
+    is_media: bool,
+}
+
+#[derive(Debug, Clone)]
+struct InlineAutofillState {
+    host: String,
+    url: String,
+    field_kind: LoginFieldKind,
+    rect: InputRect,
+    saved_accounts: Vec<SavedAccountHint>,
+}
+
+#[derive(Debug, Clone)]
+struct AutofillBannerState {
+    host: String,
+    account: SavedAccountHint,
+    has_user_input: bool,
+    has_pass_input: bool,
+}
+
+#[derive(Clone)]
+struct PendingSaveLogin {
+    host: String,
+    username: String,
+    password: String,
+}
+
+impl std::fmt::Debug for PendingSaveLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingSaveLogin")
+            .field("host", &self.host)
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+struct NativeTabView {
+    #[allow(dead_code)]
+    host_ns_view: Retained<NSView>,
+    native_view: NativeView,
+}
 
 pub struct SolarBrowser {
     runtime: Arc<Runtime>,
@@ -72,15 +188,26 @@ pub struct SolarBrowser {
     custom_bin_input: Entity<SolarTextInput>,
     custom_args_input: Entity<SolarTextInput>,
     provider_token_input: Entity<SolarTextInput>,
-    custom_model_input: Entity<SolarTextInput>,
     endpoint_name_input: Entity<SolarTextInput>,
     endpoint_url_input: Entity<SolarTextInput>,
     endpoint_model_input: Entity<SolarTextInput>,
     endpoint_key_input: Entity<SolarTextInput>,
+    password_user_input: Entity<SolarTextInput>,
+    password_secret_input: Entity<SolarTextInput>,
     theme_mode: ThemeMode,
     theme_pinned: bool,
     tabs: Vec<TabInfo>,
     active_tab: Option<TabId>,
+    native_mode: bool,
+    native_tabs: HashMap<TabId, NativeTabView>,
+    tab_nav_caps: HashMap<TabId, (bool, bool)>,
+    pending_native_navs: Vec<(TabId, String)>,
+    pending_focus_active_native: bool,
+    page_fullscreen: bool,
+    pending_permission: Option<PendingPermissionPrompt>,
+    permission_decisions: HashMap<(String, String), bool>,
+    cef_event_tx: mpsc::UnboundedSender<CefUiEvent>,
+    last_find_query: String,
     engine_status: EngineStatus,
     current_frame: Option<Arc<RenderImage>>,
     viewport_bounds: Arc<Mutex<Option<Bounds<gpui::Pixels>>>>,
@@ -88,10 +215,30 @@ pub struct SolarBrowser {
     bookmarks: BookmarkController,
     downloads: DownloadController,
     find_bar: FindBarController,
+    passwords_open: bool,
+    passwords_busy: bool,
+    passwords_status: Option<(String, bool)>,
+    passwords_matches: Vec<StoredCredential>,
+    passwords_touch_id: TouchIdAvailability,
+    passwords_managers: Vec<DetectedPasswordManager>,
+    autofill_banner: Option<AutofillBannerState>,
+    inline_autofill: Option<InlineAutofillState>,
+    cached_otp: Option<(String, String, Instant)>,
+    save_login_banner: Option<PendingSaveLogin>,
+    active_login_draft: Option<(String, PendingSaveLogin)>,
+    active_saved_accounts: Vec<SavedAccountHint>,
+    touch_id_auto_prompt: bool,
+    last_auto_touch_id_prompt: Option<(String, Instant)>,
+    login_banner_notice: Option<(String, bool, Instant)>,
+    dismissed_autofill_hosts: HashSet<String>,
+    unlocked_autofill_cache: Option<(String, StoredCredential, Instant)>,
+    login_poll_in_flight: Arc<AtomicBool>,
+    password_events_tx: mpsc::UnboundedSender<PasswordUiEvent>,
     sidebar: AgentSidebarState,
     chat_scroll: ScrollHandle,
     thinking_tick: u64,
     run_started_at: Option<Instant>,
+    copied_badge: Option<(usize, Instant)>,
     agent_events_tx: mpsc::UnboundedSender<AgentEvent>,
     agent_cancel_tx: Option<watch::Sender<bool>>,
     _pump_task: Task<()>,
@@ -206,17 +353,6 @@ impl SolarBrowser {
                 cx,
             )
         });
-        let custom_model_input = cx.new(|cx| {
-            SolarTextInput::new(
-                "Custom model ID (e.g. gpt-5.2, llama-3.3-70b)",
-                theme.text_primary,
-                theme.text_muted,
-                theme.accent,
-                theme.selection_bg,
-                px(11.0),
-                cx,
-            )
-        });
         let endpoint_name_input = cx.new(|cx| {
             SolarTextInput::new(
                 "Endpoint name (e.g. LM Studio, Groq, vLLM)",
@@ -260,6 +396,29 @@ impl SolarBrowser {
                 px(11.0),
                 cx,
             )
+        });
+        let password_user_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Username or email",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+        });
+        let password_secret_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Password",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+            .with_masked(true)
         });
 
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -322,13 +481,6 @@ impl SolarBrowser {
         })
         .detach();
 
-        cx.subscribe(&custom_model_input, |this, _, event: &TextInputEvent, cx| {
-            if matches!(event, TextInputEvent::Submitted(_)) {
-                this.apply_custom_model_id(cx);
-            }
-        })
-        .detach();
-
         cx.subscribe(&endpoint_key_input, |this, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Submitted(_)) {
                 this.save_custom_endpoint(None, cx);
@@ -336,22 +488,56 @@ impl SolarBrowser {
         })
         .detach();
 
-        // Boot out-of-process Chromium Host in background on Tokio
-        let scheme_engine = engine.clone();
+        cx.subscribe(&password_secret_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Submitted(_)) {
+                this.trigger_save_keychain_credential(cx);
+            } else if matches!(event, TextInputEvent::Cancelled) {
+                this.close_passwords_panel(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&password_user_input, |this, _, event: &TextInputEvent, cx| {
+            if matches!(event, TextInputEvent::Cancelled) {
+                this.close_passwords_panel(cx);
+            }
+        })
+        .detach();
+
+        // Boot out-of-process Chromium Host in background on Tokio ONLY when not running native CEF 158
+        let native_mode = cef_runtime::is_cef_initialized();
         let initial_dark = initial_mode == ThemeMode::Dark;
-        if should_boot {
-            let boot_engine = engine.clone();
-            runtime.spawn(async move {
-                boot_engine.set_color_scheme(initial_dark).await;
-                let _ = boot_engine.boot(ChromiumConfig::default()).await;
-            });
+        let initial_scale = (window.scale_factor() as f64).clamp(1.0, 2.0);
+        if native_mode {
+            cef_runtime::set_app_appearance(initial_dark);
         } else {
-            runtime.spawn(async move {
-                scheme_engine.set_color_scheme(initial_dark).await;
-            });
+            let scheme_engine = engine.clone();
+            if should_boot {
+                let boot_engine = engine.clone();
+                runtime.spawn(async move {
+                    boot_engine.set_color_scheme(initial_dark).await;
+                    let cfg = ChromiumConfig {
+                        device_scale_factor: initial_scale,
+                        ..ChromiumConfig::default()
+                    };
+                    let _ = boot_engine.boot(cfg).await;
+                });
+            } else {
+                runtime.spawn(async move {
+                    scheme_engine.set_color_scheme(initial_dark).await;
+                });
+            }
         }
 
         let (agent_events_tx, mut agent_events_rx) = mpsc::unbounded_channel::<AgentEvent>();
+        let (password_events_tx, mut password_events_rx) =
+            mpsc::unbounded_channel::<PasswordUiEvent>();
+        let (cef_event_tx, mut cef_event_rx) = mpsc::unbounded_channel::<CefUiEvent>();
+        let mut native_cmd_rx = if native_mode && should_boot {
+            Some(runtime.block_on(engine.register_native_command_sink()))
+        } else {
+            None
+        };
         let mut frame_rx = engine.subscribe_frames();
         let mut download_rx = engine.subscribe_downloads();
         let poll_engine = engine.clone();
@@ -361,18 +547,19 @@ impl SolarBrowser {
         let bounds_for_pump = Arc::clone(&viewport_bounds);
         let scale_for_pump = Arc::clone(&viewport_scale);
 
-        // Background pump bridging Tokio frames, CDP tab status, downloads, and AgentEvents into GPUI
-        let pump_task = cx.spawn(async move |this, cx| {
+        // Background pump bridging CEF UI events, pending native tab mounts, downloads,
+        // AgentEvents (and legacy CDP frames when not in native mode) into GPUI.
+        let pump_task = cx.spawn_in(window, async move |this, cx| {
             let mut tick: u64 = 0;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(24))
+                    .timer(Duration::from_millis(8))
                     .await;
                 tick = tick.wrapping_add(1);
 
-                // 1. Check latest BGRA frame from Chromium screencast
+                // 1. Check latest BGRA frame from legacy CDP screencast
                 let mut next_frame: Option<Option<Arc<RenderImage>>> = None;
-                if frame_rx.has_changed().unwrap_or(false) {
+                if !native_mode && frame_rx.has_changed().unwrap_or(false) {
                     let latest = frame_rx.borrow_and_update().clone();
                     next_frame = Some(
                         latest
@@ -381,25 +568,43 @@ impl SolarBrowser {
                     );
                 }
 
-                // 2. Drain pending AgentEvents & DownloadEvents
+                // 2. Drain pending AgentEvents, CefUiEvents, NativeCommands & DownloadEvents
                 let mut drained_events = Vec::new();
                 while let Ok(ev) = agent_events_rx.try_recv() {
                     drained_events.push(ev);
+                }
+                let mut drained_cef = Vec::new();
+                while let Ok(ev) = cef_event_rx.try_recv() {
+                    drained_cef.push(ev);
+                }
+                let mut drained_cmds = Vec::new();
+                if let Some(cmd_rx) = native_cmd_rx.as_mut() {
+                    while let Ok(cmd) = cmd_rx.try_recv() {
+                        drained_cmds.push(cmd);
+                    }
                 }
                 let mut drained_downloads = Vec::new();
                 while let Ok(dl) = download_rx.try_recv() {
                     drained_downloads.push(dl);
                 }
+                let mut drained_passwords = Vec::new();
+                while let Ok(pw) = password_events_rx.try_recv() {
+                    drained_passwords.push(pw);
+                }
 
-                // 3. Periodically refresh tabs, status, viewport resize (~8/sec) and host health
-                let periodic = if tick % 6 == 0 {
+                // 3. Periodically refresh status (and tabs/resize in legacy CDP mode)
+                let periodic = if tick % 18 == 0 {
                     let eng = poll_engine.clone();
-                    let check_health = tick % 180 == 0;
-                    let vp_size = bounds_for_pump.lock().ok().and_then(|g| *g).map(|b| {
-                        let w: f32 = b.size.width.into();
-                        let h: f32 = b.size.height.into();
-                        (w.max(360.0) as u32, h.max(240.0) as u32)
-                    });
+                    let check_health = !native_mode && tick % 540 == 0;
+                    let vp_size = if !native_mode {
+                        bounds_for_pump.lock().ok().and_then(|g| *g).map(|b| {
+                            let w: f32 = b.size.width.into();
+                            let h: f32 = b.size.height.into();
+                            (w.round().max(360.0) as u32, h.round().max(240.0) as u32)
+                        })
+                    } else {
+                        None
+                    };
                     let scale = scale_for_pump
                         .lock()
                         .ok()
@@ -412,7 +617,11 @@ impl SolarBrowser {
                         if let Some((w, h)) = vp_size {
                             eng.resize_viewport_scaled(w, h, scale).await;
                         }
-                        let (tabs, active) = eng.tabs().await;
+                        let (tabs, active) = if native_mode {
+                            (Vec::new(), None)
+                        } else {
+                            eng.tabs().await
+                        };
                         let status = eng.status().await;
                         (tabs, active, status)
                     });
@@ -421,18 +630,40 @@ impl SolarBrowser {
                     None
                 };
 
-                let animate_tick = tick % 6 == 0;
+                let animate_tick = tick % 18 == 0;
                 if next_frame.is_none()
                     && drained_events.is_empty()
+                    && drained_cef.is_empty()
+                    && drained_cmds.is_empty()
                     && drained_downloads.is_empty()
+                    && drained_passwords.is_empty()
                     && periodic.is_none()
                     && !animate_tick
+                    && !native_mode
                 {
                     continue;
                 }
 
-                let updated = this.update(cx, |this, cx| {
+                let updated = this.update_in(cx, |this, window, cx| {
                     let mut dirty = false;
+                    if !drained_cmds.is_empty() {
+                        for cmd in drained_cmds {
+                            this.apply_native_command(cmd, window, cx);
+                        }
+                        dirty = true;
+                    }
+                    if this.native_mode
+                        && (!this.pending_native_navs.is_empty() || this.pending_focus_active_native)
+                    {
+                        this.drain_pending_native_navs(window, cx);
+                        dirty = true;
+                    }
+                    if !drained_cef.is_empty() {
+                        for ev in drained_cef {
+                            this.apply_cef_event(ev, window, cx);
+                        }
+                        dirty = true;
+                    }
                     if let Some(frame_opt) = next_frame {
                         if let Some(prev) = std::mem::replace(&mut this.current_frame, frame_opt) {
                             cx.drop_image(prev, None);
@@ -440,23 +671,25 @@ impl SolarBrowser {
                         dirty = true;
                     }
                     if let Some((tabs, active, status)) = periodic {
-                        let prev_url = this.current_active_tab().map(|t| t.url.clone());
-                        let active_tab_changed = this.active_tab != active;
-                        this.tabs = tabs;
-                        this.active_tab = active;
                         this.engine_status = status;
-                        let new_url = this.current_active_tab().map(|t| t.url.clone());
-                        let url_changed = active_tab_changed || prev_url != new_url;
-                        if url_changed
-                            && let Some(tab) = this.current_active_tab()
-                        {
-                            let display_url = if tab.url == "solar://newtab" {
-                                String::new()
-                            } else {
-                                tab.url.clone()
-                            };
-                            this.omnibox
-                                .update(cx, |input, cx| input.set_text(display_url, cx));
+                        if !this.native_mode {
+                            let prev_url = this.current_active_tab().map(|t| t.url.clone());
+                            let active_tab_changed = this.active_tab != active;
+                            this.tabs = tabs;
+                            this.active_tab = active;
+                            let new_url = this.current_active_tab().map(|t| t.url.clone());
+                            let url_changed = active_tab_changed || prev_url != new_url;
+                            if url_changed
+                                && let Some(tab) = this.current_active_tab()
+                            {
+                                let display_url = if tab.url == "solar://newtab" {
+                                    String::new()
+                                } else {
+                                    tab.url.clone()
+                                };
+                                this.omnibox
+                                    .update(cx, |input, cx| input.set_text(display_url, cx));
+                            }
                         }
                         dirty = true;
                     }
@@ -471,6 +704,170 @@ impl SolarBrowser {
                             this.downloads.apply_event(dl);
                         }
                         dirty = true;
+                    }
+                    if !drained_passwords.is_empty() {
+                        for ev in drained_passwords {
+                            match ev {
+                                PasswordUiEvent::AutofillFinished {
+                                    status,
+                                    is_error,
+                                    matches,
+                                    cache_host,
+                                } => {
+                                    this.passwords_busy = false;
+                                    this.passwords_status = Some((status.clone(), is_error));
+                                    if let Some(ch) = cache_host
+                                        && let Some(first) = matches.first()
+                                    {
+                                        if let Some(ref otp_code) = first.otp {
+                                            this.cached_otp =
+                                                Some((ch.clone(), otp_code.clone(), Instant::now()));
+                                        }
+                                        this.unlocked_autofill_cache =
+                                            Some((ch, first.clone(), Instant::now()));
+                                    }
+                                    if !is_error {
+                                        this.inline_autofill = None;
+                                    }
+                                    if !this.passwords_open {
+                                        this.autofill_banner = None;
+                                        if matches.is_empty() && !is_error {
+                                            this.passwords_open = true;
+                                            this.passwords_touch_id = check_touch_id_availability();
+                                            this.passwords_managers = detect_available_managers();
+                                        } else {
+                                            this.login_banner_notice =
+                                                Some((status, is_error, Instant::now()));
+                                        }
+                                    }
+                                    this.passwords_matches = matches;
+                                }
+                                PasswordUiEvent::SaveFinished { status, is_error } => {
+                                    this.passwords_busy = false;
+                                    this.passwords_status = Some((status, is_error));
+                                    if !is_error {
+                                        this.password_secret_input.update(cx, |i, cx| i.clear(cx));
+                                        this.password_user_input.update(cx, |i, cx| i.clear(cx));
+                                    }
+                                }
+                                PasswordUiEvent::BannerSaveFinished { status, is_error } => {
+                                    this.passwords_busy = false;
+                                    if !is_error {
+                                        this.save_login_banner = None;
+                                    }
+                                    this.login_banner_notice =
+                                        Some((status, is_error, Instant::now()));
+                                }
+                                PasswordUiEvent::LoginFormDetected {
+                                    host,
+                                    url,
+                                    has_user_input,
+                                    has_pass_input,
+                                    saved_accounts,
+                                } => {
+                                    this.active_saved_accounts = saved_accounts.clone();
+                                    this.handle_login_form_detected(
+                                        host,
+                                        url,
+                                        has_user_input,
+                                        has_pass_input,
+                                        saved_accounts,
+                                    );
+                                }
+                                PasswordUiEvent::LoginInputFocused {
+                                    host,
+                                    url,
+                                    field_kind,
+                                    rect,
+                                    saved_accounts,
+                                } => {
+                                    this.active_saved_accounts = saved_accounts.clone();
+                                    this.inline_autofill = Some(InlineAutofillState {
+                                        host: host.clone(),
+                                        url,
+                                        field_kind,
+                                        rect,
+                                        saved_accounts: saved_accounts.clone(),
+                                    });
+                                    if !saved_accounts.is_empty()
+                                        && this.touch_id_auto_prompt
+                                        && !this.passwords_busy
+                                        && !this.passwords_open
+                                        && !this.dismissed_autofill_hosts.contains(&host)
+                                    {
+                                        let cooled_down = this
+                                            .last_auto_touch_id_prompt
+                                            .as_ref()
+                                            .map(|(h, at)| {
+                                                h != &host || at.elapsed() >= Duration::from_secs(25)
+                                            })
+                                            .unwrap_or(true);
+                                        if cooled_down {
+                                            this.last_auto_touch_id_prompt =
+                                                Some((host, Instant::now()));
+                                            this.trigger_touch_id_autofill(cx);
+                                        }
+                                    }
+                                }
+                                PasswordUiEvent::LoginInputBlurred => {
+                                    if !this.passwords_busy {
+                                        this.inline_autofill = None;
+                                    }
+                                }
+                                PasswordUiEvent::DraftUpdated {
+                                    host,
+                                    url,
+                                    username,
+                                    password,
+                                } => {
+                                    if !host.is_empty() && !password.is_empty() {
+                                        this.active_login_draft = Some((
+                                            url,
+                                            PendingSaveLogin {
+                                                host,
+                                                username,
+                                                password,
+                                            },
+                                        ));
+                                    }
+                                }
+                                PasswordUiEvent::CredentialsSubmitted {
+                                    host,
+                                    username,
+                                    password,
+                                } => {
+                                    this.active_login_draft = None;
+                                    this.autofill_banner = None;
+                                    if !host.is_empty() && !password.is_empty() {
+                                        this.save_login_banner = Some(PendingSaveLogin {
+                                            host,
+                                            username,
+                                            password,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        dirty = true;
+                    }
+                    if animate_tick {
+                        if let Some((_, _, at)) = this.login_banner_notice.as_ref()
+                            && at.elapsed() >= Duration::from_secs(4)
+                        {
+                            this.login_banner_notice = None;
+                            dirty = true;
+                        }
+                        if let Some((_, _, at)) = this.unlocked_autofill_cache.as_ref()
+                            && at.elapsed() >= Duration::from_secs(120)
+                        {
+                            this.unlocked_autofill_cache = None;
+                        }
+                    }
+                    if tick == 1 {
+                        this.discover_models_for_active_target(false, cx);
+                    }
+                    if tick % 45 == 0 {
+                        this.maybe_poll_login_form();
                     }
                     if animate_tick && this.sidebar.running {
                         this.thinking_tick = this.thinking_tick.wrapping_add(1);
@@ -487,7 +884,23 @@ impl SolarBrowser {
             }
         });
 
-        let (initial_tabs, initial_active) = runtime.block_on(engine.tabs());
+        let (initial_tabs, initial_active) = if native_mode && !should_boot {
+            let fresh = TabInfo {
+                id: TabId::new(),
+                title: "Start Page".into(),
+                url: "solar://newtab".into(),
+                is_loading: false,
+                lifecycle: TabLifecycle::Active,
+                target_id: None,
+                session_id: None,
+                last_active_at: Utc::now(),
+                pinned: false,
+            };
+            let id = fresh.id;
+            (vec![fresh], Some(id))
+        } else {
+            runtime.block_on(engine.tabs())
+        };
         let initial_status = runtime.block_on(engine.status());
 
         Self {
@@ -502,15 +915,26 @@ impl SolarBrowser {
             custom_bin_input,
             custom_args_input,
             provider_token_input,
-            custom_model_input,
             endpoint_name_input,
             endpoint_url_input,
             endpoint_model_input,
             endpoint_key_input,
+            password_user_input,
+            password_secret_input,
             theme_mode: initial_mode,
             theme_pinned: forced_theme.is_some(),
             tabs: initial_tabs,
             active_tab: initial_active,
+            native_mode,
+            native_tabs: HashMap::new(),
+            tab_nav_caps: HashMap::new(),
+            pending_native_navs: Vec::new(),
+            pending_focus_active_native: false,
+            page_fullscreen: false,
+            pending_permission: None,
+            permission_decisions: HashMap::new(),
+            cef_event_tx,
+            last_find_query: String::new(),
             engine_status: initial_status,
             current_frame: None,
             viewport_bounds,
@@ -518,10 +942,30 @@ impl SolarBrowser {
             bookmarks: BookmarkController::load_default(),
             downloads: DownloadController::default(),
             find_bar: FindBarController::default(),
+            passwords_open: false,
+            passwords_busy: false,
+            passwords_status: None,
+            passwords_matches: Vec::new(),
+            passwords_touch_id: check_touch_id_availability(),
+            passwords_managers: detect_available_managers(),
+            autofill_banner: None,
+            inline_autofill: None,
+            cached_otp: None,
+            save_login_banner: None,
+            active_login_draft: None,
+            active_saved_accounts: Vec::new(),
+            touch_id_auto_prompt: false,
+            last_auto_touch_id_prompt: None,
+            login_banner_notice: None,
+            dismissed_autofill_hosts: HashSet::new(),
+            unlocked_autofill_cache: None,
+            login_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            password_events_tx,
             sidebar: AgentSidebarState::default(),
             chat_scroll: ScrollHandle::new(),
             thinking_tick: 0,
             run_started_at: None,
+            copied_badge: None,
             agent_events_tx,
             agent_cancel_tx: None,
             _pump_task: pump_task,
@@ -560,6 +1004,14 @@ impl SolarBrowser {
                 name,
                 input_preview,
             } => {
+                let trace_entry = if input_preview.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name}: {input_preview}")
+                };
+                if self.sidebar.active_run_tools.len() < 16 {
+                    self.sidebar.active_run_tools.push(trace_entry);
+                }
                 self.sidebar.active_mut().items.push(ThreadItem::Tool {
                     step,
                     name,
@@ -594,6 +1046,58 @@ impl SolarBrowser {
                     });
                 }
             }
+            AgentEvent::SwarmNodeUpdated {
+                node_id,
+                parent_id,
+                role,
+                tier,
+                status,
+                summary,
+                elapsed_ms,
+            } => {
+                let (profile_name, hierarchy_label) = match &self.sidebar.active().config.harness {
+                    HarnessKind::Swarm(cfg) => {
+                        (cfg.name.clone(), cfg.hierarchy.label().to_owned())
+                    }
+                    _ => ("Swarm".into(), "Hierarchy".into()),
+                };
+                let items = &mut self.sidebar.active_mut().items;
+                let update = SwarmNodeState {
+                    node_id: node_id.clone(),
+                    parent_id,
+                    role,
+                    tier,
+                    status,
+                    summary,
+                    elapsed_ms,
+                };
+                // Find the swarm board for the current run (after the last User message).
+                let last_user_pos = items
+                    .iter()
+                    .rposition(|i| matches!(i, ThreadItem::User { .. }))
+                    .unwrap_or(0);
+                if let Some(ThreadItem::SwarmBoard { nodes, .. }) = items[last_user_pos..]
+                    .iter_mut()
+                    .find(|i| matches!(i, ThreadItem::SwarmBoard { .. }))
+                {
+                    if let Some(existing) = nodes.iter_mut().find(|n| n.node_id == node_id) {
+                        *existing = update;
+                    } else {
+                        nodes.push(update);
+                    }
+                } else {
+                    let insert_at = (last_user_pos + 1).min(items.len());
+                    items.insert(
+                        insert_at,
+                        ThreadItem::SwarmBoard {
+                            profile_name,
+                            hierarchy_label,
+                            nodes: vec![update],
+                        },
+                    );
+                }
+                self.chat_scroll.scroll_to_bottom();
+            }
             AgentEvent::MeterUpdated(meter) => {
                 self.sidebar.active_mut().meter = meter;
             }
@@ -601,31 +1105,83 @@ impl SolarBrowser {
                 self.sidebar.active_mut().transcript_path = Some(path);
             }
             AgentEvent::AssistantDelta { text } => {
+                let prompt = self.sidebar.active_run_prompt.clone();
+                let tools = self.sidebar.active_run_tools.clone();
+                let elapsed_ms = self
+                    .run_started_at
+                    .map(|s| s.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
                 let items = &mut self.sidebar.active_mut().items;
                 if let Some(ThreadItem::Assistant {
                     text: existing,
                     timestamp,
+                    tool_trace,
+                    elapsed_ms: item_elapsed,
+                    ..
                 }) = items.last_mut()
                 {
                     existing.push_str(&text);
                     *timestamp = Utc::now();
+                    *tool_trace = tools;
+                    *item_elapsed = elapsed_ms;
                 } else {
                     items.push(ThreadItem::Assistant {
                         text,
                         timestamp: Utc::now(),
+                        prompt,
+                        rating: None,
+                        feedback_reason: None,
+                        feedback_tags_open: false,
+                        tool_trace: tools,
+                        elapsed_ms,
                     });
                 }
                 self.chat_scroll.scroll_to_bottom();
             }
             AgentEvent::AssistantMessage { text, timestamp } => {
+                let prompt = self.sidebar.active_run_prompt.clone();
+                let tools = self.sidebar.active_run_tools.clone();
+                let elapsed_ms = self
+                    .run_started_at
+                    .map(|s| s.elapsed().as_millis() as u64)
+                    .unwrap_or(0);
                 self.sidebar
                     .active_mut()
                     .items
-                    .push(ThreadItem::Assistant { text, timestamp });
+                    .push(ThreadItem::Assistant {
+                        text,
+                        timestamp,
+                        prompt,
+                        rating: None,
+                        feedback_reason: None,
+                        feedback_tags_open: false,
+                        tool_trace: tools,
+                        elapsed_ms,
+                    });
                 self.chat_scroll.scroll_to_bottom();
             }
             AgentEvent::Finished { meter } => {
-                self.sidebar.active_mut().meter = meter;
+                let elapsed = meter.elapsed_ms;
+                let tools = self.sidebar.active_run_tools.clone();
+                let thread = self.sidebar.active_mut();
+                thread.meter = meter;
+                if let Some(ThreadItem::Assistant {
+                    elapsed_ms,
+                    tool_trace,
+                    ..
+                }) = thread
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|i| matches!(i, ThreadItem::Assistant { .. }))
+                {
+                    if elapsed > 0 {
+                        *elapsed_ms = elapsed;
+                    }
+                    if tool_trace.is_empty() {
+                        *tool_trace = tools;
+                    }
+                }
                 self.sidebar.running = false;
                 self.run_started_at = None;
                 self.agent_cancel_tx = None;
@@ -644,9 +1200,384 @@ impl SolarBrowser {
         }
     }
 
+    fn sync_native_tabs_to_engine(&self) {
+        if !self.native_mode {
+            return;
+        }
+        let eng = self.engine.clone();
+        let tabs = self.tabs.clone();
+        let active = self.active_tab;
+        self.runtime.spawn(async move {
+            eng.sync_native_tabs(tabs, active).await;
+        });
+    }
+
+    fn is_chrome_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.omnibox.read(cx).focus_handle(cx).is_focused(window)
+            || (self.find_bar.open
+                && self.find_input.read(cx).focus_handle(cx).is_focused(window))
+            || (self.passwords_open
+                && (self
+                    .password_user_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                    || self
+                        .password_secret_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)))
+            || self.agent_input.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn apply_native_command(
+        &mut self,
+        cmd: NativeCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            NativeCommand::NavigateActive(url) => {
+                self.navigate_to(url, cx);
+                self.drain_pending_native_navs(window, cx);
+            }
+            NativeCommand::OpenTab {
+                tab_id,
+                url,
+                activate,
+            } => {
+                let dest = normalize_omnibox_input(&url);
+                if activate {
+                    for t in &mut self.tabs {
+                        if t.lifecycle == TabLifecycle::Active {
+                            t.lifecycle = TabLifecycle::Background;
+                        }
+                    }
+                }
+                self.tabs.push(TabInfo {
+                    id: tab_id,
+                    title: if dest == "solar://newtab" {
+                        "Start Page".into()
+                    } else {
+                        dest.clone()
+                    },
+                    url: dest.clone(),
+                    is_loading: dest != "solar://newtab",
+                    lifecycle: if activate {
+                        TabLifecycle::Active
+                    } else {
+                        TabLifecycle::Hibernated
+                    },
+                    target_id: None,
+                    session_id: None,
+                    last_active_at: Utc::now(),
+                    pinned: false,
+                });
+                if activate {
+                    self.active_tab = Some(tab_id);
+                    let display = if dest == "solar://newtab" {
+                        String::new()
+                    } else {
+                        dest.clone()
+                    };
+                    if !self.omnibox.read(cx).focus_handle(cx).is_focused(window) {
+                        self.omnibox
+                            .update(cx, |input, cx| input.set_text(display, cx));
+                    }
+                    self.maybe_poll_login_form();
+                }
+                if dest != "solar://newtab" {
+                    self.pending_native_navs.push((tab_id, dest));
+                }
+                self.sync_native_tabs_to_engine();
+                self.drain_pending_native_navs(window, cx);
+            }
+            NativeCommand::CloseTab(tab_id) => {
+                self.close_tab(tab_id, cx);
+            }
+            NativeCommand::SwitchTab(tab_id) => {
+                self.switch_tab(tab_id, cx);
+                self.drain_pending_native_navs(window, cx);
+            }
+            NativeCommand::GoBack => self.go_back(),
+            NativeCommand::GoForward => self.go_forward(),
+            NativeCommand::Reload => self.reload(),
+            NativeCommand::FindInPage { query, backwards } => {
+                self.find_bar.open();
+                self.find_bar.set_query(query.clone());
+                self.find_input
+                    .update(cx, |input, cx| input.set_text(query, cx));
+                self.run_find_in_page(backwards, cx);
+            }
+            NativeCommand::CloseFindBar => {
+                self.close_find_bar(cx);
+            }
+            NativeCommand::RunAgent { prompt, harness } => {
+                if let Some(h) = harness.as_deref() {
+                    let default_cli = HarnessKind::ExternalCli(ExternalCliKind::Antigravity);
+                    let target = match h.to_ascii_lowercase().as_str() {
+                        "antigravity" | "agy" => {
+                            Some(HarnessKind::ExternalCli(ExternalCliKind::Antigravity))
+                        }
+                        "swarm:product_comparison" => Some(HarnessKind::Swarm(
+                            SwarmConfig::for_profile(SwarmProfileKind::ProductComparison, default_cli),
+                        )),
+                        "swarm:research" => Some(HarnessKind::Swarm(
+                            SwarmConfig::for_profile(SwarmProfileKind::Research, default_cli),
+                        )),
+                        "swarm:solution_landscape" => Some(HarnessKind::Swarm(
+                            SwarmConfig::for_profile(SwarmProfileKind::SolutionLandscape, default_cli),
+                        )),
+                        "swarm:browser_ops" => Some(HarnessKind::Swarm(
+                            SwarmConfig::for_profile(SwarmProfileKind::BrowserOps, default_cli),
+                        )),
+                        _ => None,
+                    };
+                    if let Some(new_harness) = target {
+                        self.stop_agent_run(cx);
+                        self.sidebar.spawn_thread(new_harness);
+                    }
+                } else if self.sidebar.running {
+                    self.stop_agent_run(cx);
+                }
+                self.start_agent_run(prompt, cx);
+            }
+        }
+    }
+
+    fn drain_pending_native_navs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let queued = std::mem::take(&mut self.pending_native_navs);
+        let (vp_w, vp_h) = self
+            .viewport_bounds
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|b| {
+                let w: f32 = b.size.width.into();
+                let h: f32 = b.size.height.into();
+                (w.round().max(360.0) as u32, h.round().max(240.0) as u32)
+            })
+            .unwrap_or((1020, 820));
+        let theme = self.theme();
+
+        for (tab_id, url) in queued {
+            if !self.tabs.iter().any(|t| t.id == tab_id) || url == "solar://newtab" {
+                continue;
+            }
+            if self.native_tabs.contains_key(&tab_id) {
+                cef_runtime::tab_navigate(tab_id, &url);
+                if self.active_tab == Some(tab_id) {
+                    self.pending_focus_active_native = true;
+                }
+                continue;
+            }
+            // Single clip host view clips CEF's CALayer to `radius_xl()` (16px) minus `.p(px(1.0))`.
+            // GPUI's post-NativeView SDF corner mask restores exact chrome_glass + 1px border curves.
+            let is_dark = self.theme_mode == ThemeMode::Dark;
+            let host_ns_view = cef_runtime::create_tab_host_view(15.0);
+            let ptr = cef_runtime::ns_view_as_non_null(&host_ns_view);
+            let Ok(native_view) = (unsafe { NativeView::new(ptr, window, cx) }) else {
+                continue;
+            };
+            native_view.set_background(theme.viewport_bg, cx);
+            reserve_solar_actions(&native_view);
+            if cef_runtime::create_native_browser(
+                tab_id,
+                &url,
+                &host_ns_view,
+                vp_w,
+                vp_h,
+                is_dark,
+                self.cef_event_tx.clone(),
+                self.engine.clone(),
+            ) {
+                self.native_tabs.insert(
+                    tab_id,
+                    NativeTabView {
+                        host_ns_view,
+                        native_view,
+                    },
+                );
+                if self.active_tab == Some(tab_id) {
+                    self.pending_focus_active_native = true;
+                }
+            }
+        }
+
+        if self.pending_focus_active_native {
+            self.pending_focus_active_native = false;
+            if !self.is_chrome_input_focused(window, cx)
+                && let Some(aid) = self.active_tab
+                && let Some(ntv) = self.native_tabs.get(&aid)
+            {
+                let handle = ntv.native_view.focus_handle(cx);
+                window.focus(&handle, cx);
+                cef_runtime::tab_set_focus(aid, true);
+            }
+        }
+    }
+
+    fn apply_cef_event(
+        &mut self,
+        ev: CefUiEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            CefUiEvent::TitleChanged(tab_id, title) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.title = title;
+                }
+                self.sync_native_tabs_to_engine();
+            }
+            CefUiEvent::UrlChanged(tab_id, url) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.url = url.clone();
+                }
+                if self.active_tab == Some(tab_id) {
+                    self.inline_autofill = None;
+                    if url == "solar://newtab" {
+                        self.active_login_draft = None;
+                        self.active_saved_accounts.clear();
+                    } else if (url.starts_with("http://") || url.starts_with("https://"))
+                        && self
+                            .active_login_draft
+                            .as_ref()
+                            .is_some_and(|(src_url, _)| src_url != &url)
+                    {
+                        let (_, draft) = self.active_login_draft.take().unwrap();
+                        self.autofill_banner = None;
+                        self.save_login_banner = Some(draft);
+                    }
+                    let display = if url == "solar://newtab" {
+                        String::new()
+                    } else {
+                        url
+                    };
+                    if !self.omnibox.read(cx).focus_handle(cx).is_focused(window) {
+                        self.omnibox
+                            .update(cx, |input, cx| input.set_text(display, cx));
+                    }
+                    self.maybe_poll_login_form();
+                }
+                self.sync_native_tabs_to_engine();
+            }
+            CefUiEvent::LoadingChanged {
+                tab_id,
+                is_loading,
+                can_go_back,
+                can_go_forward,
+            } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.is_loading = is_loading;
+                }
+                self.tab_nav_caps
+                    .insert(tab_id, (can_go_back, can_go_forward));
+                self.sync_native_tabs_to_engine();
+                if !is_loading && self.active_tab == Some(tab_id) {
+                    self.maybe_poll_login_form();
+                }
+            }
+            CefUiEvent::FindResult {
+                tab_id,
+                count,
+                active_ordinal,
+            } => {
+                if self.active_tab == Some(tab_id) {
+                    self.find_bar
+                        .update_result(count, count > 0 || active_ordinal > 0);
+                }
+            }
+            CefUiEvent::OpenPopupTab(url) => {
+                self.open_new_tab(&url, cx);
+                self.drain_pending_native_navs(window, cx);
+            }
+            CefUiEvent::FullscreenChanged(tab_id, fullscreen) => {
+                if self.active_tab == Some(tab_id) {
+                    self.page_fullscreen = fullscreen;
+                    if fullscreen != window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                }
+            }
+            CefUiEvent::PermissionRequested {
+                id,
+                origin,
+                label,
+                is_media,
+            } => {
+                let host = extract_host(&origin).unwrap_or_else(|| origin.clone());
+                let key = (origin.clone(), label.clone());
+                if let Some(&allowed) = self.permission_decisions.get(&key) {
+                    cef_runtime::respond_permission_prompt(id, is_media, allowed);
+                } else {
+                    self.pending_permission = Some(PendingPermissionPrompt {
+                        id,
+                        origin,
+                        host,
+                        label,
+                        is_media,
+                    });
+                }
+            }
+            CefUiEvent::PermissionDismissed(id) => {
+                if self
+                    .pending_permission
+                    .as_ref()
+                    .is_some_and(|p| p.id == id)
+                {
+                    self.pending_permission = None;
+                }
+            }
+            CefUiEvent::BrowserCreated(_) => {}
+            CefUiEvent::BrowserClosed(tab_id) => {
+                self.native_tabs.remove(&tab_id);
+            }
+        }
+    }
+
     fn navigate_to(&mut self, raw: String, cx: &mut Context<Self>) {
-        let engine = self.engine.clone();
         let display = raw.clone();
+        if self.native_mode {
+            let url = normalize_omnibox_input(&raw);
+            let Some(active_id) = self.active_tab else {
+                return;
+            };
+            let omnibox_text = if url == "solar://newtab" {
+                String::new()
+            } else {
+                url.clone()
+            };
+            self.omnibox
+                .update(cx, |input, cx| input.set_text(omnibox_text, cx));
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == active_id) {
+                tab.url = url.clone();
+                if url == "solar://newtab" {
+                    tab.title = "Start Page".into();
+                    tab.is_loading = false;
+                } else {
+                    tab.title = url::Url::parse(&url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_owned()))
+                        .filter(|h| !h.is_empty())
+                        .unwrap_or_else(|| url.clone());
+                    tab.is_loading = true;
+                }
+            }
+            if url == "solar://newtab" {
+                if self.native_tabs.remove(&active_id).is_some() {
+                    cef_runtime::tab_close(active_id);
+                }
+            } else if self.native_tabs.contains_key(&active_id) {
+                cef_runtime::tab_navigate(active_id, &url);
+            } else {
+                self.pending_native_navs.push((active_id, url));
+            }
+            self.sync_native_tabs_to_engine();
+            cx.notify();
+            return;
+        }
+        let engine = self.engine.clone();
         self.omnibox.update(cx, |input, cx| {
             input.set_text(
                 if display == "solar://newtab" {
@@ -664,6 +1595,44 @@ impl SolarBrowser {
     }
 
     fn open_new_tab(&mut self, url: &str, cx: &mut Context<Self>) {
+        if self.native_mode {
+            let dest = normalize_omnibox_input(url);
+            let tab_id = TabId::new();
+            for t in &mut self.tabs {
+                if t.lifecycle == TabLifecycle::Active {
+                    t.lifecycle = TabLifecycle::Background;
+                }
+            }
+            self.tabs.push(TabInfo {
+                id: tab_id,
+                title: if dest == "solar://newtab" {
+                    "Start Page".into()
+                } else {
+                    dest.clone()
+                },
+                url: dest.clone(),
+                is_loading: dest != "solar://newtab",
+                lifecycle: TabLifecycle::Active,
+                target_id: None,
+                session_id: None,
+                last_active_at: Utc::now(),
+                pinned: false,
+            });
+            self.active_tab = Some(tab_id);
+            let omnibox_text = if dest == "solar://newtab" {
+                String::new()
+            } else {
+                dest.clone()
+            };
+            self.omnibox
+                .update(cx, |input, cx| input.set_text(omnibox_text, cx));
+            if dest != "solar://newtab" {
+                self.pending_native_navs.push((tab_id, dest));
+            }
+            self.sync_native_tabs_to_engine();
+            cx.notify();
+            return;
+        }
         let engine = self.engine.clone();
         let dest = url.to_owned();
         self.runtime.spawn(async move {
@@ -673,6 +1642,51 @@ impl SolarBrowser {
     }
 
     fn close_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.inline_autofill = None;
+        if self.native_mode {
+            if self.native_tabs.remove(&tab_id).is_some() {
+                cef_runtime::tab_close(tab_id);
+            }
+            self.tab_nav_caps.remove(&tab_id);
+            if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                self.tabs.remove(idx);
+                if self.tabs.is_empty() {
+                    let fallback = TabInfo {
+                        id: TabId::new(),
+                        title: "Start Page".into(),
+                        url: "solar://newtab".into(),
+                        is_loading: false,
+                        lifecycle: TabLifecycle::Active,
+                        target_id: None,
+                        session_id: None,
+                        last_active_at: Utc::now(),
+                        pinned: false,
+                    };
+                    self.active_tab = Some(fallback.id);
+                    self.tabs.push(fallback);
+                } else if self.active_tab == Some(tab_id) {
+                    let next_idx = idx.min(self.tabs.len() - 1);
+                    let next_id = self.tabs[next_idx].id;
+                    self.switch_tab(next_id, cx);
+                    return;
+                }
+            }
+            let display = self
+                .current_active_tab()
+                .map(|t| {
+                    if t.url == "solar://newtab" {
+                        String::new()
+                    } else {
+                        t.url.clone()
+                    }
+                })
+                .unwrap_or_default();
+            self.omnibox
+                .update(cx, |input, cx| input.set_text(display, cx));
+            self.sync_native_tabs_to_engine();
+            cx.notify();
+            return;
+        }
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             let _ = engine.close_tab(tab_id).await;
@@ -681,6 +1695,37 @@ impl SolarBrowser {
     }
 
     fn switch_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.inline_autofill = None;
+        if self.native_mode {
+            let mut target_url = None;
+            for t in &mut self.tabs {
+                if t.id == tab_id {
+                    t.lifecycle = TabLifecycle::Active;
+                    t.last_active_at = Utc::now();
+                    target_url = Some(t.url.clone());
+                } else if t.lifecycle == TabLifecycle::Active {
+                    t.lifecycle = TabLifecycle::Background;
+                }
+            }
+            self.active_tab = Some(tab_id);
+            if let Some(url) = target_url {
+                let display = if url == "solar://newtab" {
+                    String::new()
+                } else {
+                    url.clone()
+                };
+                self.omnibox
+                    .update(cx, |input, cx| input.set_text(display, cx));
+                if url != "solar://newtab" && !self.native_tabs.contains_key(&tab_id) {
+                    self.pending_native_navs.push((tab_id, url));
+                } else if url != "solar://newtab" {
+                    self.pending_focus_active_native = true;
+                }
+            }
+            self.sync_native_tabs_to_engine();
+            cx.notify();
+            return;
+        }
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             let _ = engine.switch_tab(tab_id).await;
@@ -689,6 +1734,20 @@ impl SolarBrowser {
     }
 
     fn hibernate_tabs(&mut self, cx: &mut Context<Self>) {
+        if self.native_mode {
+            let active = self.active_tab;
+            for tab in &mut self.tabs {
+                if Some(tab.id) != active && !tab.pinned {
+                    if self.native_tabs.remove(&tab.id).is_some() {
+                        cef_runtime::tab_close(tab.id);
+                        tab.lifecycle = TabLifecycle::Hibernated;
+                    }
+                }
+            }
+            self.sync_native_tabs_to_engine();
+            cx.notify();
+            return;
+        }
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             let _ = engine.hibernate_background_tabs().await;
@@ -697,6 +1756,14 @@ impl SolarBrowser {
     }
 
     fn go_back(&mut self) {
+        if self.native_mode {
+            if let Some(aid) = self.active_tab
+                && self.native_tabs.contains_key(&aid)
+            {
+                cef_runtime::tab_go_back(aid);
+            }
+            return;
+        }
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             let _ = engine.go_back().await;
@@ -704,6 +1771,14 @@ impl SolarBrowser {
     }
 
     fn go_forward(&mut self) {
+        if self.native_mode {
+            if let Some(aid) = self.active_tab
+                && self.native_tabs.contains_key(&aid)
+            {
+                cef_runtime::tab_go_forward(aid);
+            }
+            return;
+        }
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             let _ = engine.go_forward().await;
@@ -711,6 +1786,14 @@ impl SolarBrowser {
     }
 
     fn reload(&mut self) {
+        if self.native_mode {
+            if let Some(aid) = self.active_tab
+                && self.native_tabs.contains_key(&aid)
+            {
+                cef_runtime::tab_reload(aid);
+            }
+            return;
+        }
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             let _ = engine.reload().await;
@@ -728,11 +1811,12 @@ impl SolarBrowser {
             &self.custom_bin_input,
             &self.custom_args_input,
             &self.provider_token_input,
-            &self.custom_model_input,
             &self.endpoint_name_input,
             &self.endpoint_url_input,
             &self.endpoint_model_input,
             &self.endpoint_key_input,
+            &self.password_user_input,
+            &self.password_secret_input,
         ] {
             input.update(cx, |i, cx| {
                 i.set_colors(
@@ -745,10 +1829,17 @@ impl SolarBrowser {
             });
         }
         let dark = mode == ThemeMode::Dark;
-        let eng = self.engine.clone();
-        self.runtime.spawn(async move {
-            eng.set_color_scheme(dark).await;
-        });
+        if self.native_mode {
+            cef_runtime::set_app_appearance(dark);
+            for ntv in self.native_tabs.values() {
+                ntv.native_view.set_background(theme.viewport_bg, cx);
+            }
+        } else {
+            let eng = self.engine.clone();
+            self.runtime.spawn(async move {
+                eng.set_color_scheme(dark).await;
+            });
+        }
         cx.notify();
     }
 
@@ -771,6 +1862,17 @@ impl SolarBrowser {
 
     fn run_find_in_page(&mut self, backwards: bool, cx: &mut Context<Self>) {
         let query = self.find_bar.query.clone();
+        if self.native_mode {
+            if let Some(aid) = self.active_tab
+                && self.native_tabs.contains_key(&aid)
+            {
+                let find_next = !query.is_empty() && query == self.last_find_query;
+                self.last_find_query = query.clone();
+                cef_runtime::tab_find(aid, &query, !backwards, find_next);
+            }
+            cx.notify();
+            return;
+        }
         let engine = self.engine.clone();
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
@@ -791,6 +1893,17 @@ impl SolarBrowser {
 
     fn close_find_bar(&mut self, cx: &mut Context<Self>) {
         self.find_bar.close();
+        self.last_find_query.clear();
+        if self.native_mode {
+            if let Some(aid) = self.active_tab
+                && self.native_tabs.contains_key(&aid)
+            {
+                cef_runtime::tab_stop_finding(aid);
+                self.pending_focus_active_native = true;
+            }
+            cx.notify();
+            return;
+        }
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             engine.clear_find_in_page().await;
@@ -865,8 +1978,11 @@ impl SolarBrowser {
         self.sidebar.open = true;
         self.sidebar.launcher_open = false;
         self.sidebar.providers_open = false;
+        self.sidebar.swarm_open = false;
         self.sidebar.settings_open = false;
         self.sidebar.running = true;
+        self.sidebar.active_run_prompt = prompt.clone();
+        self.sidebar.active_run_tools.clear();
         self.thinking_tick = 0;
         self.run_started_at = Some(Instant::now());
         self.sidebar.active_mut().items.push(ThreadItem::User {
@@ -897,11 +2013,11 @@ impl SolarBrowser {
     }
 
     fn launch_workflow(&mut self, workflow: &WorkflowPreset, cx: &mut Context<Self>) {
-        // Respect user-selected external/custom CLI harness (e.g. Claude Code / Antigravity);
+        // Respect user-selected external/custom CLI or swarm harness;
         // only auto-select recommended built-in harness when running built-in harnesses.
         if !matches!(
             self.sidebar.active().config.harness,
-            HarnessKind::ExternalCli(_) | HarnessKind::CustomCli(_)
+            HarnessKind::ExternalCli(_) | HarnessKind::CustomCli(_) | HarnessKind::Swarm(_)
         ) {
             self.sidebar.active_mut().config.harness = workflow.recommended_harness.clone();
         }
@@ -913,6 +2029,7 @@ impl SolarBrowser {
         if self.sidebar.launcher_open {
             self.sidebar.settings_open = false;
             self.sidebar.providers_open = false;
+            self.sidebar.swarm_open = false;
             self.sidebar.refresh_detected_clis();
         }
         cx.notify();
@@ -922,9 +2039,130 @@ impl SolarBrowser {
         self.sidebar.providers_open = !self.sidebar.providers_open;
         if self.sidebar.providers_open {
             self.sidebar.launcher_open = false;
+            self.sidebar.swarm_open = false;
             self.sidebar.settings_open = false;
+            self.sidebar.model_dropdown_open = false;
             self.sidebar.refresh_auth_store();
+            self.discover_models_for_active_target(false, cx);
         }
+        cx.notify();
+    }
+
+    fn toggle_swarm_drawer(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.swarm_open = !self.sidebar.swarm_open;
+        if self.sidebar.swarm_open {
+            self.sidebar.launcher_open = false;
+            self.sidebar.providers_open = false;
+            self.sidebar.settings_open = false;
+            self.sidebar.refresh_detected_clis();
+        }
+        cx.notify();
+    }
+
+    fn rate_assistant_item(
+        &mut self,
+        item_idx: usize,
+        rating: FeedbackRating,
+        reason: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let active_url = self
+            .current_active_tab()
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let (session_id, harness_label, provider_label, model, speed_label, swarm_profile, meter) = {
+            let th = self.sidebar.active();
+            let swarm_prof = match &th.config.harness {
+                HarnessKind::Swarm(cfg) => Some(cfg.name.clone()),
+                _ => None,
+            };
+            (
+                th.config.session_id,
+                th.config.harness.label(),
+                th.config.provider.label().to_owned(),
+                th.config.model.clone(),
+                th.config.speed_profile.label().to_owned(),
+                swarm_prof,
+                th.meter.clone(),
+            )
+        };
+        let Some((prompt, response, tool_trace, elapsed_ms, resolved_reason)) = ({
+            let items = &mut self.sidebar.active_mut().items;
+            match items.get_mut(item_idx) {
+                Some(ThreadItem::Assistant {
+                    text,
+                    prompt,
+                    rating: slot,
+                    feedback_reason,
+                    feedback_tags_open,
+                    tool_trace,
+                    elapsed_ms,
+                    ..
+                }) => {
+                    *slot = Some(rating);
+                    if let Some(ref r) = reason {
+                        *feedback_reason = Some(r.clone());
+                    }
+                    *feedback_tags_open = rating == FeedbackRating::Down && reason.is_none();
+                    Some((
+                        prompt.clone(),
+                        text.clone(),
+                        tool_trace.clone(),
+                        *elapsed_ms,
+                        feedback_reason.clone(),
+                    ))
+                }
+                _ => None,
+            }
+        }) else {
+            return;
+        };
+
+        let rec = FeedbackRecord {
+            id: uuid::Uuid::new_v4(),
+            timestamp: Utc::now(),
+            session_id,
+            turn_index: item_idx,
+            prompt,
+            response,
+            rating,
+            reason: resolved_reason,
+            harness: harness_label,
+            provider: provider_label,
+            model,
+            speed_profile: speed_label,
+            swarm_profile,
+            active_url,
+            tool_trace,
+            elapsed_ms,
+            total_tokens: meter.total_tokens(),
+            steps: meter.steps,
+            estimated_cost_usd: meter.estimated_cost_usd,
+        };
+        if self.sidebar.feedback_store.record(rec).is_some() {
+            let count = self.sidebar.feedback_store.stats().dpo_pair_count;
+            self.sidebar.active_mut().items.push(ThreadItem::Notice {
+                text: format!("Saved DPO preference pair ({count} total)"),
+                is_error: false,
+            });
+            self.chat_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn export_dpo_dataset(&mut self, cx: &mut Context<Self>) {
+        let dest = dirs::download_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("solar-dpo-dataset.jsonl");
+        let note = match self.sidebar.feedback_store.export_dpo_dataset(&dest) {
+            Ok(n) => format!("Exported {n} DPO pair(s) to {}", dest.display()),
+            Err(e) => format!("Failed to export DPO dataset: {e}"),
+        };
+        let is_error = note.starts_with("Failed");
+        self.sidebar.active_mut().items.push(ThreadItem::Notice {
+            text: note,
+            is_error,
+        });
         cx.notify();
     }
 
@@ -936,6 +2174,8 @@ impl SolarBrowser {
     ) {
         self.stop_agent_run(cx);
         self.sidebar.spawn_thread(harness);
+        self.sidebar.model_dropdown_open = false;
+        self.discover_models_for_active_target(false, cx);
         let handle = self.agent_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
         cx.notify();
@@ -986,9 +2226,10 @@ impl SolarBrowser {
                 thread.title = provider.label().to_owned();
             }
         }
-        self.sidebar.discovered_models.clear();
+        self.sidebar.model_dropdown_open = false;
         self.sidebar.providers_open = false;
         self.sidebar.editing_token_provider = None;
+        self.discover_models_for_active_target(false, cx);
         if let Some(window) = window {
             let handle = self.agent_input.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
@@ -1019,9 +2260,10 @@ impl SolarBrowser {
             }
             thread.title = endpoint.name.clone();
         }
-        self.sidebar.discovered_models.clear();
+        self.sidebar.model_dropdown_open = false;
         self.sidebar.providers_open = false;
         self.sidebar.custom_endpoint_form_open = false;
+        self.discover_models_for_active_target(false, cx);
         if let Some(window) = window {
             let handle = self.agent_input.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
@@ -1070,54 +2312,51 @@ impl SolarBrowser {
         cx.notify();
     }
 
-    fn apply_custom_model_id(&mut self, cx: &mut Context<Self>) {
-        let model = self.custom_model_input.read(cx).text().trim().to_owned();
-        if !model.is_empty() {
-            self.sidebar.active_mut().config.model = model.clone();
-            self.custom_model_input.update(cx, |i, cx| i.clear(cx));
-            self.sidebar.oauth_status = Some(format!("Selected model: {model}"));
-            cx.notify();
-        }
-    }
-
-    fn fetch_live_models(&mut self, cx: &mut Context<Self>) {
-        let cfg = self.sidebar.active().config.clone();
-        let (base_url, api_key) = if cfg.provider == ProviderKind::CustomOpenAi
-            && let Some(ep) = &cfg.custom_endpoint
+    fn discover_models_for_active_target(&mut self, force: bool, cx: &mut Context<Self>) {
+        let target = self.sidebar.active_discovery_target();
+        let cache_key = target.cache_key();
+        if !force
+            && matches!(
+                self.sidebar.model_catalogs.get(&cache_key),
+                Some(ModelCatalogState::Loading | ModelCatalogState::Ready(_))
+            )
         {
-            (ep.base_url.clone(), ep.resolve_api_key())
-        } else {
-            let auth = resolve_provider_auth(cfg.provider);
-            let base = auth
-                .as_ref()
-                .and_then(|a| a.api_base_url.clone())
-                .unwrap_or_else(|| cfg.provider.base_url().to_owned());
-            let key = auth.map(|a| a.token);
-            (base, key)
-        };
-        if base_url.is_empty() {
-            self.sidebar.oauth_status = Some("This provider does not expose a /models endpoint.".into());
-            cx.notify();
             return;
         }
-        self.sidebar.oauth_status = Some(format!("Fetching models from {base_url}/models…"));
+        self.sidebar
+            .model_catalogs
+            .insert(cache_key.clone(), ModelCatalogState::Loading);
+        let target_label = target.display_name();
+        if force {
+            self.sidebar.oauth_status = Some(format!("Discovering models for {target_label}…"));
+        }
         let rt = Arc::clone(&self.runtime);
         cx.spawn(async move |this, cx| {
             let res = rt
-                .spawn(async move { fetch_openai_compatible_models(&base_url, api_key.as_deref()).await })
+                .spawn(async move { discover_models_for_target(target).await })
                 .await
                 .unwrap_or_else(|e| Err(e.to_string()));
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(models) => {
                         let count = models.len();
-                        this.sidebar.discovered_models = models.into_iter().take(24).collect();
-                        this.sidebar.oauth_status = Some(format!(
-                            "Loaded {count} model(s) from endpoint."
-                        ));
+                        this.sidebar.reconcile_model_for_target(&cache_key, &models);
+                        this.sidebar
+                            .model_catalogs
+                            .insert(cache_key.clone(), ModelCatalogState::Ready(models));
+                        if force {
+                            this.sidebar.oauth_status = Some(format!(
+                                "Discovered {count} model(s) for {target_label}."
+                            ));
+                        }
                     }
                     Err(err) => {
-                        this.sidebar.oauth_status = Some(err);
+                        this.sidebar
+                            .model_catalogs
+                            .insert(cache_key.clone(), ModelCatalogState::Error(err.clone()));
+                        if force {
+                            this.sidebar.oauth_status = Some(err);
+                        }
                     }
                 }
                 cx.notify();
@@ -1162,6 +2401,7 @@ impl SolarBrowser {
                 thread.config.harness = HarnessKind::Freehand;
                 thread.title = provider.label().to_owned();
             }
+            self.discover_models_for_active_target(true, cx);
         }
         cx.notify();
     }
@@ -1237,6 +2477,7 @@ impl SolarBrowser {
                             ),
                             is_error: false,
                         });
+                        this.discover_models_for_active_target(true, cx);
                         cx.notify();
                     });
                     None
@@ -1299,6 +2540,7 @@ impl SolarBrowser {
                                 ),
                                 is_error: false,
                             });
+                            this.discover_models_for_active_target(true, cx);
                         }
                         Ok(Ok(Err(err))) => {
                             this.sidebar.oauth_status =
@@ -1653,11 +2895,669 @@ impl SolarBrowser {
         cx: &mut Context<Self>,
     ) {
         self.downloads.toggle_panel();
+        if self.downloads.panel_open {
+            self.close_passwords_panel(cx);
+        }
+        cx.notify();
+    }
+
+    fn action_toggle_passwords(
+        &mut self,
+        _: &TogglePasswords,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_passwords_panel(cx);
+    }
+
+    fn action_touch_id_autofill(
+        &mut self,
+        _: &TouchIdAutofill,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.trigger_touch_id_autofill(cx);
+    }
+
+    fn toggle_passwords_panel(&mut self, cx: &mut Context<Self>) {
+        if self.passwords_open {
+            self.close_passwords_panel(cx);
+        } else {
+            self.inline_autofill = None;
+            self.passwords_open = true;
+            self.downloads.panel_open = false;
+            self.find_bar.open = false;
+            self.passwords_touch_id = check_touch_id_availability();
+            self.passwords_managers = detect_available_managers();
+            self.passwords_status = None;
+            cx.notify();
+        }
+    }
+
+    fn close_passwords_panel(&mut self, cx: &mut Context<Self>) {
+        self.passwords_open = false;
+        self.passwords_matches.clear();
+        self.password_secret_input.update(cx, |i, cx| i.clear(cx));
+        cx.notify();
+    }
+
+    fn active_http_host(&self) -> Option<String> {
+        self.current_active_tab()
+            .and_then(|t| extract_host(&t.url))
+    }
+
+    fn maybe_poll_login_form(&self) {
+        let Some(tab) = self.current_active_tab() else {
+            return;
+        };
+        if tab.is_loading || (!tab.url.starts_with("http://") && !tab.url.starts_with("https://")) {
+            return;
+        }
+        if self.login_poll_in_flight.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let engine = self.engine.clone();
+        let tx = self.password_events_tx.clone();
+        let in_flight = Arc::clone(&self.login_poll_in_flight);
+        self.runtime.spawn(async move {
+            let eval_res = engine.evaluate_js(login_detector_poll_js()).await;
+            in_flight.store(false, Ordering::Release);
+            let Ok(val) = eval_res else {
+                return;
+            };
+            for sig in parse_login_signals(&val) {
+                match sig.kind {
+                    LoginSignalKind::FormDetected => {
+                        let url_for_lookup = sig.url.clone();
+                        let saved_accounts = tokio::task::spawn_blocking(move || {
+                            list_saved_accounts_for_url(&url_for_lookup)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let _ = tx.send(PasswordUiEvent::LoginFormDetected {
+                            host: sig.host,
+                            url: sig.url,
+                            has_user_input: sig.has_user_input,
+                            has_pass_input: sig.has_pass_input,
+                            saved_accounts,
+                        });
+                    }
+                    LoginSignalKind::InputFocused => {
+                        let url_for_lookup = sig.url.clone();
+                        let saved_accounts = tokio::task::spawn_blocking(move || {
+                            list_saved_accounts_for_url(&url_for_lookup)
+                        })
+                        .await
+                        .unwrap_or_default();
+                        let _ = tx.send(PasswordUiEvent::LoginInputFocused {
+                            host: sig.host,
+                            url: sig.url,
+                            field_kind: sig.field_kind.unwrap_or(LoginFieldKind::Password),
+                            rect: sig.rect.unwrap_or(InputRect {
+                                x: 24.0,
+                                y: 24.0,
+                                width: 240.0,
+                                height: 34.0,
+                            }),
+                            saved_accounts,
+                        });
+                    }
+                    LoginSignalKind::InputBlurred => {
+                        let _ = tx.send(PasswordUiEvent::LoginInputBlurred);
+                    }
+                    LoginSignalKind::DraftUpdated => {
+                        let _ = tx.send(PasswordUiEvent::DraftUpdated {
+                            host: sig.host,
+                            url: sig.url,
+                            username: sig.username,
+                            password: sig.password,
+                        });
+                    }
+                    LoginSignalKind::CredentialsSubmitted => {
+                        let _ = tx.send(PasswordUiEvent::CredentialsSubmitted {
+                            host: sig.host,
+                            username: sig.username,
+                            password: sig.password,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    fn handle_login_form_detected(
+        &mut self,
+        host: String,
+        url: String,
+        has_user_input: bool,
+        has_pass_input: bool,
+        saved_accounts: Vec<SavedAccountHint>,
+    ) {
+        if self.passwords_open || self.dismissed_autofill_hosts.contains(&host) {
+            return;
+        }
+        // Two-step sign-in convenience: if the user already unlocked via Touch ID within 90s,
+        // automatically fill the password step without prompting Touch ID a second time.
+        if has_pass_input
+            && !has_user_input
+            && let Some((ref cached_host, ref cred, at)) = self.unlocked_autofill_cache
+            && at.elapsed() < Duration::from_secs(120)
+            && host_candidates_for_url(&url)
+                .iter()
+                .any(|c| c == cached_host || c == &cred.host)
+        {
+            let engine = self.engine.clone();
+            let tx = self.password_events_tx.clone();
+            let js = build_autofill_js(&cred.username, &cred.password);
+            let who = if cred.username.is_empty() {
+                "login".to_owned()
+            } else {
+                cred.username.clone()
+            };
+            let mgr = cred.manager.label();
+            let cached_copy = cred.clone();
+            let ch = cached_host.clone();
+            self.runtime.spawn(async move {
+                let eval_res = engine.evaluate_js(&js).await;
+                let (_, filled_pass) = parse_autofill_eval(&eval_res);
+                if filled_pass {
+                    let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                        status: format!("Auto-filled password for {who} from {mgr}."),
+                        is_error: false,
+                        matches: vec![cached_copy],
+                        cache_host: Some(ch),
+                    });
+                }
+            });
+            return;
+        }
+        let Some(first) = saved_accounts.into_iter().next() else {
+            return;
+        };
+        if self.save_login_banner.is_none() {
+            self.autofill_banner = Some(AutofillBannerState {
+                host,
+                account: first,
+                has_user_input,
+                has_pass_input,
+            });
+        }
+    }
+
+    fn trigger_save_banner_to_onepassword(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.save_login_banner.clone() else {
+            return;
+        };
+        if self.passwords_busy {
+            return;
+        }
+        self.passwords_busy = true;
+        let tx = self.password_events_tx.clone();
+        self.runtime.spawn(async move {
+            let host = pending.host.clone();
+            let user = if pending.username.trim().is_empty() {
+                "account".to_owned()
+            } else {
+                pending.username.trim().to_owned()
+            };
+            let pass = pending.password.clone();
+            let h_save = host.clone();
+            let u_save = user.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                save_onepassword_credential(&h_save, &u_save, &pass)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("1Password save failed: {e}")));
+            let (status, is_error) = match res {
+                Ok(()) => (format!("Saved {user} for {host} to 1Password."), false),
+                Err(e) => (e, true),
+            };
+            let _ = tx.send(PasswordUiEvent::BannerSaveFinished { status, is_error });
+        });
+        cx.notify();
+    }
+
+    fn trigger_onepassword_autofill(&mut self, url: String, host: String, cx: &mut Context<Self>) {
+        if self.passwords_busy {
+            return;
+        }
+        self.passwords_busy = true;
+        self.login_banner_notice = Some((format!("1Password · Touch ID for {host}…"), false, Instant::now()));
+        let engine = self.engine.clone();
+        let tx = self.password_events_tx.clone();
+        self.runtime.spawn(async move {
+            let lookup_url = url.clone();
+            let res = tokio::task::spawn_blocking(move || lookup_onepassword_only_for_url(&lookup_url))
+                .await
+                .unwrap_or_else(|e| Err(format!("1Password lookup failed: {e}")));
+            let matches = match res {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                        status: err,
+                        is_error: true,
+                        matches: Vec::new(),
+                        cache_host: None,
+                    });
+                    return;
+                }
+            };
+            if matches.is_empty() {
+                let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                    status: format!("No login for {host} found in 1Password."),
+                    is_error: false,
+                    matches: Vec::new(),
+                    cache_host: None,
+                });
+                return;
+            }
+            let first = &matches[0];
+            let js = build_autofill_js(&first.username, &first.password);
+            let eval_res = engine.evaluate_js(&js).await;
+            let (filled_user, filled_pass) = parse_autofill_eval(&eval_res);
+            let who = if first.username.is_empty() {
+                "login".to_owned()
+            } else {
+                first.username.clone()
+            };
+            let status = if filled_user || filled_pass {
+                format!("Autofilled {who} from 1Password.")
+            } else {
+                format!("Unlocked {} login(s) from 1Password.", matches.len())
+            };
+            let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                status,
+                is_error: false,
+                matches,
+                cache_host: Some(host),
+            });
+        });
+        cx.notify();
+    }
+
+    fn trigger_otp_autofill(&mut self, url: String, host: String, cx: &mut Context<Self>) {
+        if let Some((cached_host, code, at)) = self.cached_otp.clone()
+            && at.elapsed() < Duration::from_secs(120)
+            && host_candidates_for_url(&url)
+                .iter()
+                .any(|c| c == &cached_host)
+        {
+            let engine = self.engine.clone();
+            let tx = self.password_events_tx.clone();
+            self.inline_autofill = None;
+            self.runtime.spawn(async move {
+                let _ = engine.evaluate_js(&build_fill_otp_js(&code)).await;
+                let _ = tx.send(PasswordUiEvent::BannerSaveFinished {
+                    status: "Filled 2FA code from 1Password.".to_owned(),
+                    is_error: false,
+                });
+            });
+            cx.notify();
+            return;
+        }
+        if self.passwords_busy {
+            return;
+        }
+        self.passwords_busy = true;
+        let engine = self.engine.clone();
+        let tx = self.password_events_tx.clone();
+        self.runtime.spawn(async move {
+            let lookup_url = url.clone();
+            let res = tokio::task::spawn_blocking(move || lookup_onepassword_only_for_url(&lookup_url))
+                .await
+                .unwrap_or_else(|e| Err(format!("1Password OTP lookup failed: {e}")));
+            if let Ok(matches) = res
+                && let Some(otp) = matches.iter().find_map(|c| c.otp.clone())
+            {
+                let _ = engine.evaluate_js(&build_fill_otp_js(&otp)).await;
+                let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                    status: format!("Filled 2FA code for {host} from 1Password."),
+                    is_error: false,
+                    matches,
+                    cache_host: Some(host),
+                });
+            } else {
+                let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                    status: format!("No 2FA code found for {host} in 1Password."),
+                    is_error: true,
+                    matches: Vec::new(),
+                    cache_host: None,
+                });
+            }
+        });
+        cx.notify();
+    }
+
+    fn trigger_suggest_strong_password(&mut self, host: String, cx: &mut Context<Self>) {
+        let generated = generate_strong_password();
+        let username = self
+            .active_login_draft
+            .as_ref()
+            .map(|(_, d)| d.username.clone())
+            .unwrap_or_default();
+        self.inline_autofill = None;
+        self.save_login_banner = Some(PendingSaveLogin {
+            host,
+            username,
+            password: generated.clone(),
+        });
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move {
+            let _ = engine
+                .evaluate_js(&build_fill_generated_password_js(&generated))
+                .await;
+        });
+        cx.notify();
+    }
+
+    fn trigger_save_banner_login(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.save_login_banner.clone() else {
+            return;
+        };
+        if self.passwords_busy {
+            return;
+        }
+        self.passwords_busy = true;
+        let tx = self.password_events_tx.clone();
+        self.runtime.spawn(async move {
+            let host = pending.host.clone();
+            let user = if pending.username.trim().is_empty() {
+                "account".to_owned()
+            } else {
+                pending.username.trim().to_owned()
+            };
+            let pass = pending.password.clone();
+            let h_save = host.clone();
+            let u_save = user.clone();
+            let res =
+                tokio::task::spawn_blocking(move || save_keychain_credential(&h_save, &u_save, &pass))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("Save task failed: {e}")));
+            let (status, is_error) = match res {
+                Ok(()) => (
+                    format!("Saved {user} for {host} to macOS Keychain."),
+                    false,
+                ),
+                Err(e) => (e, true),
+            };
+            let _ = tx.send(PasswordUiEvent::BannerSaveFinished { status, is_error });
+        });
+        cx.notify();
+    }
+
+    fn trigger_touch_id_autofill(&mut self, cx: &mut Context<Self>) {
+        if self.passwords_busy {
+            return;
+        }
+        let Some(active_tab) = self.current_active_tab().cloned() else {
+            return;
+        };
+        let Some(host) = extract_host(&active_tab.url) else {
+            self.passwords_status = Some((
+                "Navigate to an http/https site to autofill saved logins.".to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        let active_url = active_tab.url;
+        // Fast path: if Touch ID already unlocked this site within 120s, fill instantaneously (<5ms).
+        if let Some((cached_host, cached_cred, at)) = self.unlocked_autofill_cache.clone()
+            && at.elapsed() < Duration::from_secs(120)
+            && host_candidates_for_url(&active_url)
+                .iter()
+                .any(|c| c == &cached_host || c == &cached_cred.host)
+        {
+            self.passwords_busy = true;
+            let engine = self.engine.clone();
+            let tx = self.password_events_tx.clone();
+            let js = build_autofill_js(&cached_cred.username, &cached_cred.password);
+            let who = if cached_cred.username.is_empty() {
+                "login".to_owned()
+            } else {
+                cached_cred.username.clone()
+            };
+            self.runtime.spawn(async move {
+                let eval_res = engine.evaluate_js(&js).await;
+                let (filled_user, filled_pass) = parse_autofill_eval(&eval_res);
+                let (status, is_error) = if filled_user || filled_pass {
+                    (
+                        format!("Instant-filled {who} (Touch ID session active)."),
+                        false,
+                    )
+                } else {
+                    ("No login inputs visible on page.".to_owned(), true)
+                };
+                let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                    status,
+                    is_error,
+                    matches: vec![cached_cred],
+                    cache_host: Some(cached_host),
+                });
+            });
+            cx.notify();
+            return;
+        }
+        self.passwords_busy = true;
+        self.passwords_status = Some((format!("Waiting for Touch ID to unlock {host}…"), false));
+        if !self.passwords_open {
+            self.login_banner_notice = Some((format!("Touch ID for {host}…"), false, Instant::now()));
+        }
+        let engine = self.engine.clone();
+        let tx = self.password_events_tx.clone();
+        self.runtime.spawn(async move {
+            let reason = format!("Unlock and autofill passwords for {host}");
+            let lookup_url = active_url.clone();
+            let unlocked = tokio::task::spawn_blocking(move || {
+                unlock_and_lookup_credentials_for_url(&lookup_url, &reason)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Touch ID task failed: {e}")));
+            let matches = match unlocked {
+                Ok(m) => m,
+                Err(err) => {
+                    let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                        status: err,
+                        is_error: true,
+                        matches: Vec::new(),
+                        cache_host: None,
+                    });
+                    return;
+                }
+            };
+            if matches.is_empty() {
+                let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                    status: format!(
+                        "No saved login for {host} in Keychain/CLI vaults. Save one below or open Apple Passwords."
+                    ),
+                    is_error: false,
+                    matches: Vec::new(),
+                    cache_host: None,
+                });
+                return;
+            }
+            let first = &matches[0];
+            let js = build_autofill_js(&first.username, &first.password);
+            let eval_res = engine.evaluate_js(&js).await;
+            let (filled_user, filled_pass) = parse_autofill_eval(&eval_res);
+            let who = if first.username.is_empty() {
+                "login".to_owned()
+            } else {
+                first.username.clone()
+            };
+            let status = if filled_user || filled_pass {
+                format!(
+                    "Autofilled {who} from {} via Touch ID.",
+                    first.manager.label()
+                )
+            } else if let Err(e) = eval_res {
+                format!(
+                    "Unlocked {} match(es), but could not reach page inputs ({e}).",
+                    matches.len()
+                )
+            } else {
+                format!(
+                    "No login inputs visible on page — unlocked {} match(es).",
+                    matches.len()
+                )
+            };
+            let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                status,
+                is_error: false,
+                matches,
+                cache_host: Some(host),
+            });
+        });
+        cx.notify();
+    }
+
+    fn fill_unlocked_credential(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let Some(cred) = self.passwords_matches.get(idx).cloned() else {
+            return;
+        };
+        let engine = self.engine.clone();
+        let tx = self.password_events_tx.clone();
+        let existing_matches = self.passwords_matches.clone();
+        self.passwords_busy = true;
+        self.runtime.spawn(async move {
+            let js = build_autofill_js(&cred.username, &cred.password);
+            let eval_res = engine.evaluate_js(&js).await;
+            let (filled_user, filled_pass) = parse_autofill_eval(&eval_res);
+            let who = if cred.username.is_empty() {
+                "login".to_owned()
+            } else {
+                cred.username.clone()
+            };
+            let (status, is_error) = if filled_user || filled_pass {
+                (
+                    format!("Filled {who} from {}.", cred.manager.label()),
+                    false,
+                )
+            } else if let Err(e) = eval_res {
+                (format!("Could not autofill page inputs: {e}"), true)
+            } else {
+                ("No visible login inputs found on the active page.".to_owned(), true)
+            };
+            let _ = tx.send(PasswordUiEvent::AutofillFinished {
+                status,
+                is_error,
+                matches: existing_matches,
+                cache_host: Some(cred.host),
+            });
+        });
+        cx.notify();
+    }
+
+    fn trigger_save_keychain_credential(&mut self, cx: &mut Context<Self>) {
+        if self.passwords_busy {
+            return;
+        }
+        let Some(host) = self.active_http_host() else {
+            self.passwords_status = Some((
+                "Open an http/https site first to save a login.".to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        let username = self.password_user_input.read(cx).text().trim().to_owned();
+        let password = self.password_secret_input.read(cx).text();
+        if username.is_empty() || password.is_empty() {
+            self.passwords_status = Some((
+                "Enter both a username/email and password to save.".to_owned(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        self.passwords_busy = true;
+        self.passwords_status = Some((format!("Confirm with Touch ID to save login for {host}…"), false));
+        let tx = self.password_events_tx.clone();
+        self.runtime.spawn(async move {
+            let reason = format!("Save login for {host} to macOS Keychain");
+            let auth_res = tokio::task::spawn_blocking(move || authenticate_touch_id(&reason))
+                .await
+                .unwrap_or_else(|e| Err(format!("Touch ID task failed: {e}")));
+            if let Err(err) = auth_res {
+                let _ = tx.send(PasswordUiEvent::SaveFinished {
+                    status: err,
+                    is_error: true,
+                });
+                return;
+            }
+            let h = host.clone();
+            let u = username.clone();
+            let save_res = tokio::task::spawn_blocking(move || {
+                save_keychain_credential(&h, &u, &password)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("Save task failed: {e}")));
+            let (status, is_error) = match save_res {
+                Ok(()) => (
+                    format!("Saved {username} for {host} to macOS Keychain."),
+                    false,
+                ),
+                Err(e) => (e, true),
+            };
+            let _ = tx.send(PasswordUiEvent::SaveFinished { status, is_error });
+        });
         cx.notify();
     }
 
     fn action_reload(&mut self, _: &ReloadTab, _window: &mut Window, _cx: &mut Context<Self>) {
         self.reload();
+    }
+
+    fn action_hard_reload(
+        &mut self,
+        _: &HardReloadTab,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.native_mode
+            && let Some(aid) = self.active_tab
+            && self.native_tabs.contains_key(&aid)
+        {
+            cef_runtime::tab_reload_ignore_cache(aid);
+        } else {
+            self.reload();
+        }
+    }
+
+    fn action_print(&mut self, _: &PrintPage, _window: &mut Window, _cx: &mut Context<Self>) {
+        if self.native_mode
+            && let Some(aid) = self.active_tab
+            && self.native_tabs.contains_key(&aid)
+        {
+            cef_runtime::tab_print(aid);
+        }
+    }
+
+    fn action_zoom_in(&mut self, _: &ZoomIn, _window: &mut Window, _cx: &mut Context<Self>) {
+        if self.native_mode
+            && let Some(aid) = self.active_tab
+            && self.native_tabs.contains_key(&aid)
+        {
+            cef_runtime::tab_zoom_delta(aid, 0.5);
+        }
+    }
+
+    fn action_zoom_out(&mut self, _: &ZoomOut, _window: &mut Window, _cx: &mut Context<Self>) {
+        if self.native_mode
+            && let Some(aid) = self.active_tab
+            && self.native_tabs.contains_key(&aid)
+        {
+            cef_runtime::tab_zoom_delta(aid, -0.5);
+        }
+    }
+
+    fn action_zoom_reset(&mut self, _: &ZoomReset, _window: &mut Window, _cx: &mut Context<Self>) {
+        if self.native_mode
+            && let Some(aid) = self.active_tab
+            && self.native_tabs.contains_key(&aid)
+        {
+            cef_runtime::tab_zoom_reset(aid);
+        }
     }
 
     fn action_back(&mut self, _: &NavigateBack, _window: &mut Window, _cx: &mut Context<Self>) {
@@ -1692,6 +3592,20 @@ impl SolarBrowser {
         self.toggle_theme(cx);
     }
 
+    fn action_toggle_devtools(
+        &mut self,
+        _: &ToggleDevTools,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.native_mode
+            && let Some(aid) = self.active_tab
+            && self.native_tabs.contains_key(&aid)
+        {
+            cef_runtime::tab_show_dev_tools(aid);
+        }
+    }
+
     fn action_quit(&mut self, _: &QuitApp, _window: &mut Window, cx: &mut Context<Self>) {
         cx.quit();
     }
@@ -1702,7 +3616,10 @@ impl SolarBrowser {
         let active_tab = self.active_tab;
         let bg_count = tabs
             .iter()
-            .filter(|t| Some(t.id) != active_tab && t.target_id.is_some())
+            .filter(|t| {
+                Some(t.id) != active_tab
+                    && (t.target_id.is_some() || self.native_tabs.contains_key(&t.id))
+            })
             .count();
 
         div()
@@ -1843,6 +3760,19 @@ impl SolarBrowser {
                                 }),
                             ))
                             .child(icon_btn_tinted(
+                                "passwords-btn",
+                                ICON_KEY,
+                                if self.passwords_open {
+                                    theme.accent
+                                } else {
+                                    theme.control_tint()
+                                },
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_passwords_panel(cx);
+                                }),
+                            ))
+                            .child(icon_btn_tinted(
                                 "downloads-btn",
                                 ICON_DOWNLOAD,
                                 if self.downloads.active_count() > 0 || self.downloads.panel_open {
@@ -1853,7 +3783,11 @@ impl SolarBrowser {
                                 theme,
                                 cx.listener(|this, _, _, cx| {
                                     this.downloads.toggle_panel();
-                                    cx.notify();
+                                    if this.downloads.panel_open {
+                                        this.close_passwords_panel(cx);
+                                    } else {
+                                        cx.notify();
+                                    }
                                 }),
                             ))
                             .child(icon_btn(
@@ -1914,18 +3848,49 @@ impl SolarBrowser {
                     .bg(theme.input_bg)
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .child(nav_btn(
-                        "nav-back",
-                        ICON_BACK,
-                        theme,
-                        cx.listener(|this, _, _, _| this.go_back()),
-                    ))
-                    .child(nav_btn(
-                        "nav-fwd",
-                        ICON_FORWARD,
-                        theme,
-                        cx.listener(|this, _, _, _| this.go_forward()),
-                    ))
+                    .child({
+                        let (can_back, _) = if self.native_mode {
+                            self.active_tab
+                                .and_then(|aid| self.tab_nav_caps.get(&aid).copied())
+                                .unwrap_or((false, false))
+                        } else {
+                            (true, true)
+                        };
+                        icon_btn_tinted(
+                            "nav-back",
+                            ICON_BACK,
+                            if can_back {
+                                theme.control_tint()
+                            } else {
+                                theme.text_muted
+                            },
+                            theme,
+                            cx.listener(|this, _, _, _| this.go_back()),
+                        )
+                        .into_any_element()
+                    })
+                    .child({
+                        let can_fwd = if self.native_mode {
+                            self.active_tab
+                                .and_then(|aid| self.tab_nav_caps.get(&aid).copied())
+                                .map(|(_, f)| f)
+                                .unwrap_or(false)
+                        } else {
+                            true
+                        };
+                        icon_btn_tinted(
+                            "nav-fwd",
+                            ICON_FORWARD,
+                            if can_fwd {
+                                theme.control_tint()
+                            } else {
+                                theme.text_muted
+                            },
+                            theme,
+                            cx.listener(|this, _, _, _| this.go_forward()),
+                        )
+                        .into_any_element()
+                    })
                     .child(nav_btn(
                         "nav-reload",
                         ICON_RELOAD,
@@ -1982,6 +3947,23 @@ impl SolarBrowser {
                                 .into_any_element()
                             })
                             .child(div().flex_1().child(self.omnibox.clone()))
+                            .when(!on_start && !self.active_saved_accounts.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .id("omnibox-touch-id-btn")
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(22.0))
+                                        .rounded(theme.radius_pill())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_touch_id_autofill(cx);
+                                        }))
+                                        .child(icon_element(ICON_KEY, theme.accent, 12.5)),
+                                )
+                            })
                             .when(!on_start, |el| {
                                 el.child(
                                     div()
@@ -2108,6 +4090,7 @@ impl SolarBrowser {
         let status = self.find_bar.status_label();
         div()
             .id("find-bar-overlay")
+            .occlude()
             .absolute()
             .top(px(14.0))
             .right(px(16.0))
@@ -2157,6 +4140,1250 @@ impl SolarBrowser {
             ))
     }
 
+    fn render_passwords_popover(
+        &self,
+        theme: SolarTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let host = self.active_http_host();
+        let touch_id = self.passwords_touch_id;
+        let busy = self.passwords_busy;
+        let status = self.passwords_status.clone();
+        let matches = self.passwords_matches.clone();
+        let managers = self.passwords_managers.clone();
+
+        div()
+            .id("passwords-popover")
+            .occlude()
+            .absolute()
+            .top(px(14.0))
+            .right(px(16.0))
+            .flex()
+            .flex_col()
+            .w(px(360.0))
+            .max_h(px(600.0))
+            .overflow_y_scroll()
+            .rounded(theme.radius_xl())
+            .bg(theme.overlay_glass)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow(theme.glass_popover_shadow())
+            // Header
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(icon_element(ICON_KEY, theme.accent, 14.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Passwords & Touch ID"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(theme.radius_pill())
+                                    .bg(theme.input_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .child(div().size(px(5.0)).rounded_full().bg(
+                                        if touch_id.biometrics {
+                                            theme.success
+                                        } else if touch_id.device_owner {
+                                            theme.accent
+                                        } else {
+                                            theme.danger
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(touch_id.label()),
+                                    ),
+                            )
+                            .child(icon_btn(
+                                "close-passwords-btn",
+                                ICON_CLOSE,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.close_passwords_panel(cx);
+                                }),
+                            )),
+                    ),
+            )
+            // Body
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p(px(12.0))
+                    .gap(px(10.0))
+                    // Active site + Touch ID autofill CTA
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .p(px(10.0))
+                            .rounded(theme.radius_md())
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child("Active Site"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(theme.text_primary)
+                                            .child(
+                                                host.clone()
+                                                    .unwrap_or_else(|| "Internal page".to_owned()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("touch-id-autofill-btn")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(6.0))
+                                    .h(px(30.0))
+                                    .rounded(theme.radius_pill())
+                                    .cursor_pointer()
+                                    .bg(if busy {
+                                        theme.input_bg
+                                    } else {
+                                        theme.accent
+                                    })
+                                    .text_size(px(11.5))
+                                    .text_color(if busy {
+                                        theme.text_muted
+                                    } else {
+                                        theme.accent_ink
+                                    })
+                                    .hover(|s| {
+                                        if busy {
+                                            s
+                                        } else {
+                                            s.opacity(0.92)
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_touch_id_autofill(cx);
+                                    }))
+                                    .child(icon_element(
+                                        ICON_LOCK,
+                                        if busy {
+                                            theme.text_muted
+                                        } else {
+                                            theme.accent_ink
+                                        },
+                                        12.0,
+                                    ))
+                                    .child(if busy {
+                                        "Authenticating…"
+                                    } else {
+                                        "Unlock & Autofill with Touch ID (⌘\\)"
+                                    }),
+                            ),
+                    )
+                    // Efficiency controls: auto-prompt toggle & warm Touch ID session lock
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(theme.radius_md())
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_primary)
+                                            .child("Auto-prompt Touch ID on login fields"),
+                                    )
+                                    .when(
+                                        self.unlocked_autofill_cache
+                                            .as_ref()
+                                            .is_some_and(|(_, _, at)| {
+                                                at.elapsed() < Duration::from_secs(120)
+                                            }),
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme.success)
+                                                    .child("Touch ID session active (instant fill)"),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .when(
+                                        self.unlocked_autofill_cache
+                                            .as_ref()
+                                            .is_some_and(|(_, _, at)| {
+                                                at.elapsed() < Duration::from_secs(120)
+                                            }),
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .id("lock-touch-id-session-btn")
+                                                    .px(px(7.0))
+                                                    .py(px(2.5))
+                                                    .rounded(theme.radius_pill())
+                                                    .bg(theme.input_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .cursor_pointer()
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme.text_secondary)
+                                                    .hover(|s| s.bg(theme.hover_bg))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.unlocked_autofill_cache = None;
+                                                        this.passwords_matches.clear();
+                                                        this.passwords_status = Some((
+                                                            "Touch ID session locked.".to_owned(),
+                                                            false,
+                                                        ));
+                                                        cx.notify();
+                                                    }))
+                                                    .child("Lock"),
+                                            )
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .id("toggle-touch-id-auto-btn")
+                                            .px(px(8.0))
+                                            .py(px(2.5))
+                                            .rounded(theme.radius_pill())
+                                            .bg(if self.touch_id_auto_prompt {
+                                                theme.accent_soft
+                                            } else {
+                                                theme.input_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if self.touch_id_auto_prompt {
+                                                theme.accent
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .cursor_pointer()
+                                            .text_size(px(9.5))
+                                            .text_color(if self.touch_id_auto_prompt {
+                                                theme.accent_text
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.touch_id_auto_prompt =
+                                                    !this.touch_id_auto_prompt;
+                                                cx.notify();
+                                            }))
+                                            .child(if self.touch_id_auto_prompt {
+                                                "On"
+                                            } else {
+                                                "Off"
+                                            }),
+                                    ),
+                            ),
+                    )
+                    // Status feedback banner
+                    .when_some(status, |el, (msg, is_error)| {
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(theme.radius_md())
+                                .bg(if is_error {
+                                    theme.danger_soft
+                                } else {
+                                    theme.input_bg
+                                })
+                                .border_1()
+                                .border_color(if is_error {
+                                    theme.danger
+                                } else {
+                                    theme.border_subtle
+                                })
+                                .text_size(px(11.0))
+                                .text_color(if is_error {
+                                    theme.danger
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .child(msg),
+                        )
+                    })
+                    // Unlocked matches list
+                    .when(!matches.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_muted)
+                                        .child("Unlocked Matches (click to fill)"),
+                                )
+                                .children(matches.into_iter().enumerate().map(|(idx, cred)| {
+                                    let uname = if cred.username.is_empty() {
+                                        "(no username)".to_owned()
+                                    } else {
+                                        cred.username
+                                    };
+                                    div()
+                                        .id(("pw-match-row", idx))
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(9.0))
+                                        .py(px(6.0))
+                                        .rounded(theme.radius_sm())
+                                        .bg(theme.input_bg)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(theme.hover_bg).border_color(theme.accent)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.fill_unlocked_credential(idx, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.text_primary)
+                                                        .child(uname),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.text_muted)
+                                                        .child(format!(
+                                                            "{} · {}",
+                                                            cred.host,
+                                                            cred.manager.label()
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.accent)
+                                                .child("Fill"),
+                                        )
+                                })),
+                        )
+                    })
+                    // Save Login to Keychain form
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .p(px(10.0))
+                            .rounded(theme.radius_md())
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Save Login to macOS Keychain"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.input_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .child(self.password_user_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.input_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .child(self.password_secret_input.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("save-keychain-btn")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_center()
+                                    .h(px(26.0))
+                                    .rounded(theme.radius_pill())
+                                    .bg(theme.input_bg)
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .hover(|s| s.bg(theme.hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.trigger_save_keychain_credential(cx);
+                                    }))
+                                    .child("Save with Touch ID"),
+                            ),
+                    )
+                    // Connected Managers
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Connected Password Managers"),
+                            )
+                            .children(
+                                managers
+                                    .into_iter()
+                                    .filter(|m| {
+                                        m.available
+                                            || m.kind == PasswordManagerKind::OnePasswordCli
+                                    })
+                                    .enumerate()
+                                    .map(|(idx, mgr)| {
+                                        let is_1p = mgr.kind == PasswordManagerKind::OnePasswordCli;
+                                        let op_app_installed = is_onepassword_app_installed();
+                                        let dot_color = if mgr.available {
+                                            theme.success
+                                        } else {
+                                            theme.text_muted
+                                        };
+                                        div()
+                                            .id(("pw-mgr-row", idx))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .px(px(9.0))
+                                            .py(px(6.0))
+                                            .rounded(theme.radius_sm())
+                                            .bg(theme.card_bg)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .child(
+                                                                div()
+                                                                    .size(px(5.0))
+                                                                    .rounded_full()
+                                                                    .bg(dot_color),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(theme.text_primary)
+                                                                    .child(mgr.kind.label()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(9.5))
+                                                            .text_color(theme.text_muted)
+                                                            .child(mgr.detail),
+                                                    ),
+                                            )
+                                            .when(is_1p, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("open-onepassword-btn")
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded(theme.radius_pill())
+                                                        .bg(theme.input_bg)
+                                                        .border_1()
+                                                        .border_color(theme.border_strong)
+                                                        .cursor_pointer()
+                                                        .text_size(px(10.0))
+                                                        .text_color(theme.text_primary)
+                                                        .hover(|s| s.bg(theme.hover_bg))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if op_app_installed {
+                                                                    match open_onepassword_app() {
+                                                                        Ok(()) => {
+                                                                            this.passwords_status =
+                                                                                Some((
+                                                                                    "Opened 1Password."
+                                                                                        .to_owned(),
+                                                                                    false,
+                                                                                ));
+                                                                        }
+                                                                        Err(e) => {
+                                                                            this.passwords_status =
+                                                                                Some((e, true));
+                                                                        }
+                                                                    }
+                                                                } else {
+                                                                    this.open_new_tab(
+                                                                        "https://1password.com/downloads/mac",
+                                                                        cx,
+                                                                    );
+                                                                    this.close_passwords_panel(cx);
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(if op_app_installed {
+                                                            "Open"
+                                                        } else {
+                                                            "Get"
+                                                        }),
+                                                )
+                                            })
+                                    }),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_inline_autofill_menu(
+        &self,
+        theme: SolarTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let state = self.inline_autofill.clone()?;
+        let (vp_w, vp_h) = self
+            .viewport_bounds
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|b| {
+                let w: f32 = b.size.width.into();
+                let h: f32 = b.size.height.into();
+                (w.max(360.0), h.max(240.0))
+            })
+            .unwrap_or((1000.0, 760.0));
+        let menu_w = 276.0_f32;
+        let left = state.rect.x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
+        let below = state.rect.y + state.rect.height + 6.0;
+        let top = if below + 150.0 > vp_h {
+            (state.rect.y - 116.0).max(8.0)
+        } else {
+            below.max(8.0)
+        };
+
+        let op_cli = is_onepassword_cli_installed();
+        let op_app = is_onepassword_app_installed();
+        let warm_touch_id = self
+            .unlocked_autofill_cache
+            .as_ref()
+            .is_some_and(|(ch, cred, at)| {
+                at.elapsed() < Duration::from_secs(120)
+                    && (ch == &state.host || cred.host == state.host)
+            });
+        let has_cached_otp = self
+            .cached_otp
+            .as_ref()
+            .is_some_and(|(ch, _, at)| {
+                at.elapsed() < Duration::from_secs(120)
+                    && host_candidates_for_url(&state.url)
+                        .iter()
+                        .any(|c| c == ch)
+            });
+        let show_suggest_password = state.field_kind == LoginFieldKind::NewPassword
+            || (state.field_kind == LoginFieldKind::Password && state.saved_accounts.is_empty());
+        let url_op = state.url.clone();
+        let host_op = state.host.clone();
+        let url_otp = state.url.clone();
+        let host_otp = state.host.clone();
+        let host_gen = state.host.clone();
+
+        Some(
+            div()
+                .id("inline-autofill-menu")
+                .occlude()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(menu_w))
+                .p(px(5.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .rounded(theme.radius_lg())
+                .bg(gpui::Hsla {
+                    a: 1.0,
+                    ..theme.overlay_glass
+                })
+                .border_1()
+                .border_color(theme.border_strong)
+                .shadow(theme.glass_popover_shadow())
+                .children(state.saved_accounts.iter().take(3).enumerate().map(
+                    |(idx, acct)| {
+                        let user_lbl = if acct.username.trim().is_empty() {
+                            state.host.clone()
+                        } else {
+                            acct.username.clone()
+                        };
+                        div()
+                            .id(("inline-af-acct", idx))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_touch_id_autofill(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .min_w_0()
+                                    .gap(px(7.0))
+                                    .child(icon_element(ICON_KEY, theme.accent, 12.5))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_primary)
+                                                    .truncate()
+                                                    .child(user_lbl),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(acct.manager.label()),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(9.5))
+                                    .text_color(if warm_touch_id {
+                                        theme.success
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .child(if warm_touch_id { "Instant" } else { "Touch ID" }),
+                            )
+                    },
+                ))
+                .when(
+                    state.field_kind == LoginFieldKind::Otp && (has_cached_otp || op_cli),
+                    |el| {
+                        el.child(
+                            div()
+                                .id("inline-af-otp")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .px(px(9.0))
+                                .py(px(7.0))
+                                .rounded(theme.radius_sm())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.trigger_otp_autofill(
+                                        url_otp.clone(),
+                                        host_otp.clone(),
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(icon_element(ICON_LOCK, theme.accent, 12.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_primary)
+                                                .child("Fill 2FA Code · 1Password"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(theme.text_muted)
+                                        .child("Touch ID"),
+                                ),
+                        )
+                    },
+                )
+                .when(op_cli && state.field_kind != LoginFieldKind::Otp, |el| {
+                    el.child(
+                        div()
+                            .id("inline-af-1p-fill")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.trigger_onepassword_autofill(
+                                    url_op.clone(),
+                                    host_op.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(icon_element(ICON_KEY, theme.accent, 12.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_primary)
+                                            .child("Fill with 1Password"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Touch ID"),
+                            ),
+                    )
+                })
+                .when(!op_cli && op_app && state.field_kind != LoginFieldKind::Otp, |el| {
+                    el.child(
+                        div()
+                            .id("inline-af-1p-open")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = open_onepassword_app();
+                                this.inline_autofill = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(icon_element(ICON_KEY, theme.accent, 12.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_primary)
+                                            .child("Open 1Password"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(theme.text_muted)
+                                    .child("App"),
+                            ),
+                    )
+                })
+                .when(
+                    state.saved_accounts.is_empty()
+                        && !op_cli
+                        && state.field_kind != LoginFieldKind::Otp,
+                    |el| {
+                        el.child(
+                            div()
+                                .id("inline-af-touch-id")
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .px(px(9.0))
+                                .py(px(7.0))
+                                .rounded(theme.radius_sm())
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trigger_touch_id_autofill(cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .child(icon_element(ICON_LOCK, theme.accent, 12.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_primary)
+                                                .child("Fill with Touch ID"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(theme.text_muted)
+                                        .child("⌘\\"),
+                                ),
+                        )
+                    },
+                )
+                .when(show_suggest_password, |el| {
+                    el.child(
+                        div()
+                            .id("inline-af-suggest-pw")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.trigger_suggest_strong_password(host_gen.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .child(icon_element(ICON_AGENT, theme.accent, 12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_primary)
+                                            .child("Suggest Strong Password"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .text_color(theme.text_muted)
+                                    .child("19-char"),
+                            ),
+                    )
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_login_banners(
+        &self,
+        theme: SolarTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if let Some(pending) = self.save_login_banner.clone() {
+            let user_display = if pending.username.trim().is_empty() {
+                "Account".to_owned()
+            } else {
+                pending.username.clone()
+            };
+            let busy = self.passwords_busy;
+            let has_1p_cli = is_onepassword_cli_installed();
+            return Some(
+                div()
+                    .id("save-login-banner")
+                    .occlude()
+                    .absolute()
+                    .top(px(14.0))
+                    .right(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .w(px(340.0))
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .rounded(theme.radius_xl())
+                    .bg(gpui::Hsla {
+                    a: 1.0,
+                    ..theme.overlay_glass
+                })
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .shadow(theme.glass_popover_shadow())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon_element(ICON_KEY, theme.accent, 13.5))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(format!("Save login for {}?", pending.host)),
+                                    ),
+                            )
+                            .child(icon_btn(
+                                "dismiss-save-login-btn",
+                                ICON_CLOSE,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.save_login_banner = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_secondary)
+                            .child(format!("{user_display} · ••••••••")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("not-now-save-login-btn")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(theme.radius_pill())
+                                    .bg(theme.input_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .hover(|s| s.bg(theme.hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_login_banner = None;
+                                        cx.notify();
+                                    }))
+                                    .child("Not now"),
+                            )
+                            .when(has_1p_cli, |el| {
+                                el.child(
+                                    div()
+                                        .id("save-keychain-secondary-btn")
+                                        .px(px(10.0))
+                                        .py(px(5.0))
+                                        .rounded(theme.radius_pill())
+                                        .bg(theme.input_bg)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .cursor_pointer()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_save_banner_login(cx);
+                                        }))
+                                        .child("Keychain"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("confirm-save-login-btn")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(theme.radius_pill())
+                                    .bg(if busy { theme.input_bg } else { theme.accent })
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(if busy {
+                                        theme.text_muted
+                                    } else {
+                                        theme.accent_ink
+                                    })
+                                    .hover(|s| if busy { s } else { s.opacity(0.92) })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if has_1p_cli {
+                                            this.trigger_save_banner_to_onepassword(cx);
+                                        } else {
+                                            this.trigger_save_banner_login(cx);
+                                        }
+                                    }))
+                                    .child(if busy {
+                                        "Saving…"
+                                    } else if has_1p_cli {
+                                        "Save to 1Password"
+                                    } else {
+                                        "Save"
+                                    }),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if self.inline_autofill.is_some() {
+            return self.render_inline_autofill_menu(theme, cx);
+        }
+
+        if let Some(af) = self.autofill_banner.clone() {
+            let user_display = if af.account.username.trim().is_empty() {
+                "Saved account".to_owned()
+            } else {
+                af.account.username.clone()
+            };
+            let dismiss_host = af.host.clone();
+            return Some(
+                div()
+                    .id("autofill-login-banner")
+                    .occlude()
+                    .absolute()
+                    .top(px(14.0))
+                    .right(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .w(px(340.0))
+                    .p(px(12.0))
+                    .gap(px(8.0))
+                    .rounded(theme.radius_xl())
+                    .bg(gpui::Hsla {
+                    a: 1.0,
+                    ..theme.overlay_glass
+                })
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .shadow(theme.glass_popover_shadow())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(icon_element(ICON_LOCK, theme.accent, 13.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text_primary)
+                                            .child(format!("Sign in to {}", af.host)),
+                                    ),
+                            )
+                            .child(icon_btn(
+                                "dismiss-autofill-btn",
+                                ICON_CLOSE,
+                                theme,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.dismissed_autofill_hosts.insert(dismiss_host.clone());
+                                    this.autofill_banner = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_secondary)
+                            .child(format!(
+                                "{user_display} · {}",
+                                af.account.manager.label()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("banner-fill-touch-id-btn")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .h(px(28.0))
+                            .rounded(theme.radius_pill())
+                            .bg(theme.accent)
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .text_color(theme.accent_ink)
+                            .hover(|s| s.opacity(0.92))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_touch_id_autofill(cx);
+                            }))
+                            .child(icon_element(ICON_KEY, theme.accent_ink, 11.5))
+                            .child({
+                                let warm = self
+                                    .unlocked_autofill_cache
+                                    .as_ref()
+                                    .is_some_and(|(ch, cred, at)| {
+                                        at.elapsed() < Duration::from_secs(120)
+                                            && (ch == &af.host || cred.host == af.host)
+                                    });
+                                if warm {
+                                    "Instant Fill (Touch ID active)"
+                                } else if af.has_pass_input && !af.has_user_input {
+                                    "Fill password with Touch ID (⌘\\)"
+                                } else {
+                                    "Fill with Touch ID (⌘\\)"
+                                }
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        if let Some((msg, is_error, _)) = self.login_banner_notice.clone() {
+            return Some(
+                div()
+                    .id("login-banner-notice")
+                    .occlude()
+                    .absolute()
+                    .top(px(14.0))
+                    .right(px(16.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(7.0))
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .rounded(theme.radius_pill())
+                    .bg(gpui::Hsla {
+                    a: 1.0,
+                    ..theme.overlay_glass
+                })
+                    .border_1()
+                    .border_color(if is_error {
+                        theme.danger
+                    } else {
+                        theme.border_strong
+                    })
+                    .shadow(theme.glass_popover_shadow())
+                    .child(div().size(px(6.0)).rounded_full().bg(if is_error {
+                        theme.danger
+                    } else {
+                        theme.success
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if is_error {
+                                theme.danger
+                            } else {
+                                theme.text_primary
+                            })
+                            .child(msg),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        None
+    }
+
     fn render_downloads_popover(
         &self,
         theme: SolarTheme,
@@ -2165,6 +5392,7 @@ impl SolarBrowser {
         let items = self.downloads.items().to_vec();
         div()
             .id("downloads-popover")
+            .occlude()
             .absolute()
             .top(px(14.0))
             .right(px(16.0))
@@ -2615,8 +5843,334 @@ impl SolarBrowser {
             )
     }
 
+    fn render_permission_prompt(
+        &self,
+        theme: SolarTheme,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let perm = self.pending_permission.clone()?;
+        let deny_key = (perm.origin.clone(), perm.label.clone());
+        let allow_key = deny_key.clone();
+        Some(
+            div()
+                .id("permission-prompt-banner")
+                .occlude()
+                .absolute()
+                .top(px(14.0))
+                .left(px(16.0))
+                .flex()
+                .flex_col()
+                .w(px(300.0))
+                .p(px(12.0))
+                .gap(px(9.0))
+                .rounded(theme.radius_xl())
+                .bg(gpui::Hsla {
+                    a: 1.0,
+                    ..theme.overlay_glass
+                })
+                .border_1()
+                .border_color(theme.border_strong)
+                .shadow(theme.glass_popover_shadow())
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.text_primary)
+                        .child(format!("{} wants {}", perm.host, perm.label)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("perm-deny-btn")
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .rounded(theme.radius_pill())
+                                .bg(theme.input_bg)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(theme.text_secondary)
+                                .hover(|s| s.bg(theme.hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.permission_decisions.insert(deny_key.clone(), false);
+                                    cef_runtime::respond_permission_prompt(
+                                        perm.id,
+                                        perm.is_media,
+                                        false,
+                                    );
+                                    this.pending_permission = None;
+                                    cx.notify();
+                                }))
+                                .child("Deny"),
+                        )
+                        .child(
+                            div()
+                                .id("perm-allow-btn")
+                                .px(px(12.0))
+                                .py(px(4.5))
+                                .rounded(theme.radius_pill())
+                                .bg(theme.accent)
+                                .cursor_pointer()
+                                .text_size(px(10.5))
+                                .text_color(theme.accent_ink)
+                                .hover(|s| s.opacity(0.92))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.permission_decisions.insert(allow_key.clone(), true);
+                                    cef_runtime::respond_permission_prompt(
+                                        perm.id,
+                                        perm.is_media,
+                                        true,
+                                    );
+                                    this.pending_permission = None;
+                                    cx.notify();
+                                }))
+                                .child("Allow"),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_model_enum_selector(
+        &self,
+        scope_id: &'static str,
+        theme: SolarTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let target = self.sidebar.active_discovery_target();
+        let catalog = self.sidebar.active_model_catalog().clone();
+        let selection = self.sidebar.active_model_selection();
+        let active_id = self.sidebar.active().config.model.clone();
+        let is_open = self.sidebar.model_dropdown_open;
+
+        let (trigger_label, is_loading, error_msg, models) = match catalog {
+            ModelCatalogState::Idle => (
+                "Discover models…".to_owned(),
+                false,
+                None,
+                Vec::new(),
+            ),
+            ModelCatalogState::Loading => (
+                "Discovering models…".to_owned(),
+                true,
+                None,
+                Vec::new(),
+            ),
+            ModelCatalogState::Ready(list) => {
+                let lbl = if list.is_empty() {
+                    "No models discovered".to_owned()
+                } else {
+                    selection.label().to_owned()
+                };
+                (lbl, false, None, list)
+            }
+            ModelCatalogState::Error(err) => (
+                "Discovery unavailable".to_owned(),
+                false,
+                Some(err),
+                Vec::new(),
+            ),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(5.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child(format!("MODEL ({})", target.display_name().to_uppercase())),
+                    )
+                    .child(
+                        div()
+                            .id((scope_id, 1usize))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.discover_models_for_active_target(true, cx);
+                            }))
+                            .child(icon_element(
+                                ICON_RELOAD,
+                                if is_loading {
+                                    theme.accent
+                                } else {
+                                    theme.text_muted
+                                },
+                                11.0,
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .id((scope_id, 2usize))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .px(px(9.0))
+                    .py(px(6.0))
+                    .rounded(theme.radius_sm())
+                    .cursor_pointer()
+                    .bg(theme.surface_bg)
+                    .border_1()
+                    .border_color(if is_open {
+                        theme.accent
+                    } else {
+                        theme.border_subtle
+                    })
+                    .hover(|s| s.border_color(theme.border_strong))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.sidebar.model_dropdown_open = !this.sidebar.model_dropdown_open;
+                        if this.sidebar.model_dropdown_open
+                            && matches!(
+                                this.sidebar.active_model_catalog(),
+                                ModelCatalogState::Idle | ModelCatalogState::Error(_)
+                            )
+                        {
+                            this.discover_models_for_active_target(false, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(if models.is_empty() {
+                                theme.text_muted
+                            } else {
+                                theme.text_primary
+                            })
+                            .truncate()
+                            .child(trigger_label),
+                    )
+                    .child(icon_element(
+                        if is_open {
+                            ICON_CHEVRON_UP
+                        } else {
+                            ICON_CHEVRON_DOWN
+                        },
+                        theme.text_muted,
+                        11.0,
+                    )),
+            )
+            .when_some(error_msg, |el, msg| {
+                el.child(
+                    div()
+                        .text_size(px(9.5))
+                        .text_color(theme.danger)
+                        .child(msg),
+                )
+            })
+            .when(is_open && !models.is_empty(), |el| {
+                el.child(
+                    div()
+                        .id((scope_id, 3usize))
+                        .flex()
+                        .flex_col()
+                        .max_h(px(220.0))
+                        .overflow_y_scroll()
+                        .p(px(3.0))
+                        .gap(px(2.0))
+                        .rounded(theme.radius_sm())
+                        .bg(theme.surface_bg)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .children(models.into_iter().enumerate().map(|(m_idx, model)| {
+                            let selected = model.id == active_id;
+                            let click_model = model.clone();
+                            div()
+                                .id((scope_id, 100usize + m_idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(theme.radius_sm())
+                                .cursor_pointer()
+                                .bg(if selected {
+                                    theme.accent_soft
+                                } else {
+                                    theme.surface_bg
+                                })
+                                .hover(|s| {
+                                    if selected {
+                                        s
+                                    } else {
+                                        s.bg(theme.hover_bg)
+                                    }
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sidebar.select_discovered_model(&click_model);
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .min_w_0()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div().size(px(5.0)).rounded_full().bg(if selected {
+                                                theme.accent
+                                            } else {
+                                                gpui::transparent_black()
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(if selected {
+                                                    theme.accent_text
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .truncate()
+                                                .child(model.label.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(9.0))
+                                        .text_color(theme.text_muted)
+                                        .child(model.source.label()),
+                                )
+                        })),
+                )
+            })
+    }
+
     fn render_viewport(&self, theme: SolarTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let on_start = self.is_on_start_page();
+        let native_mode = self.native_mode;
+        let active_native_view = if native_mode {
+            self.active_tab
+                .and_then(|aid| self.native_tabs.get(&aid))
+                .map(|ntv| ntv.native_view.clone())
+        } else {
+            None
+        };
+        let showing_native = !on_start && active_native_view.is_some();
         let frame = self.current_frame.clone();
         let bounds_observer = ViewportBoundsObserver {
             shared_bounds: Arc::clone(&self.viewport_bounds),
@@ -2634,12 +6188,15 @@ impl SolarBrowser {
             .size_full()
             .rounded(theme.radius_xl())
             .overflow_hidden()
-            .bg(theme.viewport_bg)
-            .border_1()
-            .border_color(theme.border)
-            .shadow(theme.glass_panel_shadow())
+            .when(showing_native, |el| el.p(px(1.0)))
+            .when(!showing_native, |el| {
+                el.bg(theme.viewport_bg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow(theme.glass_panel_shadow())
+            })
             .track_focus(&self.viewport_focus)
-            .when(!on_start, |el| {
+            .when(!on_start && !native_mode, |el| {
                 el.on_mouse_down(MouseButton::Left, cx.listener(Self::on_viewport_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_viewport_mouse_down))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_viewport_mouse_up))
@@ -2648,61 +6205,78 @@ impl SolarBrowser {
                     .on_scroll(cx.listener(Self::on_viewport_scroll))
                     .on_key_down(cx.listener(Self::on_viewport_key_down))
             })
-            .child(div().absolute().inset_0().child(bounds_observer))
-            .child(if on_start {
-                self.render_start_page(theme, cx).into_any_element()
-            } else if let Some(render_img) = frame {
-                img(render_img)
-                    .size_full()
-                    .rounded(theme.radius_xl())
-                    .object_fit(gpui::ObjectFit::Fill)
-                    .into_any_element()
-            } else {
+            .child(
+                // Inner content wrapper inside 1px inset so ViewportBoundsObserver measures
+                // exact drawable inner pixels (no 2px border resampling blur on the rendered view).
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
                     .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(10.0))
-                    .child(
+                    .child(div().absolute().inset_0().child(bounds_observer))
+                    .child(if on_start {
+                        self.render_start_page(theme, cx).into_any_element()
+                    } else if let Some(nv) = active_native_view {
+                        nv.into_any_element()
+                    } else if !native_mode && let Some(render_img) = frame {
+                        img(render_img)
+                            .size_full()
+                            .rounded(theme.radius_xl())
+                            .object_fit(gpui::ObjectFit::Fill)
+                            .into_any_element()
+                    } else {
                         div()
-                            .text_size(px(14.0))
-                            .text_color(theme.text_primary)
-                            .child(if self.engine_status.error.is_some() {
-                                "Chromium host disconnected"
-                            } else {
-                                "Loading page…"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_muted)
+                            .flex()
+                            .flex_col()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.0))
                             .child(
-                                self.current_active_tab()
-                                    .map(|t| t.url.clone())
-                                    .unwrap_or_default(),
-                            ),
-                    )
-                    .when(self.engine_status.error.is_some(), |el| {
-                        el.child(
-                            div()
-                                .id("restart-host-vp-btn")
-                                .px(px(14.0))
-                                .py(px(7.0))
-                                .rounded(theme.radius_pill())
-                                .cursor_pointer()
-                                .bg(theme.accent)
-                                .text_size(px(12.0))
-                                .text_color(theme.accent_ink)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.restart_host(cx);
-                                }))
-                                .child("Restart Chromium Host"),
-                        )
-                    })
-                    .into_any_element()
+                                div()
+                                    .text_size(px(14.0))
+                                    .text_color(theme.text_primary)
+                                    .child(if self.engine_status.error.is_some() {
+                                        "Chromium host disconnected"
+                                    } else {
+                                        "Loading page…"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child(
+                                        self.current_active_tab()
+                                            .map(|t| t.url.clone())
+                                            .unwrap_or_default(),
+                                    ),
+                            )
+                            .when(self.engine_status.error.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .id("restart-host-vp-btn")
+                                        .px(px(14.0))
+                                        .py(px(7.0))
+                                        .rounded(theme.radius_pill())
+                                        .cursor_pointer()
+                                        .bg(theme.accent)
+                                        .text_size(px(12.0))
+                                        .text_color(theme.accent_ink)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.restart_host(cx);
+                                        }))
+                                        .child("Restart Chromium Host"),
+                                )
+                            })
+                            .into_any_element()
+                    }),
+            )
+            .when(showing_native, |el| {
+                el.child(render_native_viewport_corner_mask(theme))
             })
             .when(self.find_bar.open, |el| {
                 el.child(self.render_find_bar(theme, cx))
@@ -2710,6 +6284,14 @@ impl SolarBrowser {
             .when(self.downloads.panel_open && !self.find_bar.open, |el| {
                 el.child(self.render_downloads_popover(theme, cx))
             })
+            .when(self.passwords_open && !self.find_bar.open, |el| {
+                el.child(self.render_passwords_popover(theme, cx))
+            })
+            .when(
+                !self.passwords_open && !self.downloads.panel_open && !self.find_bar.open,
+                |el| el.children(self.render_login_banners(theme, cx)),
+            )
+            .children(self.render_permission_prompt(theme, cx))
     }
 
     /// Floating Liquid Glass Agent Inspector: chat-first interface with `+` Agent Launcher,
@@ -2723,7 +6305,8 @@ impl SolarBrowser {
         let settings_open = self.sidebar.settings_open;
         let launcher_open = self.sidebar.launcher_open;
         let providers_open = self.sidebar.providers_open;
-        let any_drawer_open = launcher_open || providers_open || settings_open;
+        let swarm_open = self.sidebar.swarm_open;
+        let any_drawer_open = launcher_open || providers_open || swarm_open || settings_open;
         let custom_form_open = self.sidebar.custom_form_open;
         let workflows = builtin_workflows();
         let meter = &active_thread.meter;
@@ -2735,13 +6318,28 @@ impl SolarBrowser {
         );
 
         let header_subtitle = match &active_harness {
-            HarnessKind::ExternalCli(cli) => format!("{} · CLI", cli.label()),
+            HarnessKind::ExternalCli(cli) => {
+                let model_lbl = match self.sidebar.active_model_selection() {
+                    solar_agent::ModelSelection::Discovered { model, .. } => model.label,
+                    solar_agent::ModelSelection::Unselected => {
+                        active_thread.config.speed_profile.label().to_owned()
+                    }
+                };
+                format!("{} · {model_lbl}", cli.label())
+            }
             HarnessKind::CustomCli(c) => format!("{} · Custom CLI", c.name),
+            HarnessKind::Swarm(cfg) => {
+                format!("{} · {} workers", cfg.name, cfg.enabled_workers().len())
+            }
             HarnessKind::Freehand | HarnessKind::BrowserAgent => {
-                let short_model = active_model
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(&active_model);
+                let short_model = match self.sidebar.active_model_selection() {
+                    solar_agent::ModelSelection::Discovered { model, .. } => model.label,
+                    solar_agent::ModelSelection::Unselected => active_model
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&active_model)
+                        .to_owned(),
+                };
                 let prov_name = active_thread
                     .config
                     .custom_endpoint
@@ -2860,6 +6458,17 @@ impl SolarBrowser {
                                 cx.listener(|this, _, _, cx| this.toggle_agent_launcher(cx)),
                             ))
                             .child(icon_btn_tinted(
+                                "toggle-swarm-btn",
+                                ICON_SWARM,
+                                if swarm_open {
+                                    theme.accent
+                                } else {
+                                    theme.control_tint()
+                                },
+                                theme,
+                                cx.listener(|this, _, _, cx| this.toggle_swarm_drawer(cx)),
+                            ))
+                            .child(icon_btn_tinted(
                                 "toggle-providers-btn",
                                 ICON_KEY,
                                 if providers_open {
@@ -2884,6 +6493,9 @@ impl SolarBrowser {
                                     if this.sidebar.settings_open {
                                         this.sidebar.launcher_open = false;
                                         this.sidebar.providers_open = false;
+                                        this.sidebar.swarm_open = false;
+                                        this.sidebar.model_dropdown_open = false;
+                                        this.discover_models_for_active_target(false, cx);
                                     }
                                     cx.notify();
                                 }),
@@ -3378,36 +6990,18 @@ impl SolarBrowser {
                         ),
                 )
             })
-            // Built-in OAuth & AI Providers Sheet (full-height scrollable + Model Picker)
+            // Full-height Multi-Agent Swarm Config Sheet
+            .when(swarm_open, |el| {
+                el.child(self.render_swarm_config_sheet(theme, cx))
+            })
+            // Built-in OAuth & AI Providers Sheet (full-height scrollable + Discovered-Model Enum)
             .when(providers_open, |el| {
                 let editing = self.sidebar.editing_token_provider;
                 let status_msg = self.sidebar.oauth_status.clone();
                 let pending_url = self.sidebar.oauth_pending_url.clone();
-                let active_models: Vec<String> = {
-                    let mut list: Vec<String> = active_provider
-                        .available_models()
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect();
-                    for m in &self.sidebar.discovered_models {
-                        if !list.contains(m) {
-                            list.push(m.clone());
-                        }
-                    }
-                    if !active_model.is_empty() && !list.contains(&active_model) {
-                        list.insert(0, active_model.clone());
-                    }
-                    list
-                };
                 let custom_endpoints = self.sidebar.custom_endpoints.endpoints().to_vec();
                 let custom_ep_form_open = self.sidebar.custom_endpoint_form_open;
                 let active_custom_ep_id = active_thread.config.custom_endpoint.as_ref().map(|e| e.id);
-                let active_provider_title = active_thread
-                    .config
-                    .custom_endpoint
-                    .as_ref()
-                    .map(|e| e.name.clone())
-                    .unwrap_or_else(|| active_provider.label().to_owned());
                 el.child(
                     div()
                         .id("providers-oauth-drawer")
@@ -3452,135 +7046,17 @@ impl SolarBrowser {
                                         .child("Back to Chat"),
                                 ),
                         )
-                        // Active Provider Model Selector + Live `/models` Discovery + Custom Model Input
+                        // Active Provider Discovered-Model Enum Selector
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
                                 .p(px(10.0))
-                                .gap(px(7.0))
                                 .rounded(theme.radius_md())
                                 .bg(theme.card_bg)
                                 .border_1()
                                 .border_color(theme.border_subtle)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(10.0))
-                                                .text_color(theme.text_muted)
-                                                .child(format!(
-                                                    "MODEL ({})",
-                                                    active_provider_title.to_uppercase()
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("fetch-live-models-btn")
-                                                .px(px(7.0))
-                                                .py(px(2.0))
-                                                .rounded(theme.radius_pill())
-                                                .cursor_pointer()
-                                                .bg(theme.surface_bg)
-                                                .border_1()
-                                                .border_color(theme.border_subtle)
-                                                .text_size(px(9.5))
-                                                .text_color(theme.text_secondary)
-                                                .hover(|s| {
-                                                    s.bg(theme.hover_bg)
-                                                        .text_color(theme.text_primary)
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.fetch_live_models(cx);
-                                                }))
-                                                .child("Fetch /models"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(5.0))
-                                        .children(active_models.into_iter().enumerate().map(
-                                            |(m_idx, model_id)| {
-                                                let selected = active_model == model_id;
-                                                let display = model_id
-                                                    .rsplit('/')
-                                                    .next()
-                                                    .unwrap_or(&model_id)
-                                                    .to_owned();
-                                                let click_id = model_id.clone();
-                                                let mut pill = div()
-                                                    .id(("prov-model-pill", m_idx))
-                                                    .px(px(8.0))
-                                                    .py(px(3.5))
-                                                    .rounded(theme.radius_pill())
-                                                    .cursor_pointer()
-                                                    .text_size(px(10.0))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.sidebar.active_mut().config.model =
-                                                            click_id.clone();
-                                                        cx.notify();
-                                                    }));
-                                                pill = if selected {
-                                                    pill.bg(theme.accent_soft)
-                                                        .border_1()
-                                                        .border_color(theme.accent)
-                                                        .text_color(theme.accent_text)
-                                                } else {
-                                                    pill.bg(theme.surface_bg)
-                                                        .border_1()
-                                                        .border_color(theme.border_subtle)
-                                                        .text_color(theme.text_secondary)
-                                                        .hover(|s| {
-                                                            s.bg(theme.hover_bg)
-                                                                .text_color(theme.text_primary)
-                                                        })
-                                                };
-                                                pill.child(display)
-                                            },
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .px(px(7.0))
-                                                .py(px(4.0))
-                                                .rounded(theme.radius_sm())
-                                                .bg(theme.surface_bg)
-                                                .border_1()
-                                                .border_color(theme.border_subtle)
-                                                .child(self.custom_model_input.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("apply-custom-model-btn")
-                                                .px(px(9.0))
-                                                .py(px(4.0))
-                                                .rounded(theme.radius_pill())
-                                                .cursor_pointer()
-                                                .bg(theme.accent_soft)
-                                                .border_1()
-                                                .border_color(theme.accent)
-                                                .text_size(px(10.0))
-                                                .text_color(theme.accent_text)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.apply_custom_model_id(cx);
-                                                }))
-                                                .child("Set"),
-                                        ),
-                                ),
+                                .child(self.render_model_enum_selector("prov-model-enum", theme, cx)),
                         )
                         // Custom OpenAI-Compatible Endpoints (LM Studio, Groq, Together, vLLM, Fireworks, LiteLLM, etc.)
                         .child(
@@ -4191,10 +7667,13 @@ impl SolarBrowser {
                         })),
                 )
             })
-            // Collapsible Settings Sheet (full-height scrollable with Model Picker)
+            // Collapsible Settings Sheet (full-height scrollable with Discovered-Model Enum)
             .when(settings_open, |el| {
                 let all_harnesses = self.sidebar.all_harnesses();
-                let active_models = active_provider.available_models();
+                let active_speed = active_thread.config.speed_profile;
+                let use_feedback_opt = active_thread.config.use_feedback_optimization;
+                let fb_stats = self.sidebar.feedback_store.stats();
+                let fb_dir = self.sidebar.feedback_store.data_dir().to_path_buf();
                 el.child(
                     div()
                         .id("agent-settings-drawer")
@@ -4239,6 +7718,7 @@ impl SolarBrowser {
                                         .child("Back to Chat"),
                                 ),
                         )
+                        // Speed / Effort Profile for CLI & Swarm runs
                         .child(
                             div()
                                 .flex()
@@ -4248,27 +7728,54 @@ impl SolarBrowser {
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(theme.text_muted)
-                                        .child(format!("Model ({})", active_provider.label())),
+                                        .child("CLI Speed & Effort Profile"),
                                 )
                                 .child(
                                     div()
                                         .flex()
                                         .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(4.0))
-                                        .children(active_models.iter().enumerate().map(
-                                            |(m_idx, &model_id)| {
-                                                let selected = active_model == model_id;
+                                        .gap(px(5.0))
+                                        .children(AgentSpeedProfile::all().iter().enumerate().map(
+                                            |(s_idx, &sp)| {
+                                                let selected = active_speed == sp;
                                                 let mut pill = div()
-                                                    .id(("settings-model-pill", m_idx))
-                                                    .px(px(8.0))
-                                                    .py(px(3.5))
+                                                    .id(("settings-speed-pill", s_idx))
+                                                    .px(px(10.0))
+                                                    .py(px(4.0))
                                                     .rounded(theme.radius_pill())
                                                     .cursor_pointer()
                                                     .text_size(px(10.5))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.sidebar.active_mut().config.model =
-                                                            model_id.to_owned();
+                                                        {
+                                                            let thread = this.sidebar.active_mut();
+                                                            thread.config.speed_profile = sp;
+                                                            if matches!(
+                                                                thread.config.harness,
+                                                                HarnessKind::ExternalCli(
+                                                                    ExternalCliKind::Antigravity
+                                                                )
+                                                            ) {
+                                                                let target_model = sp.agy_model();
+                                                                if let Some(
+                                                                    ModelCatalogState::Ready(list),
+                                                                ) = this
+                                                                    .sidebar
+                                                                    .model_catalogs
+                                                                    .get("cli:agy")
+                                                                    && list
+                                                                        .iter()
+                                                                        .any(|m| {
+                                                                            m.id == target_model
+                                                                        })
+                                                                {
+                                                                    this.sidebar
+                                                                        .active_mut()
+                                                                        .config
+                                                                        .model =
+                                                                        target_model.to_owned();
+                                                                }
+                                                            }
+                                                        }
                                                         cx.notify();
                                                     }));
                                                 pill = if selected {
@@ -4278,16 +7785,174 @@ impl SolarBrowser {
                                                         .text_color(theme.accent_text)
                                                 } else {
                                                     pill.bg(theme.card_bg)
+                                                        .border_1()
+                                                        .border_color(theme.border_subtle)
                                                         .text_color(theme.text_secondary)
                                                         .hover(|s| {
                                                             s.bg(theme.hover_bg)
                                                                 .text_color(theme.text_primary)
                                                         })
                                                 };
-                                                pill.child(model_id)
+                                                pill.child(sp.label())
                                             },
                                         )),
                                 ),
+                        )
+                        // RLHF / DPO Feedback Loop card
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .p(px(10.0))
+                                .gap(px(7.0))
+                                .rounded(theme.radius_md())
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_primary)
+                                                .child("RLHF / DPO Feedback Loop"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_muted)
+                                                .child(format!(
+                                                    "+{} · -{} · {} DPO pairs",
+                                                    fb_stats.up_count,
+                                                    fb_stats.down_count,
+                                                    fb_stats.dpo_pair_count
+                                                )),
+                                        ),
+                                )
+                                .when(!fb_stats.by_harness.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .children(fb_stats.by_harness.iter().take(3).map(
+                                                |h| {
+                                                    div()
+                                                        .flex()
+                                                        .flex_row()
+                                                        .justify_between()
+                                                        .text_size(px(9.5))
+                                                        .text_color(theme.text_muted)
+                                                        .child(h.harness.clone())
+                                                        .child(format!(
+                                                            "+{} / -{} ({:.1}s)",
+                                                            h.up,
+                                                            h.down,
+                                                            h.avg_elapsed_ms as f64 / 1000.0
+                                                        ))
+                                                },
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .id("toggle-feedback-opt-btn")
+                                                .px(px(8.0))
+                                                .py(px(3.5))
+                                                .rounded(theme.radius_pill())
+                                                .cursor_pointer()
+                                                .bg(if use_feedback_opt {
+                                                    theme.success_soft
+                                                } else {
+                                                    theme.surface_bg
+                                                })
+                                                .border_1()
+                                                .border_color(if use_feedback_opt {
+                                                    theme.success
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .text_size(px(10.0))
+                                                .text_color(if use_feedback_opt {
+                                                    theme.success
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    let flag = &mut this
+                                                        .sidebar
+                                                        .active_mut()
+                                                        .config
+                                                        .use_feedback_optimization;
+                                                    *flag = !*flag;
+                                                    cx.notify();
+                                                }))
+                                                .child(if use_feedback_opt {
+                                                    "Adaptive Optimization: On"
+                                                } else {
+                                                    "Adaptive Optimization: Off"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("export-dpo-btn")
+                                                .px(px(8.0))
+                                                .py(px(3.5))
+                                                .rounded(theme.radius_pill())
+                                                .cursor_pointer()
+                                                .bg(theme.accent_soft)
+                                                .border_1()
+                                                .border_color(theme.accent)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.accent_text)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.export_dpo_dataset(cx);
+                                                }))
+                                                .child("Export DPO JSONL"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("open-feedback-dir-btn")
+                                                .px(px(8.0))
+                                                .py(px(3.5))
+                                                .rounded(theme.radius_pill())
+                                                .cursor_pointer()
+                                                .bg(theme.surface_bg)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_secondary)
+                                                .hover(|s| s.bg(theme.hover_bg))
+                                                .on_click(cx.listener(move |_, _, _, _| {
+                                                    let _ = std::fs::create_dir_all(&fb_dir);
+                                                    let _ = std::process::Command::new("open")
+                                                        .arg(&fb_dir)
+                                                        .spawn();
+                                                }))
+                                                .child("Open Folder"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .p(px(10.0))
+                                .rounded(theme.radius_md())
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .child(self.render_model_enum_selector("settings-model-enum", theme, cx)),
                         )
                         .child(
                             div()
@@ -4321,6 +7986,10 @@ impl SolarBrowser {
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.sidebar.active_mut().config.harness =
                                                             harness_click.clone();
+                                                        this.sidebar.model_dropdown_open = false;
+                                                        this.discover_models_for_active_target(
+                                                            false, cx,
+                                                        );
                                                         cx.notify();
                                                     }));
                                                 pill = if selected {
@@ -4512,6 +8181,29 @@ impl SolarBrowser {
                             }))
                             .child(
                                 div()
+                                    .id("quick-swarm-pill")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(theme.radius_pill())
+                                    .cursor_pointer()
+                                    .bg(theme.accent_soft)
+                                    .border_1()
+                                    .border_color(theme.accent)
+                                    .text_size(px(10.5))
+                                    .text_color(theme.accent_text)
+                                    .hover(|s| s.bg(theme.hover_bg))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_swarm_drawer(cx);
+                                    }))
+                                    .child(icon_element(ICON_SWARM, theme.accent, 11.0))
+                                    .child("Swarm"),
+                            )
+                            .child(
+                                div()
                                     .id("quick-connect-providers-pill")
                                     .flex()
                                     .flex_row()
@@ -4589,6 +8281,7 @@ impl SolarBrowser {
                     let speaker_label = match &active_harness {
                         HarnessKind::ExternalCli(cli) => cli.label().to_owned(),
                         HarnessKind::CustomCli(c) => c.name.clone(),
+                        HarnessKind::Swarm(cfg) => format!("Swarm · {}", cfg.name),
                         HarnessKind::Freehand | HarnessKind::BrowserAgent => {
                             format!("{} · {}", active_provider.label(), active_harness.label())
                         }
@@ -4598,6 +8291,10 @@ impl SolarBrowser {
                             active_thread.items.last(),
                             Some(ThreadItem::Assistant { text, .. }) if !text.is_empty()
                         );
+                    let copied_active = self
+                        .copied_badge
+                        .filter(|(_, at)| at.elapsed() < Duration::from_millis(1600))
+                        .map(|(idx, _)| idx);
                     div()
                         .id("agent-timeline")
                         .flex()
@@ -4608,52 +8305,117 @@ impl SolarBrowser {
                         .track_scroll(&self.chat_scroll)
                         .p(px(16.0))
                         .gap(px(12.0))
-                        .children(active_thread.items.iter().map(|item| match item {
-                            // Right-aligned User chat bubble
-                            ThreadItem::User { text, timestamp } => div()
-                                .flex()
-                                .flex_col()
-                                .ml(px(36.0))
-                                .px(px(13.0))
-                                .py(px(9.0))
-                                .gap(px(3.0))
-                                .rounded(theme.radius_lg())
-                                .bg(theme.accent_soft)
-                                .border_1()
-                                .border_color(theme.accent)
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(theme.text_primary)
-                                        .child(text.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .justify_end()
-                                        .text_size(px(9.5))
-                                        .text_color(theme.text_muted)
-                                        .child(
-                                            timestamp
-                                                .with_timezone(&Local)
-                                                .format("%H:%M")
-                                                .to_string(),
-                                        ),
-                                )
-                                .into_any_element(),
-                            // Sleek compact 1-line tool pill (never dumps raw CLI commands)
-                            ThreadItem::Tool { name, ok, .. } => {
+                        .children(active_thread.items.iter().enumerate().map(|(item_idx, item)| {
+                            let is_copied = copied_active == Some(item_idx);
+                            match item {
+                            // Right-aligned User chat bubble with Copy & Reuse actions
+                            ThreadItem::User { text, timestamp } => {
+                                let text_copy = text.clone();
+                                let text_reuse = text.clone();
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .ml(px(30.0))
+                                    .px(px(13.0))
+                                    .py(px(9.0))
+                                    .gap(px(5.0))
+                                    .rounded(theme.radius_lg())
+                                    .bg(theme.accent_soft)
+                                    .border_1()
+                                    .border_color(theme.accent)
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(theme.text_primary)
+                                            .child(text.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .id(("copy-user-prompt", item_idx))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(18.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.8))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                cx.write_to_clipboard(ClipboardItem::new_string(text_copy.clone()));
+                                                                this.copied_badge = Some((item_idx, Instant::now()));
+                                                                cx.notify();
+                                                            }))
+                                                            .child(icon_element(
+                                                                if is_copied { ICON_CHECK } else { ICON_COPY },
+                                                                if is_copied { theme.success } else { theme.text_muted },
+                                                                12.0,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("reuse-user-prompt", item_idx))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(18.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.8))
+                                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                                this.agent_input.update(cx, |i, cx| {
+                                                                    i.set_text(text_reuse.clone(), cx);
+                                                                });
+                                                                let h = this.agent_input.read(cx).focus_handle(cx);
+                                                                window.focus(&h, cx);
+                                                                cx.notify();
+                                                            }))
+                                                            .child(icon_element(ICON_REUSE, theme.text_muted, 12.0)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(
+                                                        timestamp
+                                                            .with_timezone(&Local)
+                                                            .format("%H:%M")
+                                                            .to_string(),
+                                                    ),
+                                            ),
+                                    )
+                                    .into_any_element()
+                            }
+                            // Compact tool pill showing live action detail
+                            ThreadItem::Tool { name, input_preview, ok, .. } => {
                                 let (badge, fg, bg) = match ok {
                                     Some(true) => ("Done", theme.success, theme.success_soft),
                                     Some(false) => ("Error", theme.danger, theme.danger_soft),
                                     None => ("Working…", theme.accent_text, theme.accent_soft),
+                                };
+                                let label = if input_preview.trim().is_empty() {
+                                    name.clone()
+                                } else {
+                                    let short: String = input_preview.chars().take(46).collect();
+                                    format!("{name} · {short}")
                                 };
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
                                     .justify_between()
-                                    .mr(px(28.0))
+                                    .gap(px(8.0))
+                                    .mr(px(18.0))
                                     .px(px(10.0))
                                     .py(px(5.0))
                                     .rounded(theme.radius_pill())
@@ -4662,12 +8424,16 @@ impl SolarBrowser {
                                     .border_color(theme.border_subtle)
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(10.0))
                                             .text_color(theme.text_muted)
-                                            .child(format!("Used {name}")),
+                                            .child(label),
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px(px(7.0))
                                             .py(px(1.5))
                                             .rounded(theme.radius_pill())
@@ -4678,57 +8444,327 @@ impl SolarBrowser {
                                     )
                                     .into_any_element()
                             }
-                            // Left-aligned Assistant chat bubble
-                            ThreadItem::Assistant { text, timestamp } => div()
-                                .flex()
-                                .flex_col()
-                                .mr(px(18.0))
-                                .px(px(13.0))
-                                .py(px(10.0))
-                                .gap(px(5.0))
-                                .rounded(theme.radius_lg())
-                                .bg(theme.card_bg)
-                                .border_1()
-                                .border_color(theme.border)
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
+                            // Live Hierarchical Swarm Control Board
+                            ThreadItem::SwarmBoard { profile_name, hierarchy_label, nodes } => {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .p(px(10.0))
+                                    .gap(px(6.0))
+                                    .rounded(theme.radius_lg())
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(icon_element(ICON_SWARM, theme.accent, 12.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_primary)
+                                                            .child(profile_name.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(hierarchy_label.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .children(nodes.iter().map(|n| {
+                                                let indent = match n.tier {
+                                                    SwarmTier::Director => 0.0,
+                                                    SwarmTier::Lead | SwarmTier::Critic => 12.0,
+                                                    SwarmTier::Worker => 20.0,
+                                                };
+                                                let dot_color = match n.status {
+                                                    SwarmNodeStatus::Queued => theme.text_muted,
+                                                    SwarmNodeStatus::Running => theme.accent,
+                                                    SwarmNodeStatus::Completed => theme.success,
+                                                    SwarmNodeStatus::Failed | SwarmNodeStatus::Cancelled => theme.danger,
+                                                };
+                                                let meta = if n.elapsed_ms > 0 {
+                                                    format!("{} · {:.1}s", n.status.label(), n.elapsed_ms as f64 / 1000.0)
+                                                } else {
+                                                    n.status.label().to_owned()
+                                                };
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .pl(px(indent))
+                                                    .gap(px(1.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .justify_between()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .min_w_0()
+                                                                    .gap(px(6.0))
+                                                                    .child(div().flex_shrink_0().size(px(6.0)).rounded_full().bg(dot_color))
+                                                                    .child(
+                                                                        div()
+                                                                            .truncate()
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(theme.text_primary)
+                                                                            .child(format!("{} · {}", n.tier.label(), n.role)),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_size(px(9.0))
+                                                                    .text_color(theme.text_muted)
+                                                                    .child(meta),
+                                                            ),
+                                                    )
+                                                    .when(!n.summary.is_empty(), |el| {
+                                                        el.child(
+                                                            div()
+                                                                .pl(px(12.0))
+                                                                .truncate()
+                                                                .text_size(px(9.5))
+                                                                .text_color(theme.text_secondary)
+                                                                .child(n.summary.clone()),
+                                                        )
+                                                    })
+                                            })),
+                                    )
+                                    .into_any_element()
+                            }
+                            // Left-aligned Assistant chat bubble with Copy + Thumbs Up/Down RLHF/DPO bar
+                            ThreadItem::Assistant {
+                                text,
+                                timestamp,
+                                prompt,
+                                rating,
+                                feedback_reason,
+                                feedback_tags_open,
+                                elapsed_ms,
+                                ..
+                            } => {
+                                let text_copy = text.clone();
+                                let prompt_retry = prompt.clone();
+                                let cur_rating = *rating;
+                                let tags_open = *feedback_tags_open;
+                                let cur_reason = feedback_reason.clone();
+                                let reasons = ["Too slow", "Didn't automate", "Inaccurate", "Too verbose"];
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .mr(px(14.0))
+                                    .px(px(13.0))
+                                    .py(px(10.0))
+                                    .gap(px(6.0))
+                                    .rounded(theme.radius_lg())
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(icon_element(ICON_AGENT, theme.accent, 11.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(theme.text_muted)
+                                                            .child(speaker_label.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child(if *elapsed_ms > 0 {
+                                                        format!(
+                                                            "{} · {:.1}s",
+                                                            timestamp.with_timezone(&Local).format("%H:%M"),
+                                                            *elapsed_ms as f64 / 1000.0
+                                                        )
+                                                    } else {
+                                                        timestamp.with_timezone(&Local).format("%H:%M").to_string()
+                                                    }),
+                                            ),
+                                    )
+                                    .child({
+                                        let browser_entity = cx.entity().clone();
+                                        crate::markdown::render_markdown_document(
+                                            item_idx,
+                                            text,
+                                            theme,
+                                            move |url, _window, cx| {
+                                                browser_entity.update(cx, |this, cx| {
+                                                    this.open_new_tab(&url, cx);
+                                                });
+                                            },
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .pt(px(2.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .id(("copy-assistant-msg", item_idx))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(18.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.8))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                let clean_copy = crate::markdown::sanitize_html_to_markdown(&text_copy);
+                                                                cx.write_to_clipboard(ClipboardItem::new_string(clean_copy));
+                                                                this.copied_badge = Some((item_idx, Instant::now()));
+                                                                cx.notify();
+                                                            }))
+                                                            .child(icon_element(
+                                                                if is_copied { ICON_CHECK } else { ICON_COPY },
+                                                                if is_copied { theme.success } else { theme.text_muted },
+                                                                12.0,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("thumb-up-btn", item_idx))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(18.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.8))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.rate_assistant_item(item_idx, FeedbackRating::Up, None, cx);
+                                                            }))
+                                                            .child(icon_element(
+                                                                ICON_THUMB_UP,
+                                                                if cur_rating == Some(FeedbackRating::Up) {
+                                                                    theme.success
+                                                                } else {
+                                                                    theme.text_muted
+                                                                },
+                                                                12.0,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("thumb-down-btn", item_idx))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .size(px(18.0))
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.8))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.rate_assistant_item(item_idx, FeedbackRating::Down, None, cx);
+                                                            }))
+                                                            .child(icon_element(
+                                                                ICON_THUMB_DOWN,
+                                                                if cur_rating == Some(FeedbackRating::Down) {
+                                                                    theme.danger
+                                                                } else {
+                                                                    theme.text_muted
+                                                                },
+                                                                12.0,
+                                                            )),
+                                                    )
+                                                    .when(!prompt_retry.is_empty(), |row| {
+                                                        let p = prompt_retry.clone();
+                                                        row.child(
+                                                            div()
+                                                                .id(("retry-dpo-btn", item_idx))
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .size(px(18.0))
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.opacity(0.8))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.start_agent_run(p.clone(), cx);
+                                                                }))
+                                                                .child(icon_element(ICON_RELOAD, theme.text_muted, 11.5)),
+                                                        )
+                                                    }),
+                                            )
+                                            .when_some(cur_reason.clone(), |el, r| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(9.0))
+                                                        .text_color(theme.danger)
+                                                        .child(r),
+                                                )
+                                            }),
+                                    )
+                                    .when(tags_open || cur_rating == Some(FeedbackRating::Down), |el| {
+                                        el.child(
                                             div()
                                                 .flex()
                                                 .flex_row()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .child(icon_element(ICON_AGENT, theme.accent, 11.0))
-                                                .child(
+                                                .flex_wrap()
+                                                .gap(px(8.0))
+                                                .pt(px(2.0))
+                                                .children(reasons.into_iter().enumerate().map(|(r_idx, label)| {
+                                                    let selected = cur_reason.as_deref() == Some(label);
                                                     div()
-                                                        .text_size(px(10.0))
-                                                        .text_color(theme.text_muted)
-                                                        .child(speaker_label.clone()),
-                                                ),
+                                                        .id(("fb-reason", item_idx * 10 + r_idx))
+                                                        .cursor_pointer()
+                                                        .text_size(px(9.5))
+                                                        .text_color(if selected { theme.danger } else { theme.text_muted })
+                                                        .hover(|s| s.text_color(theme.text_primary))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.rate_assistant_item(
+                                                                item_idx,
+                                                                FeedbackRating::Down,
+                                                                Some(label.to_owned()),
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(label)
+                                                })),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(px(9.5))
-                                                .text_color(theme.text_muted)
-                                                .child(
-                                                    timestamp
-                                                        .with_timezone(&Local)
-                                                        .format("%H:%M")
-                                                        .to_string(),
-                                                ),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(theme.text_primary)
-                                        .child(text.clone()),
-                                )
-                                .into_any_element(),
+                                    })
+                                    .into_any_element()
+                            }
                             ThreadItem::Notice { text, is_error } => div()
                                 .px(px(10.0))
                                 .py(px(7.0))
@@ -4752,7 +8788,7 @@ impl SolarBrowser {
                                 })
                                 .child(text.clone())
                                 .into_any_element(),
-                        }))
+                        }}))
                         .when(waiting_for_reply, |el| {
                             let phase = (self.thinking_tick % 6) as usize;
                             let elapsed_secs = self
@@ -4894,6 +8930,700 @@ impl SolarBrowser {
                     ),
             )
     }
+
+    fn render_swarm_config_sheet(
+        &self,
+        theme: SolarTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let draft = self.sidebar.swarm_draft.clone();
+        let saved_profiles = self.sidebar.swarm_store.profiles().to_vec();
+        let available_harnesses: Vec<HarnessKind> = self
+            .sidebar
+            .all_harnesses()
+            .into_iter()
+            .filter(|h| match h {
+                HarnessKind::ExternalCli(cli) => self
+                    .sidebar
+                    .detected_clis
+                    .iter()
+                    .any(|d| d.kind == *cli && d.is_installed()),
+                HarnessKind::Swarm(_) => false,
+                _ => true,
+            })
+            .collect();
+
+        div()
+            .id("swarm-config-drawer")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(14.0))
+            .py(px(14.0))
+            .gap(px(12.0))
+            .bg(theme.input_bg)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon_element(ICON_SWARM, theme.accent, 14.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Multi-Agent Swarm"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("close-swarm-sheet-btn")
+                            .px(px(9.0))
+                            .py(px(3.0))
+                            .rounded(theme.radius_pill())
+                            .cursor_pointer()
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(10.5))
+                            .text_color(theme.text_secondary)
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar.swarm_open = false;
+                                cx.notify();
+                            }))
+                            .child("Back to Chat"),
+                    ),
+            )
+            // Built-in Swarm Profiles
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child("SWARM PROFILES"),
+                    )
+                    .children(SwarmProfileKind::all_presets().iter().enumerate().map(
+                        |(idx, &preset)| {
+                            let selected = draft.profile == preset;
+                            let default_h = (*draft.coordinator_harness).clone();
+                            div()
+                                .id(("swarm-preset-row", idx))
+                                .flex()
+                                .flex_col()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .gap(px(2.0))
+                                .rounded(theme.radius_md())
+                                .cursor_pointer()
+                                .bg(if selected {
+                                    theme.accent_soft
+                                } else {
+                                    theme.card_bg
+                                })
+                                .border_1()
+                                .border_color(if selected {
+                                    theme.accent
+                                } else {
+                                    theme.border_subtle
+                                })
+                                .hover(|s| s.border_color(theme.border_strong))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sidebar.swarm_draft =
+                                        SwarmConfig::for_profile(preset, default_h.clone());
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(if selected {
+                                            theme.accent_text
+                                        } else {
+                                            theme.text_primary
+                                        })
+                                        .child(preset.label()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(theme.text_muted)
+                                        .child(preset.subtitle()),
+                                )
+                        },
+                    )),
+            )
+            // Hierarchy Mode
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child("HIERARCHICAL CONTROL"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .children(SwarmHierarchyMode::all().iter().enumerate().map(
+                                |(idx, &mode)| {
+                                    let selected = draft.hierarchy == mode;
+                                    div()
+                                        .id(("swarm-hierarchy-pill", idx))
+                                        .flex()
+                                        .flex_col()
+                                        .px(px(9.0))
+                                        .py(px(6.0))
+                                        .rounded(theme.radius_md())
+                                        .cursor_pointer()
+                                        .bg(if selected {
+                                            theme.accent_soft
+                                        } else {
+                                            theme.card_bg
+                                        })
+                                        .border_1()
+                                        .border_color(if selected {
+                                            theme.accent
+                                        } else {
+                                            theme.border_subtle
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.sidebar.swarm_draft.hierarchy = mode;
+                                            if mode == SwarmHierarchyMode::ExecutiveManagersWorkers
+                                            {
+                                                this.sidebar
+                                                    .swarm_draft
+                                                    .require_verification_pass = true;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(if selected {
+                                                    theme.accent_text
+                                                } else {
+                                                    theme.text_primary
+                                                })
+                                                .child(mode.label()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(9.0))
+                                                .text_color(theme.text_muted)
+                                                .child(mode.short_description()),
+                                        )
+                                },
+                            )),
+                    ),
+            )
+            // Coordinator harness + speed
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child("COORDINATOR (DIRECTOR)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .children(available_harnesses.iter().enumerate().map(|(i, h)| {
+                                let selected = *draft.coordinator_harness == *h;
+                                let hc = h.clone();
+                                div()
+                                    .id(("swarm-coord-h", i))
+                                    .px(px(7.5))
+                                    .py(px(3.0))
+                                    .rounded(theme.radius_pill())
+                                    .cursor_pointer()
+                                    .bg(if selected {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.card_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme.accent
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .text_size(px(9.5))
+                                    .text_color(if selected {
+                                        theme.accent_text
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sidebar.swarm_draft.coordinator_harness =
+                                            Box::new(hc.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(h.label())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .gap(px(4.0))
+                            .children(AgentSpeedProfile::all().iter().enumerate().map(|(i, &sp)| {
+                                let selected = draft.coordinator_speed == sp;
+                                div()
+                                    .id(("swarm-coord-speed", i))
+                                    .px(px(8.0))
+                                    .py(px(2.5))
+                                    .rounded(theme.radius_pill())
+                                    .cursor_pointer()
+                                    .bg(if selected {
+                                        theme.glass_pill_bg()
+                                    } else {
+                                        theme.surface_bg.into()
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme.border_strong
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .text_size(px(9.5))
+                                    .text_color(if selected {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sidebar.swarm_draft.coordinator_speed = sp;
+                                        cx.notify();
+                                    }))
+                                    .child(sp.label())
+                            })),
+                    ),
+            )
+            // Worker harness + speed + max parallel
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.text_muted)
+                            .child("WORKERS (SPECIALISTS)"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(4.0))
+                            .children(available_harnesses.iter().enumerate().map(|(i, h)| {
+                                let selected = *draft.worker_harness == *h;
+                                let hc = h.clone();
+                                div()
+                                    .id(("swarm-worker-h", i))
+                                    .px(px(7.5))
+                                    .py(px(3.0))
+                                    .rounded(theme.radius_pill())
+                                    .cursor_pointer()
+                                    .bg(if selected {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.card_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme.accent
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .text_size(px(9.5))
+                                    .text_color(if selected {
+                                        theme.accent_text
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.sidebar.swarm_draft.worker_harness =
+                                            Box::new(hc.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(h.label())
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap(px(4.0))
+                                    .children(AgentSpeedProfile::all().iter().enumerate().map(
+                                        |(i, &sp)| {
+                                            let selected = draft.worker_speed == sp;
+                                            div()
+                                                .id(("swarm-worker-speed", i))
+                                                .px(px(8.0))
+                                                .py(px(2.5))
+                                                .rounded(theme.radius_pill())
+                                                .cursor_pointer()
+                                                .bg(if selected {
+                                                    theme.glass_pill_bg()
+                                                } else {
+                                                    theme.surface_bg.into()
+                                                })
+                                                .border_1()
+                                                .border_color(if selected {
+                                                    theme.border_strong
+                                                } else {
+                                                    theme.border_subtle
+                                                })
+                                                .text_size(px(9.5))
+                                                .text_color(if selected {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.sidebar.swarm_draft.worker_speed = sp;
+                                                    cx.notify();
+                                                }))
+                                                .child(sp.label())
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(9.0))
+                                            .text_color(theme.text_muted)
+                                            .child("Parallel:"),
+                                    )
+                                    .children([2usize, 3, 4, 6].into_iter().map(|n| {
+                                        let selected = draft.max_parallel_workers == n;
+                                        div()
+                                            .id(("swarm-par-n", n))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(if selected {
+                                                theme.accent_soft
+                                            } else {
+                                                theme.card_bg
+                                            })
+                                            .text_size(px(9.5))
+                                            .text_color(if selected {
+                                                theme.accent_text
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.sidebar.swarm_draft.max_parallel_workers = n;
+                                                cx.notify();
+                                            }))
+                                            .child(format!("{n}"))
+                                    })),
+                            ),
+                    ),
+            )
+            // Toggles: Live Browser Control & QA Critic Pass
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("swarm-toggle-browser")
+                            .px(px(9.0))
+                            .py(px(3.5))
+                            .rounded(theme.radius_pill())
+                            .cursor_pointer()
+                            .bg(if draft.enable_browser_automation {
+                                theme.success_soft
+                            } else {
+                                theme.card_bg
+                            })
+                            .border_1()
+                            .border_color(if draft.enable_browser_automation {
+                                theme.success
+                            } else {
+                                theme.border
+                            })
+                            .text_size(px(10.0))
+                            .text_color(if draft.enable_browser_automation {
+                                theme.success
+                            } else {
+                                theme.text_muted
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar.swarm_draft.enable_browser_automation =
+                                    !this.sidebar.swarm_draft.enable_browser_automation;
+                                cx.notify();
+                            }))
+                            .child(if draft.enable_browser_automation {
+                                "Live Browser Control: On"
+                            } else {
+                                "Live Browser Control: Off"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("swarm-toggle-critic")
+                            .px(px(9.0))
+                            .py(px(3.5))
+                            .rounded(theme.radius_pill())
+                            .cursor_pointer()
+                            .bg(if draft.require_verification_pass {
+                                theme.accent_soft
+                            } else {
+                                theme.card_bg
+                            })
+                            .border_1()
+                            .border_color(if draft.require_verification_pass {
+                                theme.accent
+                            } else {
+                                theme.border
+                            })
+                            .text_size(px(10.0))
+                            .text_color(if draft.require_verification_pass {
+                                theme.accent_text
+                            } else {
+                                theme.text_muted
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar.swarm_draft.require_verification_pass =
+                                    !this.sidebar.swarm_draft.require_verification_pass;
+                                cx.notify();
+                            }))
+                            .child(if draft.require_verification_pass {
+                                "QA Critic Pass: On"
+                            } else {
+                                "QA Critic Pass: Off"
+                            }),
+                    ),
+            )
+            // Clickable Hierarchy Roster Preview
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .p(px(9.0))
+                    .gap(px(4.0))
+                    .rounded(theme.radius_md())
+                    .bg(theme.card_bg)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .text_color(theme.text_muted)
+                            .child("HIERARCHY ROSTER (click roles to toggle)"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme.text_primary)
+                            .child(format!(
+                                "Director · {}",
+                                draft.coordinator_harness.label()
+                            )),
+                    )
+                    .when(draft.needs_critic_pass(), |el| {
+                        el.child(
+                            div()
+                                .pl(px(12.0))
+                                .text_size(px(10.0))
+                                .text_color(theme.accent_text)
+                                .child(if draft.hierarchy == SwarmHierarchyMode::ParallelDebate {
+                                    "└ Judge & Cross-Examiner"
+                                } else {
+                                    "└ Lead QA & Critic"
+                                }),
+                        )
+                    })
+                    .children(draft.workers.iter().enumerate().map(|(w_idx, w)| {
+                        let enabled = w.enabled;
+                        let badge = if w.browser_access && draft.enable_browser_automation {
+                            " [Browser]"
+                        } else {
+                            ""
+                        };
+                        div()
+                            .id(("swarm-role-toggle", w_idx))
+                            .pl(px(20.0))
+                            .py(px(2.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .text_size(px(10.0))
+                            .text_color(if enabled {
+                                theme.text_secondary
+                            } else {
+                                theme.text_muted
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(role) = this.sidebar.swarm_draft.workers.get_mut(w_idx)
+                                {
+                                    role.enabled = !role.enabled;
+                                }
+                                cx.notify();
+                            }))
+                            .child(format!(
+                                "{} {}{}",
+                                if enabled { "●" } else { "○" },
+                                w.name,
+                                badge
+                            ))
+                    })),
+            )
+            // Primary CTAs
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("launch-swarm-session-btn")
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .py(px(7.0))
+                            .rounded(theme.radius_pill())
+                            .cursor_pointer()
+                            .bg(theme.accent)
+                            .text_size(px(11.0))
+                            .text_color(theme.accent_ink)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let cfg = this.sidebar.swarm_draft.clone();
+                                this.spawn_agent_session(HarnessKind::Swarm(cfg), window, cx);
+                            }))
+                            .child("Launch Swarm Session"),
+                    )
+                    .child(
+                        div()
+                            .id("save-swarm-profile-btn")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(theme.radius_pill())
+                            .cursor_pointer()
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_strong)
+                            .text_size(px(10.5))
+                            .text_color(theme.text_primary)
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut cfg = this.sidebar.swarm_draft.clone();
+                                cfg.name = format!("{} (Saved)", cfg.profile.label());
+                                this.sidebar.swarm_store.add(cfg);
+                                cx.notify();
+                            }))
+                            .child("Save Profile"),
+                    ),
+            )
+            // Saved custom swarm profiles
+            .when(!saved_profiles.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(9.5))
+                                .text_color(theme.text_muted)
+                                .child("SAVED PROFILES"),
+                        )
+                        .children(saved_profiles.into_iter().enumerate().map(|(idx, prof)| {
+                            let id = prof.id;
+                            let load_cfg = prof.clone();
+                            div()
+                                .id(("saved-swarm-row", idx))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(theme.radius_sm())
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sidebar.swarm_draft = load_cfg.clone();
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.text_primary)
+                                        .child(format!(
+                                            "{} · {}w",
+                                            prof.name,
+                                            prof.enabled_workers().len()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(("del-swarm-prof", idx))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .size(px(18.0))
+                                        .rounded_full()
+                                        .hover(|s| s.bg(theme.danger_soft))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.sidebar.swarm_store.remove(id);
+                                            cx.notify();
+                                        }))
+                                        .child(icon_element(ICON_CLOSE, theme.text_muted, 9.5)),
+                                )
+                        })),
+                )
+            })
+    }
 }
 
 /// Authored 16×16 stroke icons, one weight (1.4) across the entire chrome.
@@ -4931,6 +9661,68 @@ const ICON_KEY: &[&str] = &[
     "M6.2 6.8a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 1 0 0-5.6",
     "M8.4 7.6L13 3m-2.2 2.2L12.4 6.8M11.6 3.8l1.6 1.6",
 ];
+const ICON_SWARM: &[&str] = &[
+    "M8 2.2a1.6 1.6 0 1 0 0 3.2 1.6 1.6 0 1 0 0-3.2",
+    "M3.4 10.6a1.5 1.5 0 1 0 0 3 1.5 1.5 0 1 0 0-3",
+    "M8 10.6a1.5 1.5 0 1 0 0 3 1.5 1.5 0 1 0 0-3",
+    "M12.6 10.6a1.5 1.5 0 1 0 0 3 1.5 1.5 0 1 0 0-3",
+    "M8 5.4v5.2M8 7.8H3.4v2.8M8 7.8h4.6v2.8",
+];
+const ICON_THUMB_UP: &[&str] = &[
+    "M5.2 7.2V13H3V7.2h2.2",
+    "M5.2 7.2l2.6-4.4a1.2 1.2 0 0 1 1.7.9V6.8h3a1.3 1.3 0 0 1 1.3 1.6l-.8 3.6a1.3 1.3 0 0 1-1.3 1H5.2",
+];
+const ICON_THUMB_DOWN: &[&str] = &[
+    "M5.2 8.8V3H3v5.8h2.2",
+    "M5.2 8.8l2.6 4.4a1.2 1.2 0 0 0 1.7-.9V9.2h3a1.3 1.3 0 0 0 1.3-1.6l-.8-3.6a1.3 1.3 0 0 0-1.3-1H5.2",
+];
+const ICON_COPY: &[&str] = &["M5.5 5.5h7v7.5h-7z", "M3.5 10.5V3.5h7"];
+const ICON_CHECK: &[&str] = &["M3.5 8.5l3 3 6-6.5"];
+const ICON_REUSE: &[&str] = &["M3.5 7.5h7a2.5 2.5 0 0 1 0 5H9", "M6 5L3.5 7.5 6 10"];
+
+/// Restores `chrome_glass` corner spandrels and the continuous 1px rounded hairline border
+/// over GPUI's rectangular `NativeView` cutout using exact Metal SDF geometry (zero pointer capture).
+fn render_native_viewport_corner_mask(theme: SolarTheme) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let b = px(1.0);
+            let r_out = theme.radius_xl();
+            let r_in = r_out - b;
+            let inner = Bounds {
+                origin: point(bounds.origin.x + b, bounds.origin.y + b),
+                size: size(
+                    (bounds.size.width - b * 2.0).max(px(0.0)),
+                    (bounds.size.height - b * 2.0).max(px(0.0)),
+                ),
+            };
+            let k = px(20.0);
+            window.with_content_mask(Some(ContentMask { bounds: inner }), |window| {
+                window.paint_quad(PaintQuad {
+                    bounds: Bounds {
+                        origin: point(inner.origin.x - k, inner.origin.y - k),
+                        size: size(inner.size.width + k * 2.0, inner.size.height + k * 2.0),
+                    },
+                    corner_radii: Corners::all(r_in + k),
+                    background: Hsla::transparent_black().into(),
+                    border_widths: Edges::all(k),
+                    border_color: theme.chrome_glass,
+                    border_style: BorderStyle::Solid,
+                });
+            });
+            window.paint_quad(PaintQuad {
+                bounds,
+                corner_radii: Corners::all(r_out),
+                background: Hsla::transparent_black().into(),
+                border_widths: Edges::all(b),
+                border_color: theme.border,
+                border_style: BorderStyle::Solid,
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+}
 
 fn icon_svg(paths: &[&str], size: f32) -> String {
     let strokes: String = paths
@@ -5041,6 +9833,65 @@ fn agent_toggle_btn(
     .child(if running { "Running" } else { "Agents" })
 }
 
+fn parse_autofill_eval(
+    eval_res: &Result<serde_json::Value, solar_engine::EngineError>,
+) -> (bool, bool) {
+    let Ok(serde_json::Value::String(raw)) = eval_res else {
+        return (false, false);
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return (false, false);
+    };
+    (
+        parsed
+            .get("filledUser")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        parsed
+            .get("filledPass")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    )
+}
+
+fn reserve_solar_actions(nv: &NativeView) {
+    nv.reserve_action::<FocusOmnibox>();
+    nv.reserve_action::<NewTab>();
+    nv.reserve_action::<CloseTab>();
+    nv.reserve_action::<NextTab>();
+    nv.reserve_action::<PrevTab>();
+    nv.reserve_action::<DetachActiveTab>();
+    nv.reserve_action::<SwitchTab1>();
+    nv.reserve_action::<SwitchTab2>();
+    nv.reserve_action::<SwitchTab3>();
+    nv.reserve_action::<SwitchTab4>();
+    nv.reserve_action::<SwitchTab5>();
+    nv.reserve_action::<SwitchTab6>();
+    nv.reserve_action::<SwitchTab7>();
+    nv.reserve_action::<SwitchTab8>();
+    nv.reserve_action::<SwitchTab9>();
+    nv.reserve_action::<ReloadTab>();
+    nv.reserve_action::<HardReloadTab>();
+    nv.reserve_action::<PrintPage>();
+    nv.reserve_action::<ZoomIn>();
+    nv.reserve_action::<ZoomOut>();
+    nv.reserve_action::<ZoomReset>();
+    nv.reserve_action::<NavigateBack>();
+    nv.reserve_action::<NavigateForward>();
+    nv.reserve_action::<FindInPage>();
+    nv.reserve_action::<FindNext>();
+    nv.reserve_action::<FindPrevious>();
+    nv.reserve_action::<BookmarkActiveTab>();
+    nv.reserve_action::<ToggleBookmarksBar>();
+    nv.reserve_action::<ToggleDevTools>();
+    nv.reserve_action::<ToggleDownloads>();
+    nv.reserve_action::<TogglePasswords>();
+    nv.reserve_action::<TouchIdAutofill>();
+    nv.reserve_action::<ToggleSidebar>();
+    nv.reserve_action::<ToggleTheme>();
+    nv.reserve_action::<QuitApp>();
+}
+
 impl Focusable for SolarBrowser {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -5050,8 +9901,9 @@ impl Focusable for SolarBrowser {
 impl Render for SolarBrowser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme();
-        let show_sidebar = self.sidebar.open;
-        let show_bookmarks = self.bookmarks.bar_visible;
+        let show_sidebar = self.sidebar.open && !self.page_fullscreen;
+        let show_bookmarks = self.bookmarks.bar_visible && !self.page_fullscreen;
+        let show_chrome = !self.page_fullscreen;
 
         div()
             .flex()
@@ -5077,6 +9929,11 @@ impl Render for SolarBrowser {
             .on_action(cx.listener(Self::action_switch_tab_8))
             .on_action(cx.listener(Self::action_switch_tab_9))
             .on_action(cx.listener(Self::action_reload))
+            .on_action(cx.listener(Self::action_hard_reload))
+            .on_action(cx.listener(Self::action_print))
+            .on_action(cx.listener(Self::action_zoom_in))
+            .on_action(cx.listener(Self::action_zoom_out))
+            .on_action(cx.listener(Self::action_zoom_reset))
             .on_action(cx.listener(Self::action_back))
             .on_action(cx.listener(Self::action_forward))
             .on_action(cx.listener(Self::action_find_in_page))
@@ -5085,11 +9942,16 @@ impl Render for SolarBrowser {
             .on_action(cx.listener(Self::action_bookmark_active))
             .on_action(cx.listener(Self::action_toggle_bookmarks_bar))
             .on_action(cx.listener(Self::action_toggle_downloads))
+            .on_action(cx.listener(Self::action_toggle_passwords))
+            .on_action(cx.listener(Self::action_touch_id_autofill))
             .on_action(cx.listener(Self::action_toggle_sidebar))
+            .on_action(cx.listener(Self::action_toggle_devtools))
             .on_action(cx.listener(Self::action_toggle_theme))
             .on_action(cx.listener(Self::action_quit))
-            .child(self.render_tab_bar(theme, cx))
-            .child(self.render_toolbar(theme, window, cx))
+            .when(show_chrome, |el| el.child(self.render_tab_bar(theme, cx)))
+            .when(show_chrome, |el| {
+                el.child(self.render_toolbar(theme, window, cx))
+            })
             .when(show_bookmarks, |el| {
                 el.child(self.render_bookmarks_bar(theme, cx))
             })
@@ -5100,9 +9962,7 @@ impl Render for SolarBrowser {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .px(px(8.0))
-                    .pb(px(8.0))
-                    .gap(px(8.0))
+                    .when(show_chrome, |el| el.px(px(8.0)).pb(px(8.0)).gap(px(8.0)))
                     .overflow_hidden()
                     .child(self.render_viewport(theme, cx))
                     .when(show_sidebar, |el| {

@@ -59,9 +59,61 @@ impl CdpClient {
     pub async fn page_enable(&self, session_id: &str) -> Result<(), CdpError> {
         self.send_session(session_id, "Page.enable", json!({}))
             .await?;
-        let _ = self
-            .send_session(session_id, "Runtime.enable", json!({}))
-            .await;
+        Ok(())
+    }
+
+    pub async fn page_bring_to_front(&self, session_id: &str) -> Result<(), CdpError> {
+        self.send_session(session_id, "Page.bringToFront", json!({}))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn emulation_set_focus_emulation(
+        &self,
+        session_id: &str,
+        enabled: bool,
+    ) -> Result<(), CdpError> {
+        self.send_session(
+            session_id,
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": enabled }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn browser_get_window_for_target(&self, target_id: &str) -> Result<i64, CdpError> {
+        let res = self
+            .send("Browser.getWindowForTarget", json!({ "targetId": target_id }))
+            .await?;
+        res.get("windowId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| CdpError::Protocol {
+                code: -1,
+                message: "Browser.getWindowForTarget response missing windowId".into(),
+            })
+    }
+
+    pub async fn browser_set_window_bounds(
+        &self,
+        window_id: i64,
+        width: u32,
+        height: u32,
+    ) -> Result<(), CdpError> {
+        self.send(
+            "Browser.setWindowBounds",
+            json!({
+                "windowId": window_id,
+                "bounds": {
+                    "left": 0,
+                    "top": 0,
+                    "width": width.max(320),
+                    "height": height.max(240),
+                    "windowState": "normal"
+                }
+            }),
+        )
+        .await?;
         Ok(())
     }
 
@@ -120,12 +172,7 @@ impl CdpClient {
         self.send_session(
             session_id,
             "Emulation.setDeviceMetricsOverride",
-            json!({
-                "width": width.max(320),
-                "height": height.max(240),
-                "deviceScaleFactor": scale_factor.clamp(1.0, 2.0),
-                "mobile": false
-            }),
+            compute_viewport_metrics(width, height, scale_factor),
         )
         .await?;
         Ok(())
@@ -212,7 +259,10 @@ impl CdpClient {
         format: &str,
         quality: Option<u8>,
     ) -> Result<Vec<u8>, CdpError> {
-        let mut params = json!({ "format": format });
+        let mut params = json!({
+            "format": format,
+            "fromSurface": true
+        });
         if let Some(q) = quality {
             params["quality"] = json!(q);
         }
@@ -415,6 +465,30 @@ impl CdpClient {
         .await?;
         Ok(())
     }
+}
+
+/// Compute coherent `Emulation.setDeviceMetricsOverride` parameters where screen dimensions
+/// always contain the logical viewport (`screenWidth >= width`, `screenHeight >= height`).
+pub fn compute_viewport_metrics(width: u32, height: u32, scale_factor: f64) -> Value {
+    let w = width.max(320);
+    let h = height.max(240);
+    let scale = scale_factor.clamp(1.0, 2.0);
+    let screen_w = (w + 160).max(1512);
+    let screen_h = (h + 120).max(982);
+    json!({
+        "width": w,
+        "height": h,
+        "deviceScaleFactor": scale,
+        "mobile": false,
+        "screenWidth": screen_w,
+        "screenHeight": screen_h,
+        "positionX": 0,
+        "positionY": 0,
+        "screenOrientation": {
+            "type": "landscapePrimary",
+            "angle": 0
+        }
+    })
 }
 
 fn dom_code_and_vk(key: &str) -> (Option<&'static str>, Option<i32>) {

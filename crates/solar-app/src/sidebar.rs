@@ -1,10 +1,32 @@
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use solar_agent::{
     AgentRunConfig, CustomAgentStore, CustomCliAgent, CustomEndpointStore, CustomOpenAiEndpoint,
-    ExternalCliKind, FreehandSandboxMode, HarnessKind, ProviderAuthStore, ProviderKind,
-    ResourceMeter,
+    DiscoveredModel, ExternalCliKind, FeedbackRating, FeedbackStore, FreehandSandboxMode,
+    HarnessKind, ModelDiscoveryTarget, ModelSelection, ProviderAuthStore, ProviderKind,
+    ResourceMeter, SwarmConfig, SwarmNodeStatus, SwarmProfileKind, SwarmProfileStore, SwarmTier,
 };
 use uuid::Uuid;
+
+#[derive(Debug, Clone)]
+pub enum ModelCatalogState {
+    Idle,
+    Loading,
+    Ready(Vec<DiscoveredModel>),
+    Error(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct SwarmNodeState {
+    pub node_id: String,
+    pub parent_id: Option<String>,
+    pub role: String,
+    pub tier: SwarmTier,
+    pub status: SwarmNodeStatus,
+    pub summary: String,
+    pub elapsed_ms: u64,
+}
 
 #[derive(Debug, Clone)]
 pub enum ThreadItem {
@@ -19,9 +41,20 @@ pub enum ThreadItem {
         output_preview: Option<String>,
         ok: Option<bool>,
     },
+    SwarmBoard {
+        profile_name: String,
+        hierarchy_label: String,
+        nodes: Vec<SwarmNodeState>,
+    },
     Assistant {
         text: String,
         timestamp: DateTime<Utc>,
+        prompt: String,
+        rating: Option<FeedbackRating>,
+        feedback_reason: Option<String>,
+        feedback_tags_open: bool,
+        tool_trace: Vec<String>,
+        elapsed_ms: u64,
     },
     Notice {
         text: String,
@@ -96,12 +129,14 @@ pub struct AgentSidebarState {
     pub settings_open: bool,
     pub launcher_open: bool,
     pub providers_open: bool,
+    pub swarm_open: bool,
     pub custom_form_open: bool,
     pub custom_endpoint_form_open: bool,
     pub editing_token_provider: Option<ProviderKind>,
     pub oauth_status: Option<String>,
     pub oauth_pending_url: Option<String>,
-    pub discovered_models: Vec<String>,
+    pub model_catalogs: HashMap<String, ModelCatalogState>,
+    pub model_dropdown_open: bool,
     pub running: bool,
     pub threads: Vec<AgentThread>,
     pub active_thread: usize,
@@ -109,6 +144,11 @@ pub struct AgentSidebarState {
     pub custom_store: CustomAgentStore,
     pub custom_endpoints: CustomEndpointStore,
     pub auth_store: ProviderAuthStore,
+    pub swarm_draft: SwarmConfig,
+    pub swarm_store: SwarmProfileStore,
+    pub feedback_store: FeedbackStore,
+    pub active_run_prompt: String,
+    pub active_run_tools: Vec<String>,
     next_thread_num: usize,
 }
 
@@ -118,9 +158,11 @@ impl Default for AgentSidebarState {
         let custom_store = CustomAgentStore::load_default();
         let custom_endpoints = CustomEndpointStore::load_default();
         let auth_store = ProviderAuthStore::load_default();
+        let swarm_store = SwarmProfileStore::load_default();
+        let feedback_store = FeedbackStore::load_default();
         let default_cfg = AgentRunConfig::default();
         // When no API key is exported, automatically default to the first installed CLI harness
-        // (e.g. Claude Code or Antigravity CLI) if present, otherwise Freehand.
+        // (e.g. Antigravity CLI or Codex CLI) if present, otherwise Freehand.
         let initial_harness = if default_cfg.provider == ProviderKind::BuiltInLocal {
             detected_clis
                 .iter()
@@ -131,18 +173,22 @@ impl Default for AgentSidebarState {
             HarnessKind::Freehand
         };
 
+        let swarm_draft =
+            SwarmConfig::for_profile(SwarmProfileKind::ProductComparison, initial_harness.clone());
         let first = AgentThread::new(initial_harness, default_cfg.provider, 1);
         Self {
             open: true,
             settings_open: false,
             launcher_open: false,
             providers_open: false,
+            swarm_open: false,
             custom_form_open: false,
             custom_endpoint_form_open: false,
             editing_token_provider: None,
             oauth_status: None,
             oauth_pending_url: None,
-            discovered_models: Vec::new(),
+            model_catalogs: HashMap::new(),
+            model_dropdown_open: false,
             running: false,
             threads: vec![first],
             active_thread: 0,
@@ -150,6 +196,11 @@ impl Default for AgentSidebarState {
             custom_store,
             custom_endpoints,
             auth_store,
+            swarm_draft,
+            swarm_store,
+            feedback_store,
+            active_run_prompt: String::new(),
+            active_run_tools: Vec::new(),
             next_thread_num: 2,
         }
     }
@@ -177,6 +228,80 @@ impl AgentSidebarState {
     pub fn active_mut(&mut self) -> &mut AgentThread {
         let idx = self.active_thread.min(self.threads.len().saturating_sub(1));
         &mut self.threads[idx]
+    }
+
+    pub fn active_discovery_target(&self) -> ModelDiscoveryTarget {
+        let cfg = &self.active().config;
+        match &cfg.harness {
+            HarnessKind::ExternalCli(cli) => ModelDiscoveryTarget::ExternalCli(*cli),
+            _ if cfg.provider == ProviderKind::CustomOpenAi => {
+                if let Some(ep) = &cfg.custom_endpoint {
+                    ModelDiscoveryTarget::CustomEndpoint {
+                        id: ep.id,
+                        name: ep.name.clone(),
+                        base_url: ep.base_url.clone(),
+                        api_key: ep.api_key.clone(),
+                    }
+                } else {
+                    ModelDiscoveryTarget::Provider(ProviderKind::CustomOpenAi)
+                }
+            }
+            _ => ModelDiscoveryTarget::Provider(cfg.provider),
+        }
+    }
+
+    pub fn active_model_catalog(&self) -> &ModelCatalogState {
+        let key = self.active_discovery_target().cache_key();
+        self.model_catalogs
+            .get(&key)
+            .unwrap_or(&ModelCatalogState::Idle)
+    }
+
+    pub fn active_discovered_models(&self) -> Vec<DiscoveredModel> {
+        match self.active_model_catalog() {
+            ModelCatalogState::Ready(models) => models.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn active_model_selection(&self) -> ModelSelection {
+        let target = self.active_discovery_target();
+        let key = target.cache_key();
+        let active_id = self.active().config.model.trim();
+        let models = self.active_discovered_models();
+        if let Some(found) = models.into_iter().find(|m| m.id == active_id) {
+            ModelSelection::Discovered {
+                provider_key: key,
+                model: found,
+            }
+        } else {
+            ModelSelection::Unselected
+        }
+    }
+
+    pub fn select_discovered_model(&mut self, model: &DiscoveredModel) {
+        self.active_mut().config.model = model.id.clone();
+        self.model_dropdown_open = false;
+    }
+
+    pub fn reconcile_model_for_target(&mut self, cache_key: &str, models: &[DiscoveredModel]) {
+        if models.is_empty() {
+            return;
+        }
+        if self.active_discovery_target().cache_key() != cache_key {
+            return;
+        }
+        let current = self.active().config.model.trim();
+        if !models.iter().any(|m| m.id == current) {
+            if cache_key == "cli:agy" {
+                let preferred = self.active().config.speed_profile.agy_model();
+                if let Some(found) = models.iter().find(|m| m.id == preferred) {
+                    self.active_mut().config.model = found.id.clone();
+                    return;
+                }
+            }
+            self.active_mut().config.model = models[0].id.clone();
+        }
     }
 
     pub fn spawn_thread(&mut self, harness: HarnessKind) -> usize {
@@ -216,6 +341,14 @@ impl AgentSidebarState {
                 provider.label(),
                 provider.default_model()
             ),
+            HarnessKind::Swarm(cfg) => format!(
+                "Swarm ready: {} ({} · {} workers, Coordinator: {}, Workers: {}).",
+                cfg.name,
+                cfg.hierarchy.label(),
+                cfg.enabled_workers().len(),
+                cfg.coordinator_harness.label(),
+                cfg.worker_harness.label(),
+            ),
         };
         let mut thread = AgentThread::new(harness, provider, num);
         thread.items.push(ThreadItem::Notice {
@@ -226,6 +359,7 @@ impl AgentSidebarState {
         self.active_thread = self.threads.len() - 1;
         self.launcher_open = false;
         self.providers_open = false;
+        self.swarm_open = false;
         self.custom_form_open = false;
         self.settings_open = false;
         self.active_thread
@@ -335,7 +469,6 @@ impl AgentSidebarState {
 
     pub fn all_harnesses(&self) -> Vec<HarnessKind> {
         let mut list = vec![
-            HarnessKind::ExternalCli(ExternalCliKind::ClaudeCode),
             HarnessKind::ExternalCli(ExternalCliKind::Antigravity),
             HarnessKind::ExternalCli(ExternalCliKind::Codex),
             HarnessKind::ExternalCli(ExternalCliKind::GeminiCli),

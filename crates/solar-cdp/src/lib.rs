@@ -41,4 +41,23 @@ mod tests {
         assert_eq!(err_msg.id, Some(9));
         assert_eq!(err_msg.error.unwrap().message, "Target closed");
     }
+
+    #[test]
+    fn viewport_metrics_enforce_realistic_screen_bounds_and_scale() {
+        let m = domains::compute_viewport_metrics(1014, 829, 2.0);
+        assert_eq!(m["width"], 1014);
+        assert_eq!(m["height"], 829);
+        assert_eq!(m["deviceScaleFactor"], 2.0);
+        assert_eq!(m["positionX"], 0);
+        assert_eq!(m["positionY"], 0);
+        assert!(m["screenWidth"].as_u64().unwrap() >= 1014);
+        assert!(m["screenHeight"].as_u64().unwrap() >= 829);
+        assert_eq!(m["screenOrientation"]["type"], "landscapePrimary");
+
+        // Large external display viewport must still have screen >= viewport
+        let wide = domains::compute_viewport_metrics(2560, 1440, 3.5);
+        assert_eq!(wide["deviceScaleFactor"], 2.0);
+        assert!(wide["screenWidth"].as_u64().unwrap() >= 2560);
+        assert!(wide["screenHeight"].as_u64().unwrap() >= 1440);
+    }
 }

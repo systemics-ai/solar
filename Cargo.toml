@@ -5,24 +5,33 @@ members = [
     "crates/solar-engine",
     "crates/solar-agent",
     "crates/solar-app",
+    "crates/solar-cef-helper",
     "crates/solar-mcp",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"
+block2 = "0.6"
+cef = "158.1.1"
 chrono = { version = "0.4", features = ["serde"] }
+core-foundation = "0.10"
 dirs = "6.0"
+dispatch2 = "0.3"
 futures-util = "0.3"
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSAppearance", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSGeometry", "NSObject", "NSString"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

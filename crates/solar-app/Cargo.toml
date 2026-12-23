@@ -2,7 +2,7 @@
 name = "solar-app"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 
 [[bin]]
 name = "solar"
@@ -10,11 +10,19 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+block2.workspace = true
+cef.workspace = true
 chrono.workspace = true
+core-foundation.workspace = true
 dirs.workspace = true
+dispatch2.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 image.workspace = true
+objc2.workspace = true
+objc2-app-kit.workspace = true
+objc2-foundation.workspace = true
+objc2-quartz-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 smallvec.workspace = true
