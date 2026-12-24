@@ -23,7 +23,7 @@ const KIMI_OAUTH_CLIENT_ID: &str = "17e5f671-d194-4dfb-9706-5516cb48c098";
 const KIMI_OAUTH_PLATFORM: &str = "kimi_cli";
 const KIMI_OAUTH_VERSION: &str = "1.3.0";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProviderAuthRecord {
     pub provider: ProviderKind,
     pub access_token: String,
@@ -38,14 +38,41 @@ pub struct ProviderAuthRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+impl std::fmt::Debug for ProviderAuthRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderAuthRecord")
+            .field("provider", &self.provider)
+            .field("access_token", &"[REDACTED]")
+            .field("auth_method", &self.auth_method)
+            .field("account_label", &self.account_label)
+            .field("refresh_token", &self.refresh_token.as_ref().map(|_| "[REDACTED]"))
+            .field("api_base_url", &self.api_base_url)
+            .field("model_override", &self.model_override)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
 /// Resolved authentication metadata for invoking a provider.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedProviderAuth {
     pub token: String,
     pub auth_method: String,
     pub api_base_url: Option<String>,
     pub model_override: Option<String>,
     pub account_label: Option<String>,
+}
+
+impl std::fmt::Debug for ResolvedProviderAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolvedProviderAuth")
+            .field("token", &"[REDACTED]")
+            .field("auth_method", &self.auth_method)
+            .field("api_base_url", &self.api_base_url)
+            .field("model_override", &self.model_override)
+            .field("account_label", &self.account_label)
+            .finish()
+    }
 }
 
 /// Persistent credential store (`~/Library/Application Support/Solar/provider_auth.json`, mode 0600)
@@ -132,16 +159,38 @@ impl ProviderAuthStore {
     fn persist(&self) {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(json) = serde_json::to_string_pretty(&self.records) {
-            let _ = std::fs::write(&self.path, json);
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &self.path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&self.records) {
+            let tmp_path = self.path.with_extension(format!("tmp.{}", std::process::id()));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(mut file) = opts.open(&tmp_path) {
+                use std::io::Write;
+                let ok = file.write_all(json.as_bytes()).is_ok() && file.flush().is_ok();
+                drop(file);
+                if ok {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &tmp_path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                    let _ = std::fs::rename(&tmp_path, &self.path);
+                } else {
+                    let _ = std::fs::remove_file(&tmp_path);
+                }
             }
         }
     }
@@ -1116,7 +1165,7 @@ async fn start_openrouter_pkce() -> Result<OAuthLaunch, String> {
 
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        let result = wait_for_callback_code(listener, Duration::from_secs(180)).await;
+        let result = wait_for_callback_code(listener, Duration::from_secs(180), None).await;
         match result {
             Ok(code) => {
                 let http = reqwest::Client::new();
@@ -1195,7 +1244,7 @@ async fn start_generic_pkce(
 
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
-        match wait_for_callback_code(listener, Duration::from_secs(180)).await {
+        match wait_for_callback_code(listener, Duration::from_secs(180), Some(&state)).await {
             Ok(code) => {
                 let http = reqwest::Client::new();
                 let resp = http
@@ -1213,13 +1262,21 @@ async fn start_generic_pkce(
                     Ok(r) if r.status().is_success() => {
                         let json: serde_json::Value = r.json().await.unwrap_or_default();
                         if let Some(tok) = json.get("access_token").and_then(|v| v.as_str()) {
+                            let refresh_token = json
+                                .get("refresh_token")
+                                .and_then(|v| v.as_str())
+                                .map(str::to_owned);
                             let mut store = ProviderAuthStore::load_default();
-                            let rec = store.save_token(
+                            let rec = store.save_record(ProviderAuthRecord {
                                 provider,
-                                tok,
-                                "oauth_pkce",
-                                Some(format!("{} OAuth", provider.label())),
-                            );
+                                access_token: tok.trim().to_owned(),
+                                auth_method: "oauth_pkce".into(),
+                                account_label: Some(format!("{} OAuth", provider.label())),
+                                refresh_token,
+                                api_base_url: None,
+                                model_override: None,
+                                updated_at: Utc::now(),
+                            });
                             let _ = tx.send(Ok(rec));
                         } else {
                             let _ = tx.send(Err("OAuth token response missing access_token".into()));
@@ -1245,9 +1302,30 @@ async fn start_generic_pkce(
     })
 }
 
+pub fn extract_validated_oauth_code(
+    callback_path: &str,
+    expected_state: Option<&str>,
+) -> Result<String, String> {
+    let parsed = url::Url::parse(&format!("http://127.0.0.1{callback_path}"))
+        .map_err(|e| format!("Invalid callback URL: {e}"))?;
+    if let Some(expected) = expected_state {
+        let actual = parsed
+            .query_pairs()
+            .find_map(|(k, v)| (k == "state").then(|| v.into_owned()));
+        if actual.as_deref() != Some(expected) {
+            return Err("OAuth callback state mismatch (possible CSRF)".to_owned());
+        }
+    }
+    parsed
+        .query_pairs()
+        .find_map(|(k, v)| (k == "code").then(|| v.into_owned()))
+        .ok_or_else(|| "OAuth callback did not contain a `code` parameter".to_owned())
+}
+
 async fn wait_for_callback_code(
     listener: TcpListener,
     timeout: Duration,
+    expected_state: Option<&str>,
 ) -> Result<String, String> {
     let (mut stream, _) = tokio::time::timeout(timeout, listener.accept())
         .await
@@ -1266,16 +1344,12 @@ async fn wait_for_callback_code(
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/");
 
-    let parsed = url::Url::parse(&format!("http://127.0.0.1{path}"))
-        .map_err(|e| format!("Invalid callback URL: {e}"))?;
-    let code = parsed
-        .query_pairs()
-        .find_map(|(k, v)| (k == "code").then(|| v.into_owned()));
+    let result = extract_validated_oauth_code(path, expected_state);
 
-    let html = if code.is_some() {
+    let html = if result.is_ok() {
         "<!doctype html><html><body style='font-family:-apple-system,sans-serif;display:flex;height:100vh;align-items:center;justify-content:center;background:#141417;color:#f8f8fa'><div style='text-align:center'><h2 style='color:#F5A939'>Connected to Solar</h2><p style='color:#a6a6b0'>Authentication complete. You can close this tab and return to Solar Agents.</p></div></body></html>"
     } else {
-        "<!doctype html><html><body style='font-family:-apple-system,sans-serif;display:flex;height:100vh;align-items:center;justify-content:center;background:#141417;color:#f8f8fa'><div style='text-align:center'><h2>Sign-in incomplete</h2><p style='color:#a6a6b0'>No authorization code was received.</p></div></body></html>"
+        "<!doctype html><html><body style='font-family:-apple-system,sans-serif;display:flex;height:100vh;align-items:center;justify-content:center;background:#141417;color:#f8f8fa'><div style='text-align:center'><h2>Sign-in incomplete</h2><p style='color:#a6a6b0'>Authorization code missing or state check failed.</p></div></body></html>"
     };
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1285,7 +1359,7 @@ async fn wait_for_callback_code(
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.shutdown().await;
 
-    code.ok_or_else(|| "OAuth callback did not contain a `code` parameter".to_owned())
+    result
 }
 
 /// Pure-Rust SHA-256 (FIPS 180-4) for RFC 7636 PKCE S256 without external dependencies.

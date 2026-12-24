@@ -510,4 +510,48 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n";
             vec!["--model", "gemini-4-carbon-low"]
         );
     }
+
+    #[test]
+    fn oauth_debug_redacts_secrets_and_validates_csrf_state() {
+        let rec = oauth::ProviderAuthRecord {
+            provider: ProviderKind::OpenRouter,
+            access_token: "secret-access-token".into(),
+            auth_method: "oauth_pkce".into(),
+            account_label: Some("acct".into()),
+            refresh_token: Some("secret-refresh-token".into()),
+            api_base_url: None,
+            model_override: None,
+            updated_at: chrono::Utc::now(),
+        };
+        let rec_dbg = format!("{rec:?}");
+        assert!(rec_dbg.contains("[REDACTED]"));
+        assert!(!rec_dbg.contains("secret-access-token"));
+        assert!(!rec_dbg.contains("secret-refresh-token"));
+
+        let res = oauth::ResolvedProviderAuth {
+            token: "secret-resolved-token".into(),
+            auth_method: "env".into(),
+            api_base_url: None,
+            model_override: None,
+            account_label: None,
+        };
+        let res_dbg = format!("{res:?}");
+        assert!(res_dbg.contains("[REDACTED]"));
+        assert!(!res_dbg.contains("secret-resolved-token"));
+
+        assert_eq!(
+            oauth::extract_validated_oauth_code("/callback?code=abc123&state=ok", Some("ok"))
+                .unwrap(),
+            "abc123"
+        );
+        assert!(
+            oauth::extract_validated_oauth_code("/callback?code=abc123&state=bad", Some("ok"))
+                .is_err()
+        );
+        assert!(oauth::extract_validated_oauth_code("/callback?code=abc123", Some("ok")).is_err());
+        assert_eq!(
+            oauth::extract_validated_oauth_code("/callback?code=abc123", None).unwrap(),
+            "abc123"
+        );
+    }
 }

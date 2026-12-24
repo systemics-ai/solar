@@ -33,7 +33,7 @@ mkdir -p "$STAGE/dmg/.background" "$STAGE/pkg-root/Applications" "$STAGE/pkg-res
 # ---------------------------------------------------------------------------
 echo "==> Creating macOS DMG installer: $DMG_FINAL"
 python3 "$ROOT/scripts/make_dmg_background.py" "$STAGE/dmg/.background/background.png"
-cp -R "$APP" "$STAGE/dmg/Solar.app"
+ditto "$APP" "$STAGE/dmg/Solar.app"
 ln -s /Applications "$STAGE/dmg/Applications"
 cp "$ROOT/crates/solar-app/Resources/AppIcon.icns" "$STAGE/dmg/.VolumeIcon.icns"
 
@@ -95,7 +95,7 @@ echo "    Verified DMG: $DMG_FINAL ($(du -h "$DMG_FINAL" | awk '{print $1}'))"
 # 2. Guided Native macOS Installer (.pkg)
 # ---------------------------------------------------------------------------
 echo "==> Creating macOS PKG installer: $PKG_FINAL"
-cp -R "$APP" "$STAGE/pkg-root/Applications/Solar.app"
+ditto "$APP" "$STAGE/pkg-root/Applications/Solar.app"
 
 # Component plist: disable relocation so macOS always installs to /Applications/Solar.app
 cat > "$STAGE/component.plist" <<'PLIST'
@@ -174,14 +174,7 @@ cat > "$STAGE/pkg-resources/conclusion.html" <<HTML
 </html>
 HTML
 
-cat > "$STAGE/pkg-resources/license.txt" <<'LIC'
-Apache License, Version 2.0
-Copyright (c) Solar Contributors
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
-LIC
+cp "$ROOT/LICENSE" "$STAGE/pkg-resources/license.txt"
 
 cat > "$STAGE/distribution.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
@@ -221,6 +214,18 @@ if [ -n "${INSTALLER_IDENTITY:-}" ]; then
 fi
 productbuild "${PRODUCTBUILD_ARGS[@]}" "$PKG_FINAL" >/dev/null
 echo "    Built PKG:    $PKG_FINAL ($(du -h "$PKG_FINAL" | awk '{print $1}'))"
+
+# Optional Apple notarization & stapling (set APPLE_NOTARY_PROFILE to a notarytool keychain profile)
+if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
+  echo "==> Notarizing DMG with profile: $APPLE_NOTARY_PROFILE"
+  xcrun notarytool submit "$DMG_FINAL" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+  xcrun stapler staple "$DMG_FINAL"
+  if [ -n "${INSTALLER_IDENTITY:-}" ]; then
+    echo "==> Notarizing PKG with profile: $APPLE_NOTARY_PROFILE"
+    xcrun notarytool submit "$PKG_FINAL" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$PKG_FINAL"
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # 3. Checksums & cleanup

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  macos-test:
+    runs-on: macos-14
+    env:
+      CEF_PATH: ${{ github.workspace }}/.cache/cef-158
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.CEF_PATH }}
+          key: cef-158-macos-arm64
+
+      - name: Fetch CEF 158
+        run: bash scripts/fetch_cef.sh
+
+      - name: Run workspace tests
+        run: cargo test --workspace

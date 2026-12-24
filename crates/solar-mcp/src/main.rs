@@ -17,6 +17,8 @@ struct RuntimeDiscovery {
     cdp_ws_url: Option<String>,
     cdp_http_url: Option<String>,
     control_http_url: Option<String>,
+    #[serde(default)]
+    control_token: Option<String>,
     debug_port: Option<u16>,
     host_pid: Option<u32>,
     app_pid: Option<u32>,
@@ -37,30 +39,37 @@ struct SolarBridge {
     cdp_ws_url: String,
     cdp_http_url: String,
     control_http_url: Option<String>,
+    control_token: Option<String>,
     client: CdpClient,
     active_target_id: Option<String>,
     active_session_id: Option<String>,
 }
 
 impl SolarBridge {
-    async fn discover_endpoints() -> Result<(String, String, Option<String>)> {
+    async fn discover_endpoints() -> Result<(String, String, Option<String>, Option<String>)> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(2))
             .build()?;
 
-        // 1. Explicit SOLAR_CDP_URL env var (also keep control_http_url from SOLAR_CONTROL_URL or runtime.json)
+        // 1. Explicit SOLAR_CDP_URL env var (also keep control_http_url & token from env or runtime.json)
         if let Ok(ws) = std::env::var("SOLAR_CDP_URL")
             && !ws.trim().is_empty()
         {
             let http_url = ws_to_http_base(&ws).unwrap_or_else(|| "http://127.0.0.1:9222".into());
             let env_ctrl = std::env::var("SOLAR_CONTROL_URL").ok();
+            let env_tok = std::env::var("SOLAR_CONTROL_TOKEN").ok();
             let disc = load_runtime_discovery();
             let ctrl = resolve_control_url_from_discovery(
                 &http_url,
                 env_ctrl.as_deref(),
                 disc.as_ref(),
             );
-            return Ok((ws.trim().to_owned(), http_url, ctrl));
+            let tok = resolve_control_token_from_discovery(
+                &http_url,
+                env_tok.as_deref(),
+                disc.as_ref(),
+            );
+            return Ok((ws.trim().to_owned(), http_url, ctrl, tok));
         }
 
         // 2. Solar runtime.json discovery file
@@ -76,7 +85,7 @@ impl SolarBridge {
             && let Ok(v) = ver.json::<Value>().await
             && let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str)
         {
-            return Ok((ws.to_owned(), http_url, disc.control_http_url));
+            return Ok((ws.to_owned(), http_url, disc.control_http_url, disc.control_token));
         }
 
         // 3. Fallback: inspect running Solar Chromium host process for --remote-debugging-port
@@ -87,7 +96,7 @@ impl SolarBridge {
                 && let Ok(v) = ver.json::<Value>().await
                 && let Some(ws) = v.get("webSocketDebuggerUrl").and_then(Value::as_str)
             {
-                return Ok((ws.to_owned(), http_url, None));
+                return Ok((ws.to_owned(), http_url, None, None));
             }
         }
 
@@ -97,12 +106,13 @@ impl SolarBridge {
     }
 
     async fn connect() -> Result<Self> {
-        let (ws_url, http_url, control_http_url) = Self::discover_endpoints().await?;
+        let (ws_url, http_url, control_http_url, control_token) = Self::discover_endpoints().await?;
         let client = CdpClient::connect(&ws_url).await?;
         Ok(Self {
             cdp_ws_url: ws_url,
             cdp_http_url: http_url,
             control_http_url,
+            control_token,
             client,
             active_target_id: None,
             active_session_id: None,
@@ -119,11 +129,13 @@ impl SolarBridge {
             } else {
                 url
             };
-            let resp = http
+            let mut req = http
                 .post(format!("{ctrl}/tabs/open"))
-                .json(&json!({ "url": target_url }))
-                .send()
-                .await?;
+                .json(&json!({ "url": target_url }));
+            if let Some(tok) = self.control_token.as_deref().filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req.send().await?;
             if !resp.status().is_success() {
                 return Err(anyhow!("Solar control API /tabs/open failed: HTTP {}", resp.status()));
             }
@@ -334,6 +346,7 @@ impl SolarBridge {
         &mut self,
         selector: Option<&str>,
         text: Option<&str>,
+        index: Option<usize>,
         coords: Option<(f64, f64)>,
         target_id: Option<&str>,
     ) -> Result<Value> {
@@ -341,6 +354,39 @@ impl SolarBridge {
         let (_, sid) = self.ensure_session(target_id).await?;
         let (x, y, matched) = if let Some((cx, cy)) = coords {
             (cx, cy, format!("coords({cx},{cy})"))
+        } else if let Some(idx) = index {
+            if idx == 0 {
+                return Err(anyhow!("Snapshot element `index` is 1-based (>= 1)"));
+            }
+            let js = format!(
+                r#"(() => {{
+                    const isVisible = (el) => {{
+                        const r = el.getBoundingClientRect();
+                        if (r.width < 2 || r.height < 2) return false;
+                        const s = getComputedStyle(el);
+                        return s.display !== 'none' && s.visibility !== 'hidden' && parseFloat(s.opacity || '1') > 0;
+                    }};
+                    const nodes = Array.from(document.querySelectorAll('a,button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[contenteditable="true"]')).filter(isVisible);
+                    const el = nodes[{zero_idx}];
+                    if (!el) return {{ ok: false, count: nodes.length }};
+                    el.scrollIntoView({{ block: 'center', inline: 'center' }});
+                    const r = el.getBoundingClientRect();
+                    return {{ ok: true, x: r.left + r.width / 2, y: r.top + r.height / 2, label: (el.innerText || el.getAttribute('aria-label') || el.tagName).trim().slice(0, 60) }};
+                }})()"#,
+                zero_idx = idx - 1
+            );
+            let res = self.client.runtime_evaluate(&sid, &js).await?;
+            if !res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                let count = res.get("count").and_then(Value::as_u64).unwrap_or(0);
+                return Err(anyhow!(
+                    "Snapshot index {idx} out of range ({count} visible interactive elements)"
+                ));
+            }
+            (
+                res["x"].as_f64().unwrap_or(0.0),
+                res["y"].as_f64().unwrap_or(0.0),
+                res["label"].as_str().unwrap_or("element").to_owned(),
+            )
         } else if let Some(sel) = selector {
             let sel_json = serde_json::to_string(sel)?;
             let js = format!(
@@ -389,7 +435,9 @@ impl SolarBridge {
                 res["label"].as_str().unwrap_or(needle).to_owned(),
             )
         } else {
-            return Err(anyhow!("Provide one of `selector`, `text`, or `x`/`y`"));
+            return Err(anyhow!(
+                "Provide one of `selector`, `text`, `index`, or `x`/`y`"
+            ));
         };
 
         self.client
@@ -625,6 +673,369 @@ impl SolarBridge {
         }
         Ok(res)
     }
+
+    async fn scroll(
+        &mut self,
+        selector: Option<&str>,
+        dx: f64,
+        dy: f64,
+        to: Option<&str>,
+        target_id: Option<&str>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let (_, sid) = self.ensure_session(target_id).await?;
+        let sel_json = serde_json::to_string(&selector)?;
+        let to_json = serde_json::to_string(&to)?;
+        let js = format!(
+            r#"(() => {{
+                const sel = {sel_json};
+                const to = {to_json};
+                const el = sel ? document.querySelector(sel) : null;
+                if (sel && !el) return {{ ok: false, error: 'Selector not found: ' + sel }};
+                if (el) {{
+                    if (to === 'top') el.scrollTop = 0;
+                    else if (to === 'bottom') el.scrollTop = el.scrollHeight;
+                    else el.scrollBy({dx}, {dy});
+                    return {{
+                        ok: true,
+                        scrolled: sel,
+                        scrollX: Math.round(el.scrollLeft),
+                        scrollY: Math.round(el.scrollTop),
+                        scrollHeight: Math.round(el.scrollHeight),
+                        clientHeight: Math.round(el.clientHeight)
+                    }};
+                }}
+                if (to === 'top') window.scrollTo(0, 0);
+                else if (to === 'bottom') window.scrollTo(0, document.documentElement.scrollHeight || document.body?.scrollHeight || 0);
+                else window.scrollBy({dx}, {dy});
+                return {{
+                    ok: true,
+                    scrolled: 'window',
+                    scrollX: Math.round(window.scrollX),
+                    scrollY: Math.round(window.scrollY),
+                    scrollHeight: Math.round(document.documentElement.scrollHeight || document.body?.scrollHeight || 0),
+                    clientHeight: Math.round(window.innerHeight || document.documentElement.clientHeight || 0)
+                }};
+            }})()"#
+        );
+        let mut res = self.client.runtime_evaluate(&sid, &js).await?;
+        if !res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            let msg = res
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Scroll failed");
+            return Err(anyhow!("{msg}"));
+        }
+        if let Some(obj) = res.as_object_mut() {
+            obj.remove("ok");
+            obj.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
+        }
+        Ok(res)
+    }
+
+    async fn select_option(
+        &mut self,
+        selector: &str,
+        value: &str,
+        target_id: Option<&str>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let (_, sid) = self.ensure_session(target_id).await?;
+        let sel_json = serde_json::to_string(selector)?;
+        let val_json = serde_json::to_string(value)?;
+        let js = format!(
+            r#"(() => {{
+                const el = document.querySelector({sel_json});
+                if (!el) return {{ ok: false, error: 'Selector not found' }};
+                const targetVal = {val_json};
+                if (el.tagName === 'SELECT') {{
+                    const lower = targetVal.trim().toLowerCase();
+                    const opt = Array.from(el.options).find(o => o.value === targetVal)
+                        || Array.from(el.options).find(o => (o.textContent || '').trim().toLowerCase() === lower);
+                    if (!opt) return {{ ok: false, error: 'Option not found: ' + targetVal }};
+                    el.value = opt.value;
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    return {{ ok: true, tag: 'select', value: el.value, label: (opt.textContent || '').trim() }};
+                }}
+                if (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')) {{
+                    const lower = targetVal.trim().toLowerCase();
+                    const desired = lower === 'toggle' ? !el.checked : (lower === 'true' || lower === '1' || lower === 'on' || lower === 'checked');
+                    if (el.checked !== desired) {{
+                        el.checked = desired;
+                    }}
+                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    return {{ ok: true, tag: el.type, checked: el.checked, value: el.value }};
+                }}
+                return {{ ok: false, error: 'Element is not a <select>, checkbox, or radio input' }};
+            }})()"#
+        );
+        let mut res = self.client.runtime_evaluate(&sid, &js).await?;
+        if !res.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+            let msg = res
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("Select failed");
+            return Err(anyhow!("{msg}: {selector}"));
+        }
+        if let Some(obj) = res.as_object_mut() {
+            obj.remove("ok");
+            obj.insert("selector".into(), json!(selector));
+            obj.insert("elapsed_ms".into(), json!(started.elapsed().as_millis() as u64));
+        }
+        Ok(res)
+    }
+
+    async fn activate_tab(&mut self, target_id: &str) -> Result<Value> {
+        let started = Instant::now();
+        self.client.activate_target(target_id).await?;
+        let sid = self.client.attach_to_target(target_id).await?;
+        let _ = self.client.page_enable(&sid).await;
+        self.active_target_id = Some(target_id.to_owned());
+        self.active_session_id = Some(sid.clone());
+        let meta = self.page_meta(&sid).await.unwrap_or_else(|_| json!({}));
+        Ok(json!({
+            "activated": true,
+            "target_id": target_id,
+            "url": meta.get("url"),
+            "title": meta.get("title"),
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+    }
+
+    async fn close_tab(&mut self, target_id: &str) -> Result<Value> {
+        let started = Instant::now();
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        let closed = match http
+            .get(format!("{}/json/close/{}", self.cdp_http_url, target_id))
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => true,
+            _ => self.client.close_target(target_id).await.unwrap_or(false),
+        };
+        if self.active_target_id.as_deref() == Some(target_id) {
+            self.active_target_id = None;
+            self.active_session_id = None;
+        }
+        if !closed {
+            return Err(anyhow!("Failed to close tab target: {target_id}"));
+        }
+        Ok(json!({
+            "closed": true,
+            "target_id": target_id,
+            "elapsed_ms": started.elapsed().as_millis() as u64
+        }))
+    }
+
+    async fn run_steps(
+        &mut self,
+        steps: &[Value],
+        stop_on_error: bool,
+        snapshot_after: bool,
+        target_id: Option<&str>,
+    ) -> Result<Value> {
+        let started = Instant::now();
+        let mut cur_target = target_id.map(str::to_owned);
+        let mut results = Vec::with_capacity(steps.len());
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+
+        for (idx, step) in steps.iter().enumerate() {
+            let action = step
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let step_tid = step
+                .get("target_id")
+                .and_then(Value::as_str)
+                .or(cur_target.as_deref())
+                .map(str::to_owned);
+            let step_started = Instant::now();
+
+            let res: Result<Value> = match action {
+                "open_tab" => {
+                    let url = step.get("url").and_then(Value::as_str).unwrap_or("about:blank");
+                    let out = self.open_tab(url).await;
+                    if let Ok(ref v) = out
+                        && let Some(tid) = v.get("target_id").and_then(Value::as_str)
+                    {
+                        cur_target = Some(tid.to_owned());
+                    }
+                    out
+                }
+                "activate_tab" => {
+                    let tid = step
+                        .get("target_id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("activate_tab requires target_id"))?;
+                    let out = self.activate_tab(tid).await;
+                    if out.is_ok() {
+                        cur_target = Some(tid.to_owned());
+                    }
+                    out
+                }
+                "close_tab" => {
+                    let tid = step_tid
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("close_tab requires target_id"))?;
+                    let out = self.close_tab(tid).await;
+                    if out.is_ok() && cur_target.as_deref() == Some(tid) {
+                        cur_target = None;
+                    }
+                    out
+                }
+                "navigate" => {
+                    let url = step.get("url").and_then(Value::as_str).unwrap_or("about:blank");
+                    self.navigate(url, step_tid.as_deref()).await
+                }
+                "click" => {
+                    let coords = match (
+                        step.get("x").and_then(Value::as_f64),
+                        step.get("y").and_then(Value::as_f64),
+                    ) {
+                        (Some(x), Some(y)) => Some((x, y)),
+                        _ => None,
+                    };
+                    let index = step.get("index").and_then(Value::as_u64).map(|n| n as usize);
+                    self.click(
+                        step.get("selector").and_then(Value::as_str),
+                        step.get("text").and_then(Value::as_str),
+                        index,
+                        coords,
+                        step_tid.as_deref(),
+                    )
+                    .await
+                }
+                "type" => {
+                    self.type_text(
+                        step.get("text").and_then(Value::as_str).unwrap_or(""),
+                        step.get("selector").and_then(Value::as_str),
+                        step.get("clear").and_then(Value::as_bool).unwrap_or(false),
+                        step.get("submit").and_then(Value::as_bool).unwrap_or(false),
+                        step_tid.as_deref(),
+                    )
+                    .await
+                }
+                "press_key" => {
+                    let key = step.get("key").and_then(Value::as_str).unwrap_or("Enter");
+                    let mods = step.get("modifiers").and_then(Value::as_i64).unwrap_or(0) as i32;
+                    self.press_key(key, mods, step_tid.as_deref()).await
+                }
+                "scroll" => {
+                    let dx = step.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+                    let dy = step.get("dy").and_then(Value::as_f64).unwrap_or(500.0);
+                    self.scroll(
+                        step.get("selector").and_then(Value::as_str),
+                        dx,
+                        dy,
+                        step.get("to").and_then(Value::as_str),
+                        step_tid.as_deref(),
+                    )
+                    .await
+                }
+                "select" => {
+                    let sel = step
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("select requires selector"))?;
+                    let val = step
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("select requires value"))?;
+                    self.select_option(sel, val, step_tid.as_deref()).await
+                }
+                "wait_for" => {
+                    self.wait_for(
+                        step.get("selector").and_then(Value::as_str),
+                        step.get("text").and_then(Value::as_str),
+                        step.get("url_contains").and_then(Value::as_str),
+                        step.get("timeout_ms").and_then(Value::as_u64).unwrap_or(5000),
+                        step_tid.as_deref(),
+                    )
+                    .await
+                }
+                "assert" => {
+                    let out = self.assert_ui(step, step_tid.as_deref()).await?;
+                    if out.get("passed").and_then(Value::as_bool).unwrap_or(false) {
+                        Ok(out)
+                    } else {
+                        Err(anyhow!("{}", serde_json::to_string(&out)?))
+                    }
+                }
+                "eval" => {
+                    let expr = step
+                        .get("expression")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("eval requires expression"))?;
+                    self.eval_js(expr, step_tid.as_deref()).await
+                }
+                "snapshot" => {
+                    let max_el = step
+                        .get("max_elements")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(60)
+                        .min(200) as usize;
+                    self.snapshot(step_tid.as_deref(), max_el).await
+                }
+                "screenshot" => {
+                    let out_path = step
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .unwrap_or("/tmp/solar-ui-test.png");
+                    let (png, ms) = self.screenshot(Some(out_path), step_tid.as_deref()).await?;
+                    Ok(json!({ "path": out_path, "bytes": png.len(), "elapsed_ms": ms }))
+                }
+                other => Err(anyhow!("Unknown step action: {other}")),
+            };
+
+            let ms = step_started.elapsed().as_millis() as u64;
+            match res {
+                Ok(data) => {
+                    completed += 1;
+                    results.push(json!({
+                        "index": idx + 1,
+                        "action": action,
+                        "ok": true,
+                        "elapsed_ms": ms,
+                        "result": data
+                    }));
+                }
+                Err(err) => {
+                    failed += 1;
+                    results.push(json!({
+                        "index": idx + 1,
+                        "action": action,
+                        "ok": false,
+                        "elapsed_ms": ms,
+                        "error": err.to_string()
+                    }));
+                    if stop_on_error {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut out = json!({
+            "ok": failed == 0,
+            "completed": completed,
+            "failed": failed,
+            "total": steps.len(),
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "steps": results
+        });
+        if snapshot_after
+            && let Ok(snap) = self.snapshot(cur_target.as_deref(), 60).await
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("final_snapshot".into(), snap);
+        }
+        Ok(out)
+    }
 }
 
 fn ws_to_http_base(ws_url: &str) -> Option<String> {
@@ -658,6 +1069,21 @@ fn resolve_control_url_from_discovery(
         .map(str::to_owned)
 }
 
+fn resolve_control_token_from_discovery(
+    http_url: &str,
+    env_tok: Option<&str>,
+    disc: Option<&RuntimeDiscovery>,
+) -> Option<String> {
+    if let Some(t) = env_tok.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(t.to_owned());
+    }
+    disc.filter(|d| d.cdp_http_url.as_deref() == Some(http_url))
+        .and_then(|d| d.control_token.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 #[derive(Debug, Default, PartialEq)]
 struct CliFlags {
     positionals: Vec<String>,
@@ -665,12 +1091,18 @@ struct CliFlags {
     selector: Option<String>,
     text: Option<String>,
     url: Option<String>,
+    to: Option<String>,
     xy: Option<(f64, f64)>,
+    dx: f64,
+    dy: Option<f64>,
+    index: Option<usize>,
     max: Option<usize>,
     timeout_ms: Option<u64>,
     modifiers: i32,
     clear: bool,
     submit: bool,
+    snapshot: bool,
+    continue_on_error: bool,
 }
 
 fn parse_cli_flags(args: &[String]) -> Result<CliFlags> {
@@ -693,6 +1125,25 @@ fn parse_cli_flags(args: &[String]) -> Result<CliFlags> {
             "--url" => {
                 i += 1;
                 flags.url = Some(args.get(i).ok_or_else(|| anyhow!("--url requires a value"))?.clone());
+            }
+            "--to" => {
+                i += 1;
+                flags.to = Some(args.get(i).ok_or_else(|| anyhow!("--to requires top or bottom"))?.clone());
+            }
+            "--dx" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| anyhow!("--dx requires a number"))?;
+                flags.dx = raw.parse().map_err(|_| anyhow!("Invalid --dx value: {raw}"))?;
+            }
+            "--dy" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| anyhow!("--dy requires a number"))?;
+                flags.dy = Some(raw.parse().map_err(|_| anyhow!("Invalid --dy value: {raw}"))?);
+            }
+            "--index" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| anyhow!("--index requires a 1-based integer"))?;
+                flags.index = Some(raw.parse().map_err(|_| anyhow!("Invalid --index value: {raw}"))?);
             }
             "--xy" => {
                 i += 1;
@@ -719,6 +1170,8 @@ fn parse_cli_flags(args: &[String]) -> Result<CliFlags> {
             }
             "--clear" => flags.clear = true,
             "--submit" => flags.submit = true,
+            "--snapshot" => flags.snapshot = true,
+            "--continue-on-error" => flags.continue_on_error = true,
             other => flags.positionals.push(other.to_owned()),
         }
         i += 1;
@@ -789,12 +1242,13 @@ fn mcp_tools_manifest() -> Value {
         },
         {
             "name": "solar_click",
-            "description": "Click a UI element in Solar by CSS selector, visible text label, or (x, y) coordinates.",
+            "description": "Click a UI element in Solar by CSS selector, visible text label, 1-based snapshot index, or (x, y) coordinates.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "selector": { "type": "string" },
                     "text": { "type": "string" },
+                    "index": { "type": "integer", "description": "1-based index from solar_snapshot interactive elements" },
                     "x": { "type": "number" },
                     "y": { "type": "number" },
                     "target_id": { "type": "string" }
@@ -881,6 +1335,78 @@ fn mcp_tools_manifest() -> Value {
                     "target_id": { "type": "string" }
                 }
             }
+        },
+        {
+            "name": "solar_scroll",
+            "description": "Scroll the active Solar page or a specific scrollable container by (dx, dy) pixels or jump to top/bottom.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "dx": { "type": "number", "default": 0 },
+                    "dy": { "type": "number", "default": 500 },
+                    "to": { "type": "string", "enum": ["top", "bottom"] },
+                    "target_id": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "solar_select",
+            "description": "Select a <select> option by value or visible label, or set/toggle a checkbox or radio input ('true', 'false', 'toggle').",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "selector": { "type": "string" },
+                    "value": { "type": "string" },
+                    "target_id": { "type": "string" }
+                },
+                "required": ["selector", "value"]
+            }
+        },
+        {
+            "name": "solar_activate_tab",
+            "description": "Focus/activate an open Solar tab by target_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_id": { "type": "string" }
+                },
+                "required": ["target_id"]
+            }
+        },
+        {
+            "name": "solar_close_tab",
+            "description": "Close an open Solar tab cleanly by target_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_id": { "type": "string" }
+                },
+                "required": ["target_id"]
+            }
+        },
+        {
+            "name": "solar_run_steps",
+            "description": "Execute a batch of browser actions (open_tab, navigate, click, type, press_key, scroll, select, wait_for, assert, eval, snapshot, activate_tab, close_tab, screenshot) in ONE round-trip over a persistent CDP session.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "steps": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "action": { "type": "string" }
+                            },
+                            "required": ["action"]
+                        }
+                    },
+                    "stop_on_error": { "type": "boolean", "default": true },
+                    "snapshot_after": { "type": "boolean", "default": false },
+                    "target_id": { "type": "string" }
+                },
+                "required": ["steps"]
+            }
         }
     ])
 }
@@ -938,11 +1464,12 @@ async fn execute_tool(
         "solar_click" => {
             let selector = args.get("selector").and_then(Value::as_str);
             let text = args.get("text").and_then(Value::as_str);
+            let index = args.get("index").and_then(Value::as_u64).map(|n| n as usize);
             let coords = match (args.get("x").and_then(Value::as_f64), args.get("y").and_then(Value::as_f64)) {
                 (Some(x), Some(y)) => Some((x, y)),
                 _ => None,
             };
-            Ok(text_content(&b.click(selector, text, coords, tid).await?))
+            Ok(text_content(&b.click(selector, text, index, coords, tid).await?))
         }
         "solar_type" => {
             let text = args
@@ -1003,6 +1530,55 @@ async fn execute_tool(
         "solar_assert_ui" => {
             let res = b.assert_ui(args, tid).await?;
             let is_err = !res.get("passed").and_then(Value::as_bool).unwrap_or(false);
+            Ok(json!({
+                "isError": is_err,
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&res)?
+                }]
+            }))
+        }
+        "solar_scroll" => {
+            let selector = args.get("selector").and_then(Value::as_str);
+            let dx = args.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+            let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(500.0);
+            let to = args.get("to").and_then(Value::as_str);
+            Ok(text_content(&b.scroll(selector, dx, dy, to, tid).await?))
+        }
+        "solar_select" => {
+            let selector = args
+                .get("selector")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required `selector`"))?;
+            let value = args
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("Missing required `value`"))?;
+            Ok(text_content(&b.select_option(selector, value, tid).await?))
+        }
+        "solar_activate_tab" => {
+            let target = tid.ok_or_else(|| anyhow!("Missing required `target_id`"))?;
+            Ok(text_content(&b.activate_tab(target).await?))
+        }
+        "solar_close_tab" => {
+            let target = tid.ok_or_else(|| anyhow!("Missing required `target_id`"))?;
+            Ok(text_content(&b.close_tab(target).await?))
+        }
+        "solar_run_steps" => {
+            let steps = args
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(|| anyhow!("Missing required `steps` array"))?;
+            let stop_on_error = args
+                .get("stop_on_error")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let snapshot_after = args
+                .get("snapshot_after")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let res = b.run_steps(steps, stop_on_error, snapshot_after, tid).await?;
+            let is_err = !res.get("ok").and_then(Value::as_bool).unwrap_or(false);
             Ok(json!({
                 "isError": is_err,
                 "content": [{
@@ -1139,10 +1715,12 @@ async fn run_ui_test_suite(path: &str) -> Result<()> {
                     (Some(x), Some(y)) => Some((x, y)),
                     _ => None,
                 };
+                let index = step.get("index").and_then(Value::as_u64).map(|n| n as usize);
                 bridge
                     .click(
                         step.get("selector").and_then(Value::as_str),
                         step.get("text").and_then(Value::as_str),
+                        index,
                         coords,
                         None,
                     )
@@ -1182,6 +1760,63 @@ async fn run_ui_test_suite(path: &str) -> Result<()> {
                 } else {
                     Err(anyhow!("{}", serde_json::to_string(&out)?))
                 }
+            }
+            "scroll" => {
+                let dx = step.get("dx").and_then(Value::as_f64).unwrap_or(0.0);
+                let dy = step.get("dy").and_then(Value::as_f64).unwrap_or(500.0);
+                bridge
+                    .scroll(
+                        step.get("selector").and_then(Value::as_str),
+                        dx,
+                        dy,
+                        step.get("to").and_then(Value::as_str),
+                        None,
+                    )
+                    .await
+            }
+            "select" => {
+                let sel = step
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("select step requires selector"))?;
+                let val = step
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("select step requires value"))?;
+                bridge.select_option(sel, val, None).await
+            }
+            "eval" => {
+                let expr = step
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("eval step requires expression"))?;
+                bridge.eval_js(expr, None).await
+            }
+            "snapshot" => {
+                let max_el = step
+                    .get("max_elements")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60)
+                    .min(200) as usize;
+                bridge.snapshot(None, max_el).await
+            }
+            "open_tab" => {
+                let url = step.get("url").and_then(Value::as_str).unwrap_or("about:blank");
+                bridge.open_tab(url).await
+            }
+            "activate_tab" => {
+                let tid = step
+                    .get("target_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("activate_tab step requires target_id"))?;
+                bridge.activate_tab(tid).await
+            }
+            "close_tab" => {
+                let tid = step
+                    .get("target_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("close_tab step requires target_id"))?;
+                bridge.close_tab(tid).await
             }
             "screenshot" => {
                 let out_path = step
@@ -1281,6 +1916,7 @@ async fn main() -> Result<()> {
                 .click(
                     flags.selector.as_deref(),
                     flags.text.as_deref(),
+                    flags.index,
                     flags.xy,
                     flags.target.as_deref(),
                 )
@@ -1370,6 +2006,91 @@ async fn main() -> Result<()> {
             );
             Ok(())
         }
+        Some("scroll") => {
+            let flags = parse_cli_flags(&args[2..])?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b
+                .scroll(
+                    flags.selector.as_deref(),
+                    flags.dx,
+                    flags.dy.unwrap_or(500.0),
+                    flags.to.as_deref(),
+                    flags.target.as_deref(),
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("select") => {
+            let flags = parse_cli_flags(&args[2..])?;
+            let value = flags
+                .positionals
+                .first()
+                .ok_or_else(|| anyhow!("Usage: solar-mcp select <value_or_label> --selector <css> [--target <id>]"))?;
+            let selector = flags
+                .selector
+                .as_deref()
+                .ok_or_else(|| anyhow!("Usage: solar-mcp select <value_or_label> --selector <css> [--target <id>]"))?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b
+                .select_option(selector, value, flags.target.as_deref())
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("focus") => {
+            let tid = args
+                .get(2)
+                .ok_or_else(|| anyhow!("Usage: solar-mcp focus <target_id>"))?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b.activate_tab(tid).await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("close") => {
+            let tid = args
+                .get(2)
+                .ok_or_else(|| anyhow!("Usage: solar-mcp close <target_id>"))?;
+            let mut b = SolarBridge::connect().await?;
+            let out = b.close_tab(tid).await?;
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            Ok(())
+        }
+        Some("run") => {
+            let flags = parse_cli_flags(&args[2..])?;
+            let spec_arg = flags
+                .positionals
+                .first()
+                .ok_or_else(|| anyhow!("Usage: solar-mcp run <json_array_or_path> [--target <id>] [--snapshot] [--continue-on-error]"))?;
+            let raw = if std::path::Path::new(spec_arg).is_file() {
+                std::fs::read_to_string(spec_arg)?
+            } else {
+                spec_arg.clone()
+            };
+            let parsed: Value = serde_json::from_str(&raw)?;
+            let steps = if let Some(arr) = parsed.as_array() {
+                arr.clone()
+            } else if let Some(arr) = parsed.get("steps").and_then(Value::as_array) {
+                arr.clone()
+            } else {
+                return Err(anyhow!("`solar-mcp run` expects a JSON array of steps or an object with a `steps` array"));
+            };
+            let mut b = SolarBridge::connect().await?;
+            let out = b
+                .run_steps(
+                    &steps,
+                    !flags.continue_on_error,
+                    flags.snapshot,
+                    flags.target.as_deref(),
+                )
+                .await?;
+            let ok = out.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            if !ok {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
         Some("test") => {
             let suite_path = args
                 .get(2)
@@ -1384,14 +2105,19 @@ async fn main() -> Result<()> {
                    solar-mcp status                                       Print live Solar CDP status & tabs\n  \
                    solar-mcp tabs                                         List open Solar tabs\n  \
                    solar-mcp open <url>                                   Open a new Solar tab via control API\n  \
+                   solar-mcp focus <target_id>                            Activate/focus an open Solar tab\n  \
+                   solar-mcp close <target_id>                            Close an open Solar tab\n  \
                    solar-mcp navigate <url> [--target <id>]               Navigate active or target tab\n  \
                    solar-mcp snapshot [url] [--target <id>] [--max <n>]   Structured interactive DOM snapshot\n  \
-                   solar-mcp click [--selector <css>|--text <t>|--xy x,y] Click element (--target <id>)\n  \
+                   solar-mcp click [--selector <css>|--text <t>|--index <n>|--xy x,y] Click element (--target <id>)\n  \
                    solar-mcp type <text> [--selector <css>] [--clear] [--submit]\n  \
                    solar-mcp key <KeyName> [--modifiers <n>]              Send keyboard key press\n  \
+                   solar-mcp scroll [--selector <css>] [--dy <px>] [--dx <px>] [--to top|bottom] [--target <id>]\n  \
+                   solar-mcp select <value_or_label> --selector <css> [--target <id>]\n  \
                    solar-mcp wait [--selector <css>] [--text <t>] [--url <s>] [--timeout <ms>]\n  \
                    solar-mcp eval <js> [--target <id>]                    Evaluate JS and print JSON result\n  \
                    solar-mcp screenshot [out.png] [--target <id>]         Capture PNG screenshot of tab\n  \
+                   solar-mcp run <json_array_or_path> [--target <id>] [--snapshot] [--continue-on-error]\n  \
                    solar-mcp test <suite.json>                            Run declarative fast UI test suite"
             );
             Ok(())
@@ -1405,15 +2131,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_manifest_exposes_all_twelve_tools() {
+    fn mcp_manifest_exposes_all_seventeen_tools() {
         let tools = mcp_tools_manifest();
         let arr = tools.as_array().unwrap();
-        assert_eq!(arr.len(), 12);
+        assert_eq!(arr.len(), 17);
         let names: Vec<&str> = arr.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert!(names.contains(&"solar_status"));
-        assert!(names.contains(&"solar_snapshot"));
-        assert!(names.contains(&"solar_assert_ui"));
-        assert!(names.contains(&"solar_press_key"));
+        for expected in [
+            "solar_status",
+            "solar_snapshot",
+            "solar_assert_ui",
+            "solar_press_key",
+            "solar_scroll",
+            "solar_select",
+            "solar_activate_tab",
+            "solar_close_tab",
+            "solar_run_steps",
+        ] {
+            assert!(names.contains(&expected), "missing tool {expected}");
+        }
     }
 
     #[test]
@@ -1454,6 +2189,16 @@ mod tests {
             "80",
             "--timeout",
             "2500",
+            "--dx",
+            "10",
+            "--dy",
+            "320",
+            "--to",
+            "bottom",
+            "--index",
+            "3",
+            "--snapshot",
+            "--continue-on-error",
         ]
         .into_iter()
         .map(String::from)
@@ -1463,10 +2208,16 @@ mod tests {
         assert_eq!(parsed.selector.as_deref(), Some("#q"));
         assert_eq!(parsed.target.as_deref(), Some("T1"));
         assert_eq!(parsed.xy, Some((12.5, 34.0)));
+        assert_eq!(parsed.dx, 10.0);
+        assert_eq!(parsed.dy, Some(320.0));
+        assert_eq!(parsed.to.as_deref(), Some("bottom"));
+        assert_eq!(parsed.index, Some(3));
         assert_eq!(parsed.max, Some(80));
         assert_eq!(parsed.timeout_ms, Some(2500));
         assert!(parsed.clear);
         assert!(parsed.submit);
+        assert!(parsed.snapshot);
+        assert!(parsed.continue_on_error);
     }
 
     #[test]
@@ -1475,6 +2226,7 @@ mod tests {
             cdp_ws_url: Some("ws://127.0.0.1:63822/devtools/browser/a".into()),
             cdp_http_url: Some("http://127.0.0.1:63822".into()),
             control_http_url: Some("http://127.0.0.1:63823".into()),
+            control_token: Some("secret-tok-123".into()),
             debug_port: Some(63822),
             host_pid: Some(1),
             app_pid: Some(1),
@@ -1489,5 +2241,14 @@ mod tests {
             Some("http://127.0.0.1:63823")
         );
         assert!(resolve_control_url_from_discovery("http://127.0.0.1:77777", None, Some(&disc)).is_none());
+        assert_eq!(
+            resolve_control_token_from_discovery("http://127.0.0.1:63822", Some("override-tok"), Some(&disc)).as_deref(),
+            Some("override-tok")
+        );
+        assert_eq!(
+            resolve_control_token_from_discovery("http://127.0.0.1:63822", None, Some(&disc)).as_deref(),
+            Some("secret-tok-123")
+        );
+        assert!(resolve_control_token_from_discovery("http://127.0.0.1:77777", None, Some(&disc)).is_none());
     }
 }

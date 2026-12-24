@@ -22,6 +22,7 @@ impl TouchIdAvailability {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_available(&self) -> bool {
         self.biometrics || self.device_owner
     }
@@ -30,7 +31,6 @@ impl TouchIdAvailability {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordManagerKind {
     MacOsKeychain,
-    ApplePasswordsApp,
     OnePasswordCli,
     BitwardenCli,
     PassCli,
@@ -40,7 +40,6 @@ impl PasswordManagerKind {
     pub fn label(&self) -> &'static str {
         match self {
             Self::MacOsKeychain => "macOS Keychain",
-            Self::ApplePasswordsApp => "Apple Passwords",
             Self::OnePasswordCli => "1Password",
             Self::BitwardenCli => "Bitwarden CLI",
             Self::PassCli => "pass (GPG Store)",
@@ -53,6 +52,7 @@ pub struct DetectedPasswordManager {
     pub kind: PasswordManagerKind,
     pub available: bool,
     pub detail: String,
+    #[allow(dead_code)]
     pub binary_path: Option<String>,
 }
 
@@ -269,6 +269,7 @@ mod macos_auth {
 
 #[cfg(target_os = "macos")]
 mod macos_keychain {
+    use std::collections::HashSet;
     use std::ffi::{CStr, c_void};
     use std::ptr;
 
@@ -297,6 +298,10 @@ mod macos_keychain {
         static kSecAttrProtocol: CFTypeRef;
         static kSecAttrProtocolHTTPS: CFTypeRef;
         static kSecAttrLabel: CFTypeRef;
+        static kSecAttrDescription: CFTypeRef;
+        static kSecAttrComment: CFTypeRef;
+        static kSecAttrAccessControl: CFTypeRef;
+        static kSecAttrAccessibleWhenUnlockedThisDeviceOnly: CFTypeRef;
         static kSecValueData: CFTypeRef;
         static kSecReturnAttributes: CFTypeRef;
         static kSecReturnData: CFTypeRef;
@@ -306,7 +311,14 @@ mod macos_keychain {
         static kSecUseAuthenticationContext: CFTypeRef;
         static kSecUseAuthenticationUI: CFTypeRef;
         static kSecUseAuthenticationUISkip: CFTypeRef;
+        static kSecUseDataProtectionKeychain: CFTypeRef;
 
+        fn SecAccessControlCreateWithFlags(
+            allocator: CFTypeRef,
+            protection: CFTypeRef,
+            flags: usize,
+            error: *mut CFTypeRef,
+        ) -> CFTypeRef;
         fn SecItemCopyMatching(query: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
         fn SecItemAdd(attributes: CFDictionaryRef, result: *mut CFTypeRef) -> i32;
         fn SecItemUpdate(query: CFDictionaryRef, attributes_to_update: CFDictionaryRef) -> i32;
@@ -314,8 +326,28 @@ mod macos_keychain {
     }
 
     const ERR_SEC_SUCCESS: i32 = 0;
+    const ERR_SEC_NO_ACCESS_FOR_ITEM: i32 = -25243;
     const ERR_SEC_DUPLICATE_ITEM: i32 = -25299;
+    #[cfg(test)]
     const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
+    const K_SEC_ACCESS_CONTROL_USER_PRESENCE: usize = 1 << 0;
+
+    fn create_touch_id_access_control() -> Option<OwnedCf> {
+        let mut err: CFTypeRef = ptr::null();
+        let ac = unsafe {
+            SecAccessControlCreateWithFlags(
+                kCFAllocatorDefault,
+                kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                K_SEC_ACCESS_CONTROL_USER_PRESENCE,
+                &mut err,
+            )
+        };
+        if !err.is_null() {
+            unsafe { CFRelease(err) };
+        }
+        (!ac.is_null()).then_some(OwnedCf(ac))
+    }
 
     struct OwnedCf(CFTypeRef);
     impl Drop for OwnedCf {
@@ -396,20 +428,25 @@ mod macos_keychain {
         }
     }
 
-    /// Reads matching macOS Keychain internet-password metadata without touching secrets
-    /// or showing any authorization prompt (<1ms).
-    pub fn list_internet_accounts_metadata(host: &str) -> Vec<SavedAccountHint> {
+    fn query_accounts_metadata(host: &str, data_protection: bool) -> Vec<SavedAccountHint> {
         let cf_host = CFString::new(host);
         let cf_true = CFBoolean::true_value();
-        let query = unsafe {
-            make_cf_dict(&[
+        let mut pairs: Vec<(CFTypeRef, CFTypeRef)> = unsafe {
+            vec![
                 (kSecClass, kSecClassInternetPassword),
                 (kSecAttrServer, cf_host.as_CFTypeRef()),
                 (kSecReturnAttributes, cf_true.as_CFTypeRef()),
                 (kSecMatchLimit, kSecMatchLimitAll),
                 (kSecUseAuthenticationUI, kSecUseAuthenticationUISkip),
-            ])
+            ]
         };
+        if data_protection {
+            pairs.push((
+                unsafe { kSecUseDataProtectionKeychain },
+                cf_true.as_CFTypeRef(),
+            ));
+        }
+        let query = make_cf_dict(&pairs);
         if query.0.is_null() {
             return Vec::new();
         }
@@ -427,6 +464,19 @@ mod macos_keychain {
                     .unwrap_or_else(|| host.to_owned());
                 let acct = cf_string_to_rust(CFDictionaryGetValue(dict, kSecAttrAccount))
                     .unwrap_or_default();
+                if !data_protection {
+                    let label = cf_string_to_rust(CFDictionaryGetValue(dict, kSecAttrLabel));
+                    let desc = cf_string_to_rust(CFDictionaryGetValue(dict, kSecAttrDescription));
+                    let comment = cf_string_to_rust(CFDictionaryGetValue(dict, kSecAttrComment));
+                    if super::is_likely_git_cli_keychain_entry(
+                        &srvr,
+                        label.as_deref(),
+                        desc.as_deref(),
+                        comment.as_deref(),
+                    ) {
+                        return;
+                    }
+                }
                 out.push(SavedAccountHint {
                     host: srvr,
                     username: acct,
@@ -437,15 +487,29 @@ mod macos_keychain {
         out
     }
 
-    /// Reads matching macOS Keychain internet passwords directly in-process using the
-    /// authenticated `LAContext` (`kSecUseAuthenticationContext`) when available.
-    /// Fetches metadata first (`kSecMatchLimitAll`), then reads each item's secret via
-    /// `kSecMatchLimitOne` (required by macOS file-based `login.keychain-db`).
-    pub fn lookup_internet_credentials(
+    /// Reads matching macOS Keychain internet-password metadata without touching secrets
+    /// or showing any authorization prompt (<1ms). Prefers the modern Data Protection
+    /// Keychain and skips legacy `git-credential-osxkeychain` CLI token entries.
+    pub fn list_internet_accounts_metadata(host: &str) -> Vec<SavedAccountHint> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for data_protection in [true, false] {
+            for hint in query_accounts_metadata(host, data_protection) {
+                let key = (hint.host.clone(), hint.username.clone());
+                if seen.insert(key) {
+                    out.push(hint);
+                }
+            }
+        }
+        out
+    }
+
+    fn unlock_credentials_in_store(
         host: &str,
+        data_protection: bool,
         la_ctx: Option<&AuthenticatedLaContext>,
     ) -> Vec<StoredCredential> {
-        let hints = list_internet_accounts_metadata(host);
+        let hints = query_accounts_metadata(host, data_protection);
         let cf_true = CFBoolean::true_value();
         let mut out = Vec::with_capacity(hints.len());
         for hint in hints {
@@ -460,6 +524,12 @@ mod macos_keychain {
                     (kSecMatchLimit, kSecMatchLimitOne),
                 ]
             };
+            if data_protection {
+                pairs.push((
+                    unsafe { kSecUseDataProtectionKeychain },
+                    cf_true.as_CFTypeRef(),
+                ));
+            }
             if let Some(ctx) = la_ctx {
                 pairs.push((unsafe { kSecUseAuthenticationContext }, ctx.as_ptr()));
             }
@@ -476,6 +546,9 @@ mod macos_keychain {
             if let Some(password) = unsafe { cf_data_to_utf8(raw_result) }
                 && !password.is_empty()
             {
+                if !data_protection && super::is_cli_api_token_secret(&hint.host, &password) {
+                    continue;
+                }
                 out.push(StoredCredential {
                     manager: PasswordManagerKind::MacOsKeychain,
                     host: hint.host,
@@ -488,7 +561,28 @@ mod macos_keychain {
         out
     }
 
-    pub fn save_internet_credential(
+    /// Reads matching macOS Keychain internet passwords directly in-process using the
+    /// authenticated `LAContext` (`kSecUseAuthenticationContext`) when available.
+    /// Prefers the Data Protection Keychain (native Touch ID, zero legacy "Allow" popup)
+    /// and then falls back to filtered legacy `login.keychain-db` web logins.
+    pub fn lookup_internet_credentials(
+        host: &str,
+        la_ctx: Option<&AuthenticatedLaContext>,
+    ) -> Vec<StoredCredential> {
+        let mut out = Vec::new();
+        let mut seen: HashSet<(String, String)> = HashSet::new();
+        for data_protection in [true, false] {
+            for cred in unlock_credentials_in_store(host, data_protection, la_ctx) {
+                let key = (cred.host.clone(), cred.username.clone());
+                if seen.insert(key) {
+                    out.push(cred);
+                }
+            }
+        }
+        out
+    }
+
+    fn save_legacy_internet_credential(
         host: &str,
         username: &str,
         password: &str,
@@ -496,6 +590,7 @@ mod macos_keychain {
         let cf_host = CFString::new(host);
         let cf_user = CFString::new(username);
         let cf_label = CFString::new(&format!("Solar ({host})"));
+        let cf_desc = CFString::new("Web form password");
         let cf_data = CFData::from_buffer(password.as_bytes());
         let attrs = unsafe {
             make_cf_dict(&[
@@ -504,6 +599,7 @@ mod macos_keychain {
                 (kSecAttrAccount, cf_user.as_CFTypeRef()),
                 (kSecAttrProtocol, kSecAttrProtocolHTTPS),
                 (kSecAttrLabel, cf_label.as_CFTypeRef()),
+                (kSecAttrDescription, cf_desc.as_CFTypeRef()),
                 (kSecValueData, cf_data.as_CFTypeRef()),
             ])
         };
@@ -536,19 +632,103 @@ mod macos_keychain {
         ))
     }
 
+    pub fn save_internet_credential(
+        host: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let cf_host = CFString::new(host);
+        let cf_user = CFString::new(username);
+        let cf_label = CFString::new(&format!("Solar ({host})"));
+        let cf_desc = CFString::new("Web form password");
+        let cf_data = CFData::from_buffer(password.as_bytes());
+        let cf_true = CFBoolean::true_value();
+        let ac = create_touch_id_access_control();
+
+        let mut pairs: Vec<(CFTypeRef, CFTypeRef)> = unsafe {
+            vec![
+                (kSecClass, kSecClassInternetPassword),
+                (kSecUseDataProtectionKeychain, cf_true.as_CFTypeRef()),
+                (kSecAttrServer, cf_host.as_CFTypeRef()),
+                (kSecAttrAccount, cf_user.as_CFTypeRef()),
+                (kSecAttrProtocol, kSecAttrProtocolHTTPS),
+                (kSecAttrLabel, cf_label.as_CFTypeRef()),
+                (kSecAttrDescription, cf_desc.as_CFTypeRef()),
+                (kSecValueData, cf_data.as_CFTypeRef()),
+            ]
+        };
+        if let Some(ref access_control) = ac {
+            // Never also set kSecAttrAccessible when kSecAttrAccessControl is present (errSecParam).
+            pairs.push((unsafe { kSecAttrAccessControl }, access_control.0));
+        }
+        let attrs = make_cf_dict(&pairs);
+        if attrs.0.is_null() {
+            return Err("Failed to allocate Keychain attributes.".to_owned());
+        }
+        let status = unsafe { SecItemAdd(attrs.0.cast(), ptr::null_mut()) };
+        if status == ERR_SEC_SUCCESS {
+            return Ok(());
+        }
+        if status == ERR_SEC_MISSING_ENTITLEMENT || status == ERR_SEC_NO_ACCESS_FOR_ITEM {
+            return save_legacy_internet_credential(host, username, password);
+        }
+        if status == ERR_SEC_DUPLICATE_ITEM {
+            let query = unsafe {
+                make_cf_dict(&[
+                    (kSecClass, kSecClassInternetPassword),
+                    (kSecUseDataProtectionKeychain, cf_true.as_CFTypeRef()),
+                    (kSecAttrServer, cf_host.as_CFTypeRef()),
+                    (kSecAttrAccount, cf_user.as_CFTypeRef()),
+                ])
+            };
+            let update = unsafe { make_cf_dict(&[(kSecValueData, cf_data.as_CFTypeRef())]) };
+            let upd_status = unsafe { SecItemUpdate(query.0.cast(), update.0.cast()) };
+            if upd_status == ERR_SEC_SUCCESS {
+                return Ok(());
+            }
+            // UserPresence ACL can reject background updates; replace atomically.
+            let _ = unsafe { SecItemDelete(query.0.cast()) };
+            let readd_status = unsafe { SecItemAdd(attrs.0.cast(), ptr::null_mut()) };
+            if readd_status == ERR_SEC_SUCCESS {
+                return Ok(());
+            }
+            return Err(format!(
+                "Keychain update failed for {host} (OSStatus {readd_status})."
+            ));
+        }
+        Err(format!(
+            "Keychain save failed for {host} (OSStatus {status})."
+        ))
+    }
+
     #[cfg(test)]
     pub fn delete_internet_credential(host: &str, username: &str) -> bool {
         let cf_host = CFString::new(host);
         let cf_user = CFString::new(username);
-        let query = unsafe {
+        let cf_true = CFBoolean::true_value();
+        let dp_query = unsafe {
+            make_cf_dict(&[
+                (kSecClass, kSecClassInternetPassword),
+                (kSecUseDataProtectionKeychain, cf_true.as_CFTypeRef()),
+                (kSecAttrServer, cf_host.as_CFTypeRef()),
+                (kSecAttrAccount, cf_user.as_CFTypeRef()),
+            ])
+        };
+        let dp_status = unsafe { SecItemDelete(dp_query.0.cast()) };
+        let dp_ok = matches!(
+            dp_status,
+            ERR_SEC_SUCCESS | ERR_SEC_ITEM_NOT_FOUND | ERR_SEC_MISSING_ENTITLEMENT
+        );
+        let legacy_query = unsafe {
             make_cf_dict(&[
                 (kSecClass, kSecClassInternetPassword),
                 (kSecAttrServer, cf_host.as_CFTypeRef()),
                 (kSecAttrAccount, cf_user.as_CFTypeRef()),
             ])
         };
-        let status = unsafe { SecItemDelete(query.0.cast()) };
-        status == ERR_SEC_SUCCESS || status == ERR_SEC_ITEM_NOT_FOUND
+        let legacy_status = unsafe { SecItemDelete(legacy_query.0.cast()) };
+        let legacy_ok = legacy_status == ERR_SEC_SUCCESS || legacy_status == ERR_SEC_ITEM_NOT_FOUND;
+        dp_ok && legacy_ok
     }
 }
 
@@ -584,6 +764,56 @@ pub fn extract_host(raw_url: &str) -> Option<String> {
         "http" | "https" => parsed.host_str().map(|h| h.to_ascii_lowercase()),
         _ => None,
     }
+}
+
+fn is_git_hosting_domain(host: &str) -> bool {
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "github.com" | "gitlab.com" | "bitbucket.org" | "gist.github.com" | "ssh.github.com"
+    )
+}
+
+/// Returns `true` when a legacy `login.keychain-db` item on a Git hosting domain appears to
+/// belong to `git-credential-osxkeychain` (e.g. `label="github.com"`, no description/comment)
+/// rather than a browser-saved web login (`Solar (...)` or `"Web form password"`).
+pub fn is_likely_git_cli_keychain_entry(
+    host: &str,
+    label: Option<&str>,
+    desc: Option<&str>,
+    comment: Option<&str>,
+) -> bool {
+    if !is_git_hosting_domain(host) {
+        return false;
+    }
+    if label.is_some_and(|l| l.trim().starts_with("Solar (")) {
+        return false;
+    }
+    if desc.is_some_and(|d| {
+        let lower = d.to_ascii_lowercase();
+        lower.contains("web") || lower.contains("password")
+    }) {
+        return false;
+    }
+    if comment.is_some_and(|c| !c.trim().is_empty()) {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` when a legacy Keychain secret on a Git hosting domain is a CLI/API personal
+/// access token rather than an interactive web login password.
+pub fn is_cli_api_token_secret(host: &str, secret: &str) -> bool {
+    if !is_git_hosting_domain(host) {
+        return false;
+    }
+    let s = secret.trim();
+    s.starts_with("ghp_")
+        || s.starts_with("gho_")
+        || s.starts_with("ghu_")
+        || s.starts_with("ghs_")
+        || s.starts_with("ghr_")
+        || s.starts_with("github_pat_")
+        || s.starts_with("glpat-")
 }
 
 pub fn host_candidates(host: &str) -> Vec<String> {
@@ -749,6 +979,7 @@ pub fn detect_available_managers() -> Vec<DetectedPasswordManager> {
     ]
 }
 
+#[allow(dead_code)]
 fn decode_hex_utf8(hex: &str) -> Option<String> {
     let trimmed = hex.trim();
     if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) {
@@ -762,6 +993,7 @@ fn decode_hex_utf8(hex: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+#[allow(dead_code)]
 fn unquote_security_value(raw: &str) -> String {
     let s = raw.trim();
     if let Some(inner) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
@@ -781,6 +1013,7 @@ fn unquote_security_value(raw: &str) -> String {
     s.to_owned()
 }
 
+#[allow(dead_code)]
 pub fn parse_security_internet_password(
     stdout: &str,
     stderr: &str,
@@ -830,6 +1063,7 @@ pub fn parse_security_internet_password(
 
 /// Parses metadata-only `security find-internet-password -s <host>` output (without `-g`).
 /// Never touches or prompts for any secret password.
+#[allow(dead_code)]
 pub fn parse_security_metadata(stdout: &str, fallback_host: &str) -> Option<SavedAccountHint> {
     let mut username = String::new();
     let mut host = fallback_host.to_owned();
@@ -1727,20 +1961,6 @@ pub fn parse_login_signals(val: &Value) -> Vec<DetectedLoginSignal> {
         .collect()
 }
 
-pub fn open_apple_passwords_app() -> Result<(), String> {
-    let path = "/System/Applications/Passwords.app";
-    let status = if Path::new(path).exists() {
-        Command::new("open").args(["-a", path]).status()
-    } else {
-        Command::new("open").args(["-a", "Passwords"]).status()
-    };
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("Could not open Apple Passwords (exit {:?})", s.code())),
-        Err(e) => Err(format!("Could not launch Apple Passwords: {e}")),
-    }
-}
-
 /// Builds a DOM autofill script using React/framework-safe native input value setters.
 /// Returns JSON `{ filledUser, filledPass }` and never echoes secrets.
 pub fn build_autofill_js(username: &str, password: &str) -> String {
@@ -1997,5 +2217,63 @@ attributes:
             list_saved_accounts_for_url(&format!("https://{host}/login")).is_empty(),
             "keychain test entry should be cleaned up"
         );
+    }
+
+    #[test]
+    fn git_cli_keychain_entry_and_token_filters_skip_git_pats_but_keep_web_logins() {
+        // Legacy git-credential-osxkeychain metadata on github.com should be filtered out.
+        assert!(is_likely_git_cli_keychain_entry(
+            "github.com",
+            Some("github.com"),
+            None,
+            None
+        ));
+        assert!(is_likely_git_cli_keychain_entry(
+            "gitlab.com",
+            Some("gitlab.com"),
+            Some(""),
+            Some("   ")
+        ));
+        // Solar-saved and Safari-saved web logins must be preserved.
+        assert!(!is_likely_git_cli_keychain_entry(
+            "github.com",
+            Some("Solar (github.com)"),
+            None,
+            None
+        ));
+        assert!(!is_likely_git_cli_keychain_entry(
+            "github.com",
+            Some("github.com"),
+            Some("Web form password"),
+            None
+        ));
+        assert!(!is_likely_git_cli_keychain_entry(
+            "github.com",
+            Some("github.com"),
+            None,
+            Some("Personal browser login")
+        ));
+        // Non-git hosts are never filtered.
+        assert!(!is_likely_git_cli_keychain_entry(
+            "example.com",
+            Some("example.com"),
+            None,
+            None
+        ));
+
+        // API/PAT token prefixes on git hosts must be rejected; normal passwords pass.
+        for tok in [
+            "ghp_123456",
+            "gho_abcdef",
+            "ghu_xyz",
+            "ghs_server",
+            "ghr_refresh",
+            "github_pat_999",
+            "glpat-token",
+        ] {
+            assert!(is_cli_api_token_secret("github.com", tok), "should skip {tok}");
+        }
+        assert!(!is_cli_api_token_secret("github.com", "my-normal-web-password"));
+        assert!(!is_cli_api_token_secret("example.com", "ghp_not_a_git_host"));
     }
 }

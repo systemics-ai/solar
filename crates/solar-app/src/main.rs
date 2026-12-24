@@ -18,10 +18,10 @@ use solar_engine::BrowserEngine;
 use tracing::{info, warn};
 
 use crate::browser::{
-    CloseTab, DetachActiveTab, FindInPage, FindNext, FindPrevious, FocusOmnibox, HardReloadTab,
-    NavigateBack, NavigateForward, NewTab, NextTab, PrevTab, PrintPage, QuitApp, ReloadTab,
-    SolarBrowser, ToggleBookmarksBar, ToggleDevTools, ToggleDownloads, TogglePasswords,
-    ToggleSidebar, ToggleTheme, TouchIdAutofill, ZoomIn, ZoomOut, ZoomReset,
+    ClearBrowsingData, CloseTab, DetachActiveTab, FindInPage, FindNext, FindPrevious, FocusOmnibox,
+    HardReloadTab, NavigateBack, NavigateForward, NewTab, NextTab, PrevTab, PrintPage, QuitApp,
+    ReloadTab, ReopenClosedTab, SolarBrowser, ToggleBookmarksBar, ToggleDevTools, ToggleDownloads,
+    TogglePasswords, ToggleSidebar, ToggleTheme, TouchIdAutofill, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::controllers::ShortcutRegistry;
 use crate::input::{Copy, Cut, Paste, SelectAll, register_input_keybindings};
@@ -48,7 +48,7 @@ fn main() {
         guard
     };
 
-    let (initial_url, forced_theme) = parse_cli_args();
+    let (initial_url, forced_theme, initial_panel) = parse_cli_args();
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -142,6 +142,9 @@ fn main() {
             Menu::new("History").items(vec![
                 MenuItem::action("Back", NavigateBack),
                 MenuItem::action("Forward", NavigateForward),
+                MenuItem::separator(),
+                MenuItem::action("Reopen Closed Tab", ReopenClosedTab),
+                MenuItem::action("Clear Browsing Data…", ClearBrowsingData),
             ]),
             Menu::new("Window").items(vec![
                 MenuItem::action("Downloads", ToggleDownloads),
@@ -156,6 +159,7 @@ fn main() {
         let rt = Arc::clone(&runtime);
         let eng = engine.clone();
         let start_url = initial_url.clone();
+        let start_panel = initial_panel.clone();
 
         cx.open_window(
             WindowOptions {
@@ -172,7 +176,12 @@ fn main() {
                 cx.new(|cx| {
                     let mut browser = SolarBrowser::new(rt, eng, forced_theme, window, cx);
                     if let Some(url) = start_url {
-                        browser.open_initial_url(url, cx);
+                        browser.open_initial_url(url, window, cx);
+                    } else {
+                        browser.restore_saved_session(window, cx);
+                    }
+                    if let Some(panel) = start_panel {
+                        browser.open_initial_panel(&panel);
                     }
                     browser.focus_handle(cx).focus(window, cx);
                     browser
@@ -185,9 +194,10 @@ fn main() {
     });
 }
 
-fn parse_cli_args() -> (Option<String>, Option<ThemeMode>) {
+fn parse_cli_args() -> (Option<String>, Option<ThemeMode>, Option<String>) {
     let mut url = None;
     let mut theme = None;
+    let mut panel = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--url" {
@@ -200,11 +210,15 @@ fn parse_cli_args() -> (Option<String>, Option<ThemeMode>) {
             }
         } else if let Some(rest) = arg.strip_prefix("--theme=") {
             theme = parse_theme_mode(rest);
+        } else if arg == "--panel" {
+            panel = args.next();
+        } else if let Some(rest) = arg.strip_prefix("--panel=") {
+            panel = Some(rest.to_owned());
         } else if !arg.starts_with('-') && url.is_none() {
             url = Some(arg);
         }
     }
-    (url, theme)
+    (url, theme, panel)
 }
 
 fn parse_theme_mode(raw: &str) -> Option<ThemeMode> {

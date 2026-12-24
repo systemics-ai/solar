@@ -10,32 +10,33 @@ use std::time::{Duration, Instant};
 
 use cef::rc::Rc as _;
 use cef::{
-    App, BeforeDownloadCallback, Browser, BrowserProcessHandler, BrowserSettings, CefString,
-    CefStringUserfree, Client, CommandLine, ContextMenuHandler, ContextMenuParams,
+    App, BeforeDownloadCallback, Browser, BrowserProcessHandler, BrowserSettings, Callback,
+    CefString, CefStringUserfree, Client, CommandLine, ContextMenuHandler, ContextMenuParams,
     DictionaryValue, DisplayHandler, DownloadHandler, DownloadItem, DownloadItemCallback,
-    EventFlags, FindHandler, Frame, ImplApp, ImplBeforeDownloadCallback, ImplBrowser,
+    Errorcode, EventFlags, FindHandler, Frame, ImplApp, ImplBeforeDownloadCallback, ImplBrowser,
     ImplBrowserHost, ImplBrowserProcessHandler, ImplClient, ImplCommandLine,
-    ImplContextMenuHandler, ImplContextMenuParams, ImplDisplayHandler, ImplDownloadHandler,
-    ImplDownloadItem, ImplFindHandler, ImplFrame, ImplLifeSpanHandler, ImplLoadHandler,
-    ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler, ImplPermissionPromptCallback,
-    LifeSpanHandler, LoadHandler, LogSeverity, MediaAccessCallback, MenuModel,
-    PermissionHandler, PermissionPromptCallback, PermissionRequestResult,
-    PermissionRequestTypes, PopupFeatures, Rect, RuntimeStyle, Settings, WindowInfo,
-    WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler,
-    WrapDisplayHandler, WrapDownloadHandler, WrapFindHandler, WrapLifeSpanHandler,
-    WrapLoadHandler, WrapPermissionHandler, wrap_app, wrap_browser_process_handler, wrap_client,
+    ImplContextMenuHandler, ImplContextMenuParams, ImplCookieManager, ImplDisplayHandler,
+    ImplDownloadHandler, ImplDownloadItem, ImplFindHandler, ImplFrame, ImplLifeSpanHandler,
+    ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler,
+    ImplPermissionPromptCallback, ImplRequest, ImplRequestHandler, LifeSpanHandler, LoadHandler,
+    LogSeverity, MediaAccessCallback, MenuModel, PermissionHandler, PermissionPromptCallback,
+    PermissionRequestResult, PermissionRequestTypes, PopupFeatures, Rect, Request, RequestHandler,
+    RuntimeStyle, Settings, Sslinfo, TerminationStatus, WindowInfo, WindowOpenDisposition, WrapApp,
+    WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler, WrapDisplayHandler,
+    WrapDownloadHandler, WrapFindHandler, WrapLifeSpanHandler, WrapLoadHandler,
+    WrapPermissionHandler, WrapRequestHandler, wrap_app, wrap_browser_process_handler, wrap_client,
     wrap_context_menu_handler, wrap_display_handler, wrap_download_handler, wrap_find_handler,
-    wrap_life_span_handler, wrap_load_handler, wrap_permission_handler,
+    wrap_life_span_handler, wrap_load_handler, wrap_permission_handler, wrap_request_handler,
 };
 use dispatch2::DispatchQueue;
-use objc2::rc::Retained;
+use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Imp, Sel};
 use objc2::{class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
     NSAutoresizingMaskOptions, NSView,
 };
-use objc2_foundation::NSString;
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CALayer;
 use solar_engine::{BrowserEngine, DownloadEvent, TabId};
 use tokio::sync::mpsc;
@@ -148,6 +149,13 @@ pub enum CefUiEvent {
         is_media: bool,
     },
     PermissionDismissed(u64),
+    CertificateError {
+        tab_id: TabId,
+        url: String,
+    },
+    RendererCrashed {
+        tab_id: TabId,
+    },
     #[allow(dead_code)]
     BrowserCreated(TabId),
     BrowserClosed(TabId),
@@ -223,12 +231,21 @@ pub fn allocate_debug_port() -> u16 {
 }
 
 pub fn cef_profile_dir() -> PathBuf {
-    let dir = dirs::data_local_dir()
+    let solar_root = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("Solar")
-        .join("Profiles")
-        .join("cef-default");
+        .join("Solar");
+    let dir = solar_root.join("Profiles").join("cef-default");
     let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&solar_root, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(
+            solar_root.join("Profiles"),
+            std::fs::Permissions::from_mode(0o700),
+        );
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
     dir
 }
 
@@ -531,9 +548,11 @@ wrap_app! {
             command_line: Option<&mut CommandLine>,
         ) {
             if let Some(cmd) = command_line {
-                // Prevent ad-hoc macOS Keychain password prompts while keeping
-                // Chromium's UA, headers, renderer, and features 100% genuine.
-                cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+                // Opt-in to macOS Keychain-encrypted OSCrypt cookies via SOLAR_SYSTEM_KEYCHAIN_COOKIES=1;
+                // default preserves existing logged-in profiles without legacy Safe Storage prompts.
+                if std::env::var("SOLAR_SYSTEM_KEYCHAIN_COOKIES").ok().as_deref() != Some("1") {
+                    cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+                }
             }
         }
 
@@ -561,9 +580,12 @@ pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
 
+    let enable_sandbox = paths.main_bundle.is_some()
+        && paths.helper_executable.is_some()
+        && std::env::var("SOLAR_CEF_NO_SANDBOX").ok().as_deref() != Some("1");
     let mut settings = Settings {
         size: std::mem::size_of::<cef::sys::cef_settings_t>(),
-        no_sandbox: 1,
+        no_sandbox: if enable_sandbox { 0 } else { 1 },
         multi_threaded_message_loop: 0,
         external_message_pump: 1,
         windowless_rendering_enabled: 0,
@@ -599,6 +621,7 @@ pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
     schedule_pump_work(0);
     info!(
         debug_port,
+        sandbox = enable_sandbox,
         profile = %profile_dir.display(),
         framework = %fw_str,
         helper = %helper_str,
@@ -654,6 +677,9 @@ fn resize_subviews_to_bounds(view_ptr: *mut AnyObject) {
     unsafe {
         let view = &*(view_ptr.cast::<NSView>());
         let bounds = view.bounds();
+        if bounds.size.width < 1.0 || bounds.size.height < 1.0 {
+            return;
+        }
         let mask =
             NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable;
         for subview in view.subviews().iter() {
@@ -727,9 +753,16 @@ fn solar_tab_host_view_class() -> &'static AnyClass {
 /// Host view that clips CEF's native Metal `CALayer` to the viewport's inner corner radius.
 /// Leave `backgroundColor` clear so GPUI's `BlurredView` and post-NativeView SDF corner mask
 /// composite cleanly around the rounded curve with zero rectangular seams.
-pub fn create_tab_host_view(corner_radius: f64) -> Retained<NSView> {
+pub fn create_tab_host_view(corner_radius: f64, width: u32, height: u32) -> Retained<NSView> {
     let cls = solar_tab_host_view_class();
-    let view: Retained<NSView> = unsafe { msg_send![cls, new] };
+    let frame = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(width.max(360) as f64, height.max(240) as f64),
+    );
+    let view: Retained<NSView> = unsafe {
+        let allocated: Allocated<NSView> = msg_send![cls, alloc];
+        msg_send![allocated, initWithFrame: frame]
+    };
     view.setWantsLayer(true);
     view.setAutoresizesSubviews(true);
     unsafe {
@@ -795,6 +828,18 @@ fn cef_userfree_to_string(s: CefStringUserfree) -> String {
     CefString::from(&s).to_string()
 }
 
+fn detach_browser_ns_view(browser: &Browser) {
+    if let Some(host) = browser.host() {
+        let wh = host.window_handle();
+        if !wh.is_null() {
+            unsafe {
+                let view = &*(wh.cast::<NSView>());
+                view.removeFromSuperview();
+            }
+        }
+    }
+}
+
 wrap_life_span_handler! {
     struct SolarLifeSpanHandler {
         tab_id: TabId,
@@ -837,6 +882,13 @@ wrap_life_span_handler! {
                 });
                 let _ = self.tx.send(CefUiEvent::BrowserCreated(self.tab_id));
             }
+        }
+
+        fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            if let Some(b) = browser {
+                detach_browser_ns_view(b);
+            }
+            0
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
@@ -1107,6 +1159,53 @@ wrap_find_handler! {
     }
 }
 
+pub fn sanitize_download_filename(raw: &str) -> String {
+    let cleaned_seps: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| if c == '\\' { '/' } else { c })
+        .collect();
+    let leaf = Path::new(&cleaned_seps)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .trim();
+    let leaf = leaf.replace('/', "_");
+    let mut safe = if leaf.is_empty() || leaf == "." || leaf == ".." {
+        "download".to_owned()
+    } else if let Some(rest) = leaf.strip_prefix('.') {
+        format!("download_{rest}")
+    } else {
+        leaf
+    };
+    if safe.chars().count() > 180 {
+        safe = safe.chars().take(180).collect();
+    }
+    safe
+}
+
+pub fn unique_download_destination(dir: &Path, raw_name: &str) -> PathBuf {
+    let clean = sanitize_download_filename(raw_name);
+    let candidate = dir.join(&clean);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let p = Path::new(&clean);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+    let ext = p.extension().and_then(|e| e.to_str());
+    for n in 1..10_000 {
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({n}).{e}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}-{}", uuid::Uuid::new_v4().simple()))
+}
+
 wrap_download_handler! {
     struct SolarDownloadHandler {
         engine: BrowserEngine,
@@ -1116,9 +1215,13 @@ wrap_download_handler! {
         fn can_download(
             &self,
             _browser: Option<&mut Browser>,
-            _url: Option<&CefString>,
+            url: Option<&CefString>,
             _request_method: Option<&CefString>,
         ) -> ::std::os::raw::c_int {
+            let u = cef_str_opt(url).trim().to_ascii_lowercase();
+            if u.starts_with("javascript:") || u.starts_with("vbscript:") || u.starts_with("about:") {
+                return 0;
+            }
             1
         }
 
@@ -1130,19 +1233,18 @@ wrap_download_handler! {
             callback: Option<&mut BeforeDownloadCallback>,
         ) -> ::std::os::raw::c_int {
             let name = cef_str_opt(suggested_name);
-            let filename = if name.is_empty() {
-                "download".to_owned()
-            } else {
-                name
-            };
-            let dest = dirs::download_dir()
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join(&filename);
+            let dl_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+            let dest = unique_download_destination(&dl_dir, &name);
+            let final_filename = dest
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("download")
+                .to_owned();
             if let Some(item) = download_item {
                 self.engine.emit_download_event(DownloadEvent::Started {
                     guid: format!("cef-{}", item.id()),
                     url: cef_userfree_to_string(item.url()),
-                    suggested_filename: filename,
+                    suggested_filename: final_filename,
                 });
             }
             if let Some(cb) = callback {
@@ -1177,6 +1279,93 @@ wrap_download_handler! {
     }
 }
 
+wrap_request_handler! {
+    struct SolarRequestHandler {
+        tab_id: TabId,
+        tx: mpsc::UnboundedSender<CefUiEvent>,
+    }
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            user_gesture: ::std::os::raw::c_int,
+            _is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            if frame.is_some_and(|f| f.is_main() != 0)
+                && user_gesture != 0
+                && let Some(req) = request
+            {
+                let url = cef_userfree_to_string(req.url());
+                let lower = url.to_ascii_lowercase();
+                if lower.starts_with("mailto:")
+                    || lower.starts_with("tel:")
+                    || lower.starts_with("sms:")
+                    || lower.starts_with("facetime:")
+                {
+                    let _ = std::process::Command::new("open").arg(&url).spawn();
+                    return 1;
+                }
+            }
+            0
+        }
+
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            if user_gesture != 0
+                && matches!(
+                    target_disposition,
+                    WindowOpenDisposition::NEW_FOREGROUND_TAB
+                        | WindowOpenDisposition::NEW_BACKGROUND_TAB
+                        | WindowOpenDisposition::NEW_WINDOW
+                )
+            {
+                let url = cef_str_opt(target_url);
+                if !url.is_empty() {
+                    let _ = self.tx.send(CefUiEvent::OpenPopupTab(url));
+                    return 1;
+                }
+            }
+            0
+        }
+
+        fn on_certificate_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cert_error: Errorcode,
+            request_url: Option<&CefString>,
+            _ssl_info: Option<&mut Sslinfo>,
+            _callback: Option<&mut Callback>,
+        ) -> ::std::os::raw::c_int {
+            let _ = self.tx.send(CefUiEvent::CertificateError {
+                tab_id: self.tab_id,
+                url: cef_str_opt(request_url),
+            });
+            0 // Strictly block invalid TLS certificates
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            _status: TerminationStatus,
+            _error_code: ::std::os::raw::c_int,
+            _error_string: Option<&CefString>,
+        ) {
+            let _ = self.tx.send(CefUiEvent::RendererCrashed {
+                tab_id: self.tab_id,
+            });
+        }
+    }
+}
+
 wrap_client! {
     struct SolarCefClient {
         life_span: LifeSpanHandler,
@@ -1186,6 +1375,7 @@ wrap_client! {
         download: DownloadHandler,
         permission: PermissionHandler,
         context_menu: ContextMenuHandler,
+        request: RequestHandler,
     }
 
     impl Client {
@@ -1209,6 +1399,9 @@ wrap_client! {
         }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             Some(self.context_menu.clone())
+        }
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(self.request.clone())
         }
     }
 }
@@ -1243,7 +1436,8 @@ pub fn create_native_browser(
         SolarFindHandler::new(tab_id, tx.clone()),
         SolarDownloadHandler::new(engine),
         SolarPermissionHandler::new(tx.clone()),
-        SolarContextMenuHandler::new(tab_id, tx),
+        SolarContextMenuHandler::new(tab_id, tx.clone()),
+        SolarRequestHandler::new(tab_id, tx),
     );
     // Keep Chromium's default white canvas so unstyled web pages render black-on-white cleanly;
     // GPUI's post-NativeView SDF corner mask handles the rounded chrome spandrels.
@@ -1363,10 +1557,25 @@ pub fn respond_permission_prompt(id: u64, is_media: bool, allow: bool) {
     }
 }
 
+pub fn clear_browsing_cookies() -> bool {
+    if !is_cef_initialized() {
+        return false;
+    }
+    if let Some(mgr) = cef::cookie_manager_get_global_manager(None) {
+        let ok = mgr.delete_cookies(None, None, None) != 0;
+        let _ = mgr.flush_store(None);
+        schedule_pump_work(0);
+        ok
+    } else {
+        false
+    }
+}
+
 pub fn tab_close(tab_id: TabId) {
     if let Some(browser) = BROWSERS_BY_TAB.with(|map| map.borrow().get(&tab_id).cloned())
         && let Some(host) = browser.host()
     {
+        detach_browser_ns_view(&browser);
         host.close_browser(1);
         schedule_pump_work(0);
     }
@@ -1460,6 +1669,34 @@ mod tests {
         assert_eq!(resolved.main_bundle.as_deref(), Some(app.as_path()));
         assert_eq!(resolved.helper_executable.as_deref(), Some(helper.as_path()));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_download_filename_blocks_traversal_and_dotfiles() {
+        assert_eq!(sanitize_download_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_filename("/tmp/evil/payload.dmg"), "payload.dmg");
+        assert_eq!(sanitize_download_filename("..\\..\\win.exe"), "win.exe");
+        assert_eq!(sanitize_download_filename(".zshrc"), "download_zshrc");
+        assert_eq!(sanitize_download_filename(".."), "download");
+        assert_eq!(sanitize_download_filename("   \n\t "), "download");
+        assert_eq!(sanitize_download_filename("report.pdf"), "report.pdf");
+    }
+
+    #[test]
+    fn unique_download_destination_avoids_overwriting_existing_files() {
+        let tmp = std::env::temp_dir().join(format!("solar-dl-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let first = unique_download_destination(&tmp, "notes.txt");
+        assert_eq!(first.file_name().and_then(|s| s.to_str()), Some("notes.txt"));
+        std::fs::write(&first, b"a").unwrap();
+
+        let second = unique_download_destination(&tmp, "notes.txt");
+        assert_eq!(second.file_name().and_then(|s| s.to_str()), Some("notes (1).txt"));
+        std::fs::write(&second, b"b").unwrap();
+
+        let third = unique_download_destination(&tmp, "../../notes.txt");
+        assert_eq!(third.file_name().and_then(|s| s.to_str()), Some("notes (2).txt"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

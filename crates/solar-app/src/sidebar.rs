@@ -20,6 +20,7 @@ pub enum ModelCatalogState {
 #[derive(Debug, Clone)]
 pub struct SwarmNodeState {
     pub node_id: String,
+    #[allow(dead_code)]
     pub parent_id: Option<String>,
     pub role: String,
     pub tier: SwarmTier,
@@ -93,6 +94,7 @@ pub fn shorten_home(path: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub struct AgentThread {
+    #[allow(dead_code)]
     pub id: Uuid,
     pub title: String,
     pub config: AgentRunConfig,

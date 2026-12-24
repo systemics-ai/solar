@@ -187,19 +187,22 @@ impl ExternalCliHarness {
 
         let cdp_ws = engine.cdp_ws_url().await.unwrap_or_default();
         let control_url = engine.control_http_url().await.unwrap_or_default();
+        let control_token = engine.control_token().await.unwrap_or_default();
         let solar_mcp_bin = resolve_solar_mcp_binary()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
         let context_file_str = context_path.display().to_string();
 
-        let control_directive = if !solar_mcp_bin.is_empty() && protocol != StreamProtocol::PlainText {
+        let control_directive = if !solar_mcp_bin.is_empty() {
             format!(
                 "\n\n[Solar Live Browser Control]\n\
                  Live CLI: `{solar_mcp_bin}` (<10ms per command)\n\
-                 Commands: tabs | open <url> | navigate <url> [--target <id>] | snapshot [url] [--target <id>] | \
-                 click [--selector <css>|--text <t>|--xy x,y] | type <text> [--selector <css>] [--clear] [--submit] | \
-                 key <KeyName> | wait [--selector <css>|--text <t>|--url <s>] | eval <js>\n\
+                 Commands: tabs | open <url> | navigate <url> [--target <id>] | focus <id> | close <id> | snapshot [url] [--target <id>] | \
+                 click [--selector <css>|--text <t>|--index <n>|--xy x,y] | type <text> [--selector <css>] [--clear] [--submit] | \
+                 key <KeyName> | scroll [--selector <css>] [--dy <px>] [--dx <px>] [--to top|bottom] | \
+                 select <val> --selector <css> | wait [--selector <css>|--text <t>|--url <s>] | eval <js> | run '<json_steps>' [--snapshot]\n\
                  Act immediately on the live Solar browser using `{solar_mcp_bin}` via shell (or direct `solar_*` MCP tools if already eager). \
+                 Prefer `run` / `solar_run_steps` to batch multi-step flows into one round-trip over a single CDP session. \
                  NEVER search for skill files, MCP JSON schemas, or external browser CLIs (agent-browser, Playwright). \
                  Batch steps tightly and answer concisely. \
                  Write your final answer for a human reader in clean Markdown with clear headings, well-spaced prose paragraphs, bold emphasis, and lists or tables where helpful — never output raw HTML tags."
@@ -230,12 +233,16 @@ impl ExternalCliHarness {
             .env("PATH", enriched_shell_path())
             .env("SOLAR_CDP_URL", &cdp_ws)
             .env("SOLAR_CONTROL_URL", &control_url)
+            .env("SOLAR_CONTROL_TOKEN", &control_token)
             .env("SOLAR_MCP_BIN", &solar_mcp_bin)
             .env("SOLAR_ACTIVE_URL", &active_url)
             .env("SOLAR_CONTEXT_FILE", &context_path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -273,11 +280,13 @@ impl ExternalCliHarness {
                         tokio::select! {
                             _ = tokio::time::sleep_until(deadline) => {
                                 timed_out = true;
+                                kill_child_group(child.id());
                                 let _ = child.kill().await;
                                 break;
                             }
                             _ = cancel_rx.changed() => {
                                 cancelled = true;
+                                kill_child_group(child.id());
                                 let _ = child.kill().await;
                                 break;
                             }
@@ -311,11 +320,13 @@ impl ExternalCliHarness {
                         tokio::select! {
                             _ = tokio::time::sleep_until(deadline) => {
                                 timed_out = true;
+                                kill_child_group(child.id());
                                 let _ = child.kill().await;
                                 break;
                             }
                             _ = cancel_rx.changed() => {
                                 cancelled = true;
+                                kill_child_group(child.id());
                                 let _ = child.kill().await;
                                 break;
                             }
@@ -383,6 +394,23 @@ impl ExternalCliHarness {
         let _ = tx.send(AgentEvent::Finished { meter });
         Ok(())
     }
+}
+
+fn kill_child_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(id) = pid
+        && id > 1
+        && id <= i32::MAX as u32
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            let _ = kill(-(id as i32), 9);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 pub fn parse_agy_stream_line(

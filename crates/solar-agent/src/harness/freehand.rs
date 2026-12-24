@@ -25,7 +25,8 @@ You have exactly one tool: `bash`, which runs shell commands in your session wor
 Workspace files available right now:
 - `transcript.jsonl`: your live conversation & step transcript. You may read, inspect, summarize, or compact it between steps if context grows large.
 - `browser_context.json`: structured snapshot of the user's active Solar browser tab (URL, title, visible text, links, interactive coordinates, and accessibility summary).
-- Environment variables: `SOLAR_CDP_URL` (live Chromium DevTools WebSocket), `SOLAR_ACTIVE_URL`, `SOLAR_SESSION_DIR`.
+- Environment variables: `SOLAR_CDP_URL` (live Chromium DevTools WebSocket), `SOLAR_CONTROL_URL`, `SOLAR_MCP_BIN` (path to fast native `solar-mcp` CLI), `SOLAR_ACTIVE_URL`, `SOLAR_SESSION_DIR`.
+- Fast browser CLI (`$SOLAR_MCP_BIN`, <10ms per call): `tabs`, `open <url>`, `navigate <url>`, `focus <id>`, `close <id>`, `snapshot`, `click`, `type`, `key`, `scroll`, `select`, `wait`, `eval`, `run '<json_steps>' [--snapshot]`. Prefer `run` to batch multi-step flows into one round-trip.
 
 Every tool result ends with a `[meter: ...]` status line showing elapsed wall-clock time, token consumption, estimated cost, and step count. Use it to pace your work efficiently.
 
@@ -35,12 +36,24 @@ pub struct FreehandHarness;
 
 impl FreehandHarness {
     pub fn session_directory(session_id: uuid::Uuid) -> PathBuf {
-        let base = dirs::home_dir()
+        let root = dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".solar")
-            .join("sessions")
-            .join(session_id.to_string());
+            .join("sessions");
+        let _ = create_dir_all(&root);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+        }
+        prune_old_sessions(&root, 50);
+        let base = root.join(session_id.to_string());
         let _ = create_dir_all(&base);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+        }
         base
     }
 
@@ -115,6 +128,7 @@ impl FreehandHarness {
 
         let cdp_ws_url = engine.cdp_ws_url().await.unwrap_or_default();
         let control_http_url = engine.control_http_url().await.unwrap_or_default();
+        let control_token = engine.control_token().await.unwrap_or_default();
         let solar_mcp_bin = resolve_solar_mcp_binary()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
@@ -198,6 +212,7 @@ impl FreehandHarness {
                     &config.freehand_sandbox,
                     &cdp_ws_url,
                     &control_http_url,
+                    &control_token,
                     &solar_mcp_bin,
                     &active_url,
                 )
@@ -241,15 +256,34 @@ impl FreehandHarness {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_freehand_bash(
     command: &str,
     session_dir: &Path,
     sandbox: &FreehandSandboxMode,
     cdp_ws_url: &str,
     control_http_url: &str,
+    control_token: &str,
     solar_mcp_bin: &str,
     active_url: &str,
 ) -> (String, bool) {
+    let is_docker = matches!(sandbox, FreehandSandboxMode::DockerContainer { .. });
+    let eff_cdp = if is_docker {
+        cdp_ws_url
+            .replace("127.0.0.1", "host.docker.internal")
+            .replace("localhost", "host.docker.internal")
+    } else {
+        cdp_ws_url.to_owned()
+    };
+    let eff_ctrl = if is_docker {
+        control_http_url
+            .replace("127.0.0.1", "host.docker.internal")
+            .replace("localhost", "host.docker.internal")
+    } else {
+        control_http_url.to_owned()
+    };
+    let eff_mcp = if is_docker { "" } else { solar_mcp_bin };
+
     let mut cmd = match sandbox {
         FreehandSandboxMode::LocalWorkspace => {
             let mut c = Command::new("/bin/bash");
@@ -261,6 +295,7 @@ async fn execute_freehand_bash(
             c.args([
                 "run",
                 "--rm",
+                "--add-host=host.docker.internal:host-gateway",
                 "-w",
                 "/workspace",
                 "-v",
@@ -275,13 +310,27 @@ async fn execute_freehand_bash(
     };
 
     cmd.env("PATH", crate::types::enriched_shell_path())
-        .env("SOLAR_CDP_URL", cdp_ws_url)
-        .env("SOLAR_CONTROL_URL", control_http_url)
-        .env("SOLAR_MCP_BIN", solar_mcp_bin)
+        .env("SOLAR_CDP_URL", &eff_cdp)
+        .env("SOLAR_CONTROL_URL", &eff_ctrl)
+        .env("SOLAR_MCP_BIN", eff_mcp)
         .env("SOLAR_ACTIVE_URL", active_url)
-        .env("SOLAR_SESSION_DIR", session_dir);
+        .env("SOLAR_SESSION_DIR", session_dir)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    if !is_docker {
+        cmd.env("SOLAR_CONTROL_TOKEN", control_token);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
 
-    match tokio::time::timeout(std::time::Duration::from_secs(30), cmd.output()).await {
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) => return (format!("Failed to execute bash command: {err}"), false),
+    };
+    let pid = child.id();
+
+    match tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output()).await {
         Ok(Ok(out)) => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -299,7 +348,56 @@ async fn execute_freehand_bash(
             (truncate(&text, 6000), ok)
         }
         Ok(Err(err)) => (format!("Failed to execute bash command: {err}"), false),
-        Err(_) => ("Command timed out after 30s".into(), false),
+        Err(_) => {
+            kill_process_group(pid);
+            ("Command timed out after 30s".into(), false)
+        }
+    }
+}
+
+fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(id) = pid
+        && id > 1
+        && id <= i32::MAX as u32
+    {
+        unsafe extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        unsafe {
+            let _ = kill(-(id as i32), 9);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
+fn prune_old_sessions(root: &Path, keep_max: usize) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut dirs_with_mtime: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_dir() {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    if dirs_with_mtime.len() <= keep_max {
+        return;
+    }
+    dirs_with_mtime.sort_by_key(|(t, _)| *t);
+    let remove_count = dirs_with_mtime.len() - keep_max;
+    for (_, path) in dirs_with_mtime.into_iter().take(remove_count) {
+        let _ = std::fs::remove_dir_all(path);
     }
 }
 

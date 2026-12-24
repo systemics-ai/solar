@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -64,6 +64,7 @@ pub struct EngineStatus {
     pub cdp_ws_url: Option<String>,
     pub debug_port: Option<u16>,
     pub control_http_url: Option<String>,
+    pub control_token: Option<String>,
     pub host_pid: Option<u32>,
     pub profile_dir: String,
     pub error: Option<String>,
@@ -76,6 +77,7 @@ struct EngineInner {
     native_mode: bool,
     native_cmd_tx: Option<mpsc::UnboundedSender<NativeCommand>>,
     control_server_abort: Option<AbortHandle>,
+    control_token: String,
     lazy_cdp_client: Option<CdpClient>,
     cached_native_session: Option<(String, String)>,
     last_config: ChromiumConfig,
@@ -118,6 +120,7 @@ impl BrowserEngine {
         let active_id = first_tab.id;
         let (frame_tx, _) = watch::channel(None);
         let (download_tx, _) = broadcast::channel(64);
+        let control_token = generate_control_token();
 
         Self {
             inner: Arc::new(RwLock::new(EngineInner {
@@ -125,6 +128,7 @@ impl BrowserEngine {
                 native_mode: false,
                 native_cmd_tx: None,
                 control_server_abort: None,
+                control_token,
                 lazy_cdp_client: None,
                 cached_native_session: None,
                 last_config: ChromiumConfig::default(),
@@ -140,6 +144,7 @@ impl BrowserEngine {
                     cdp_ws_url: None,
                     debug_port: None,
                     control_http_url: None,
+                    control_token: None,
                     host_pid: None,
                     profile_dir: String::new(),
                     error: None,
@@ -184,13 +189,15 @@ impl BrowserEngine {
         browser_version: String,
         profile_dir: std::path::PathBuf,
     ) {
-        let (control_url, abort_handle) = self.start_control_server(debug_port).await;
+        let token = self.inner.read().await.control_token.clone();
+        let (control_url, abort_handle) = self.start_control_server(debug_port, token.clone()).await;
         let status = EngineStatus {
             connected: true,
             browser_version,
             cdp_ws_url: None,
             debug_port: Some(debug_port),
             control_http_url: control_url.clone(),
+            control_token: Some(token),
             host_pid: Some(std::process::id()),
             profile_dir: profile_dir.display().to_string(),
             error: None,
@@ -249,7 +256,58 @@ impl BrowserEngine {
         }
     }
 
-    async fn start_control_server(&self, debug_port: u16) -> (Option<String>, Option<AbortHandle>) {
+    /// Create an isolated native CEF engine handle for a detached browser window so it does
+    /// not share `tabs`, `active_tab`, or `native_cmd_tx` with the primary window.
+    pub async fn new_detached_native(
+        debug_port: u16,
+        browser_version: String,
+        profile_dir: std::path::PathBuf,
+    ) -> Self {
+        let engine = Self::new_uninitialized();
+        let status = EngineStatus {
+            connected: true,
+            browser_version,
+            cdp_ws_url: None,
+            debug_port: Some(debug_port),
+            control_http_url: None,
+            control_token: None,
+            host_pid: Some(std::process::id()),
+            profile_dir: profile_dir.display().to_string(),
+            error: None,
+            frames_rendered: 0,
+            crash_recoveries: 0,
+        };
+        {
+            let mut guard = engine.inner.write().await;
+            guard.native_mode = true;
+            guard.status = status;
+        }
+        if debug_port > 0 {
+            let eng = engine.clone();
+            tokio::spawn(async move {
+                if let Ok(info) =
+                    CdpClient::discover_ws_url(debug_port, std::time::Duration::from_secs(10)).await
+                {
+                    let mut guard = eng.inner.write().await;
+                    if guard.native_mode {
+                        guard.status.cdp_ws_url = Some(info.web_socket_debugger_url);
+                        if let Some(ver) = info.browser
+                            && !ver.trim().is_empty()
+                        {
+                            guard.status.browser_version = ver;
+                        }
+                    }
+                }
+            });
+        }
+        engine
+    }
+
+    async fn start_control_server(
+        &self,
+        debug_port: u16,
+        expected_token: String,
+    ) -> (Option<String>, Option<AbortHandle>) {
         let Ok(listener) = TcpListener::bind("127.0.0.1:0").await else {
             warn!("Failed to bind Solar loopback control server");
             return (None, None);
@@ -265,8 +323,9 @@ impl BrowserEngine {
                     break;
                 };
                 let eng = engine.clone();
+                let tok = expected_token.clone();
                 tokio::spawn(async move {
-                    let _ = handle_control_connection(stream, eng, debug_port).await;
+                    let _ = handle_control_connection(stream, eng, debug_port, &tok).await;
                 });
             }
         });
@@ -333,6 +392,10 @@ impl BrowserEngine {
 
     pub async fn control_http_url(&self) -> Option<String> {
         self.status().await.control_http_url
+    }
+
+    pub async fn control_token(&self) -> Option<String> {
+        self.inner.read().await.status.control_token.clone()
     }
 
     /// Gracefully terminate the out-of-process Chromium host so profile locks are released.
@@ -427,6 +490,7 @@ impl BrowserEngine {
                     cdp_ws_url: Some(host.ws_url().to_owned()),
                     debug_port: Some(host.port()),
                     control_http_url: None,
+                    control_token: None,
                     host_pid: Some(host.pid()),
                     profile_dir: host.profile_dir().display().to_string(),
                     error: None,
@@ -1648,16 +1712,37 @@ fn runtime_discovery_path() -> std::path::PathBuf {
         .join("runtime.json")
 }
 
+fn generate_control_token() -> String {
+    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn write_runtime_discovery_file(status: &EngineStatus) {
     let path = runtime_discovery_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let port = status.debug_port.unwrap_or(0);
     let payload = serde_json::json!({
         "cdp_ws_url": status.cdp_ws_url,
         "cdp_http_url": if port > 0 { Some(format!("http://127.0.0.1:{port}")) } else { None },
         "control_http_url": status.control_http_url,
+        "control_token": status.control_token,
         "debug_port": status.debug_port,
         "host_pid": status.host_pid,
         "app_pid": std::process::id(),
@@ -1666,7 +1751,30 @@ fn write_runtime_discovery_file(status: &EngineStatus) {
         "updated_at": Utc::now().to_rfc3339(),
     });
     if let Ok(text) = serde_json::to_string_pretty(&payload) {
-        let _ = std::fs::write(path, text);
+        let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&tmp_path) {
+            use std::io::Write;
+            let ok = f.write_all(text.as_bytes()).is_ok() && f.flush().is_ok();
+            drop(f);
+            if ok {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp_path, &path);
+            } else {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
     }
 }
 
@@ -1716,7 +1824,9 @@ async fn fetch_page_targets(debug_port: u16) -> Vec<(String, String)> {
         .collect()
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+async fn read_http_request(
+    stream: &mut TcpStream,
+) -> Option<(String, String, HashMap<String, String>, Vec<u8>)> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 2048];
     let header_end = loop {
@@ -1740,12 +1850,16 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Ve
     let method = parts.next()?.to_owned();
     let path = parts.next()?.to_owned();
 
+    let mut headers = HashMap::new();
     let mut content_length = 0usize;
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse::<usize>().unwrap_or(0).min(1024 * 1024);
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0).min(1024 * 1024);
+            }
+            headers.insert(key, val);
         }
     }
 
@@ -1758,7 +1872,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, Ve
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
-    Some((method, path, body))
+    Some((method, path, headers, body))
 }
 
 async fn write_json_response(stream: &mut TcpStream, status: &str, payload: &Value) {
@@ -1776,10 +1890,63 @@ async fn handle_control_connection(
     mut stream: TcpStream,
     engine: BrowserEngine,
     debug_port: u16,
+    expected_token: &str,
 ) {
-    let Some((method, path, body)) = read_http_request(&mut stream).await else {
+    let Some((method, path, headers, body)) = read_http_request(&mut stream).await else {
         return;
     };
+
+    // Block all browser-initiated cross-origin / simple requests unconditionally.
+    if headers.contains_key("origin")
+        || headers
+            .get("sec-fetch-site")
+            .is_some_and(|v| !v.eq_ignore_ascii_case("none"))
+    {
+        write_json_response(
+            &mut stream,
+            "403 Forbidden",
+            &serde_json::json!({ "ok": false, "error": "Browser cross-origin requests forbidden" }),
+        )
+        .await;
+        return;
+    }
+
+    // Keep /health unauthenticated for liveness checks; protect every other route.
+    if !(method == "GET" && path == "/health") {
+        let presented = headers
+            .get("authorization")
+            .and_then(|v| {
+                let (scheme, tok) = v.split_once(' ')?;
+                scheme.eq_ignore_ascii_case("bearer").then_some(tok.trim())
+            })
+            .unwrap_or("");
+        if expected_token.is_empty()
+            || !constant_time_eq(presented.as_bytes(), expected_token.as_bytes())
+        {
+            write_json_response(
+                &mut stream,
+                "401 Unauthorized",
+                &serde_json::json!({ "ok": false, "error": "Missing or invalid Authorization bearer token" }),
+            )
+            .await;
+            return;
+        }
+        if method == "POST" && !body.is_empty() {
+            let is_json = headers
+                .get("content-type")
+                .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("application/json"));
+            if !is_json {
+                write_json_response(
+                    &mut stream,
+                    "415 Unsupported Media Type",
+                    &serde_json::json!({ "ok": false, "error": "Expected Content-Type: application/json" }),
+                )
+                .await;
+                return;
+            }
+        }
+    }
+
     let parsed_body: Value = if body.is_empty() {
         Value::Object(Default::default())
     } else {

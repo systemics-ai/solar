@@ -1,12 +1,12 @@
 # Solar
 
-**A native macOS agent-first browser built in Rust with GPUI, macOS Liquid Glass, built-in AI OAuth, live CLI agent harnesses, and a native MCP server for fast UI testing.**
+**A native macOS agent-first browser built in Rust with GPUI, macOS Liquid Glass, embedded Seatbelt-sandboxed Chromium 158 (CEF), Touch ID + 1Password autofill, hierarchical multi-agent swarms, RLHF feedback optimization, and a 17-tool native MCP server for rapid browser automation.**
 
 [![Release v0.1.0](https://img.shields.io/github/v/release/systemics-ai/solar?color=f59e0b&label=macOS%20arm64)](https://github.com/systemics-ai/solar/releases/latest)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-amber.svg)](LICENSE)
 
 <p align="center">
-  <img src="docs/assets/solar-dark-chat.png" alt="Solar Browser — Dark Liquid Glass with streaming agent chat" width="100%" />
+  <img src="docs/assets/solar-dark-chat.png" alt="Solar Browser — Dark Liquid Glass with Solar Agents" width="100%" />
 </p>
 
 <details>
@@ -20,12 +20,12 @@
 
 ## Highlights
 
-- **Native macOS Liquid Glass Chrome (GPUI)** — Hardware-accelerated translucent chrome (`WindowBackgroundAppearance::Blurred`) with full **Light & Dark Mode** parity synced automatically with macOS appearance and live webpage `prefers-color-scheme`.
-- **Out-of-Process Chromium Engine (CDP)** — Drives an isolated Chromium host over native Rust WebSocket CDP with Retina-scaled screencasting, tab hibernation, automatic crash recovery, bookmarks, downloads, find-in-page (`Cmd+F`), and detachable tab windows.
-- **Fluid Streaming Agent Chat** — Conversational sidebar with real-time token streaming, animated 3-dot thinking wave + elapsed timer, auto-scroll to the latest message, multi-thread sessions, and live active-tab context injection (`SOLAR_CDP_URL` + `browser_context.json`).
-- **One-Click CLI Agent Launcher & Custom CLI Tools (`+`)** — Automatically detects installed agent CLIs (`Antigravity CLI`, `Codex CLI`, `Gemini CLI`) across Homebrew, `~/.local/bin`, Cargo, Bun, and NVM, plus lets you define persistent **Custom CLI Agents** with custom binaries and argument templates (`{prompt}`, `{url}`, `{cdp_url}`, `{context_file}`).
-- **Built-in AI Providers, OAuth & Model Picker** — Sign in or connect directly to **Gemini (Antigravity)**, **ChatGPT**, **OpenRouter**, **Kimi**, **DeepSeek**, **Z.ai**, **Qwen**, **Ollama**, and **Local** with US/international endpoints, automatic shell env-var detection, secure local credential storage (`0600`), and per-provider model switching.
-- **Native MCP Server, Agent Skill & Fast UI Test Runner (`solar-mcp`)** — Ships with a zero-dependency Rust MCP server (`solar-mcp`), `.mcp.json`, and the `solar-browser` skill so external agents can inspect DOM snapshots, click/type, assert UI state, and run declarative UI test suites against Solar in ~200ms.
+- **Native macOS Liquid Glass Chrome (GPUI)** — Hardware-accelerated translucent chrome (`WindowBackgroundAppearance::Blurred`) with **Light & Dark Mode** parity synced automatically with macOS appearance.
+- **Embedded Headed Chromium 158 (CEF) with Seatbelt Sandbox** — Renders directly into Metal `CALayer` views with sandboxed renderer/GPU/plugin/alert helpers, split least-privilege helper entitlements, `RequestHandler` TLS enforcement & crash detection, safe non-overwriting downloads, linked OAuth popups, persistent session restore, browsing history (`⌘⌥T` reopen closed tab), Clear Browsing Data (`⌘⇧⌫`), bookmarks, find-in-page (`⌘F`), and isolated multi-window tab detach (`⌘⇧N`).
+- **Touch ID, Passkeys & 1Password Integration** — Safari-style inline autofill menu anchored under login/signup/2FA inputs, macOS Data Protection Keychain (`kSecUseDataProtectionKeychain` + `UserPresence` ACL) with legacy Git CLI token filtering, native CEF WebAuthn Touch ID passkeys, 1Password CLI/app Touch ID autofill/TOTP/save, and 19-char strong password generation.
+- **Multi-Agent Swarm Profiles & RLHF Feedback** — Hierarchical coordinator/critic/worker swarm profiles (`research`, product comparison, solution landscape evaluation), streaming agent chat with human-readable Markdown rendering, borderless icon controls, and thumbs up/down feedback optimization.
+- **Discovered-Model Enum Pickers & Authenticated Control API** — Live `/models` discovery and CLI model catalog enums across **Gemini (Antigravity)**, **ChatGPT**, **OpenRouter**, **Kimi**, **DeepSeek**, **Z.ai**, **Qwen**, **Ollama**, and custom OpenAI-compatible endpoints, plus a `0600` bearer-token-authenticated loopback control API with cross-origin CSRF rejection.
+- **17-Tool Native MCP Server & Rapid Batch Runner (`solar-mcp`)** — Zero-dependency Rust MCP server and CLI attaching in `<10ms` over persistent CDP sessions, including `solar_run_steps` / `solar-mcp run` to execute multi-step flows in one round-trip.
 
 ---
 
@@ -39,25 +39,25 @@
 
 ## Built-in AI Providers & Auth
 
-All cloud endpoints default to US / international API hosts, and credentials are stored locally at `~/Library/Application Support/Solar/provider_auth.json` (`chmod 0600`) or resolved automatically from your environment / shell profile (`~/.zshrc`, `~/.zprofile`, `~/.env`).
+All cloud endpoints default to US / international API hosts, and credentials are stored locally at `~/Library/Application Support/Solar/provider_auth.json` (atomic `0600` write, redacted `Debug`) or resolved automatically from your environment / shell profile (`~/.zshrc`, `~/.zprofile`, `~/.env`).
 
 | Provider | Authentication | Endpoint |
 | --- | --- | --- |
 | **Gemini (Antigravity)** | Antigravity (`agy`) OAuth bridge or `GEMINI_API_KEY` | `https://generativelanguage.googleapis.com/v1beta` |
-| **OpenRouter** | Native PKCE OAuth or `OPENROUTER_API_KEY` + multi-model picker | `https://openrouter.ai/api/v1` |
+| **OpenRouter** | Native PKCE OAuth or `OPENROUTER_API_KEY` + live model enum | `https://openrouter.ai/api/v1` |
 | **Kimi** | RFC 8628 Device OAuth (`auth.kimi.com`) or `KIMI_API_KEY` | `https://api.kimi.com/coding/v1` / `https://api.moonshot.ai/v1` |
 | **Qwen** | RFC 8628 Device OAuth + PKCE (`chat.qwen.ai`) or `QWEN_API_KEY` | `https://portal.qwen.ai/v1` / `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
-| **ChatGPT** | Sign-in / `OPENAI_API_KEY` / `~/.codex/auth.json` (`gpt-5.2`, `gpt-4.1`, `o3`) | `https://api.openai.com/v1` (or `OPENAI_BASE_URL`) |
+| **ChatGPT** | Sign-in / `OPENAI_API_KEY` / `~/.codex/auth.json` | `https://api.openai.com/v1` (or `OPENAI_BASE_URL`) |
 | **DeepSeek** | Sign-in / `DEEPSEEK_API_KEY` | `https://api.deepseek.com/v1` |
 | **Z.ai** | Sign-in / `ZAI_API_KEY` | `https://api.z.ai/api/paas/v4` |
-| **Any OpenAI-Compatible** | `+ Add Endpoint` presets (LM Studio, Groq, Together, Fireworks, vLLM, LiteLLM), optional `$ENV_VAR` key, live `Fetch /models`, custom model ID | Any `/v1/chat/completions` base URL |
+| **Any OpenAI-Compatible** | `+ Add Endpoint` presets (LM Studio, Groq, Together, Fireworks, vLLM, LiteLLM), optional `$ENV_VAR` key, live `Fetch /models` | Any `/v1/chat/completions` base URL |
 | **Ollama / Local** | Local daemon or zero-dependency built-in planner | `http://127.0.0.1:11434/v1` |
 
 ---
 
-## Agent MCP Server, Skill & Fast UI Testing (`solar-mcp`)
+## Agent MCP Server, Skill & Rapid Automation (`solar-mcp`)
 
-Whenever Solar runs, it publishes its active CDP host details to `~/Library/Application Support/Solar/runtime.json`. The bundled native Rust binary `/Applications/Solar.app/Contents/MacOS/solar-mcp` attaches to the running Solar browser in `<10ms` with zero browser cold-start overhead.
+Whenever Solar runs, it writes its active CDP endpoint and a random per-launch `control_token` to `~/Library/Application Support/Solar/runtime.json` (`0600`). The bundled native Rust binary `/Applications/Solar.app/Contents/MacOS/solar-mcp` authenticates automatically and attaches in `<10ms`.
 
 ### Install the MCP Server & Agent Skill
 
@@ -65,40 +65,26 @@ Whenever Solar runs, it publishes its active CDP host details to `~/Library/Appl
 bash scripts/install_agent_plugin.sh
 ```
 
-This installs:
-- `~/.local/bin/solar-mcp` — Native MCP stdio server & CLI fast UI test runner
-- `~/.agents/skills/solar-browser/SKILL.md` — Agent skill for Solar control & fast UI testing
-- `solar` MCP server registration for **Antigravity** (`agy mcp add`), **Codex**, and **Cursor**
+This installs/updates:
+- `~/.local/bin/solar-mcp` — Native MCP stdio server & rapid CLI runner (ad-hoc signed on Apple Silicon)
+- `solar-browser/SKILL.md` across `~/.agents/skills`, `~/.gemini/config/skills`, `~/.gemini/antigravity/skills`, `~/.gemini/antigravity-cli/skills`, `~/.codex/skills`, `~/.cursor/skills`, and `~/.config/opencode/skills`
+- `solar` MCP server registration for **Antigravity / Orca**, **Codex**, **Cursor**, and **OpenCode**
 
-### 12 MCP Tools Exposed by `solar-mcp`
+### 17 MCP Tools Exposed by `solar-mcp`
 
 - `solar_status` / `solar_list_tabs` — Inspect live Solar status, CDP URL, and open tabs
-- `solar_open_tab` / `solar_navigate` — Open isolated test tabs and wait for DOM readiness
+- `solar_open_tab` / `solar_activate_tab` / `solar_close_tab` / `solar_navigate` — Manage isolated tabs and wait for DOM readiness
 - `solar_snapshot` — Structured UI map with URL, headings, visible text excerpt, and numbered interactive DOM controls with CSS selectors and `(x, y)` centers
-- `solar_click` / `solar_type` / `solar_press_key` — Drive real CDP mouse, text insertion, and keyboard events (`Backspace`, `Delete`, `Enter`, `Tab`, `Escape`, arrows)
+- `solar_click` / `solar_type` / `solar_press_key` / `solar_scroll` / `solar_select` — Drive real CDP mouse (by selector, text, 1-based snapshot index, or coordinates), text insertion, keyboard events, scrolling, `<select>` dropdowns, and checkbox/radio toggles
 - `solar_wait_for` — Deterministic polling wait for CSS selector, visible text, or URL substring
 - `solar_assert_ui` — Batch UI assertions (`url_contains`, `title_contains`, `text_visible`, `text_not_visible`, `selectors_exist`, `input_values`) in one round-trip
+- `solar_run_steps` — Execute a batch of actions sequentially over one persistent CDP session in a single round-trip
 - `solar_eval` / `solar_screenshot` — Run JS or capture PNG screenshots returned directly as MCP image blocks
 
 ### Fast Declarative UI Test Suites
 
-Run multi-step UI tests directly from the terminal or CI against a running Solar instance:
-
 ```bash
 solar-mcp test examples/ui-smoke-test.json
-```
-
-```text
-Running Solar UI suite: Solar Live UI & Input Smoke Suite (8 steps)
-  [PASS] 1. Navigate to interactive HTML test page (126ms)
-  [PASS] 2. Wait for test input (1ms)
-  [PASS] 3. Type text with typo into input (11ms)
-  [PASS] 4. Press Backspace 1 (4ms)
-  [PASS] 5. Press Backspace 2 (1ms)
-  [PASS] 6. Press Backspace 3 (0ms)
-  [PASS] 7. Click Submit button by text (13ms)
-  [PASS] 8. Assert title, Backspace input value, and submitted DOM output (1ms)
-Summary: 8 passed, 0 failed (201ms total)
 ```
 
 ---
@@ -108,10 +94,10 @@ Summary: 8 passed, 0 failed (201ms total)
 Download the latest signed macOS installer from [GitHub Releases](https://github.com/systemics-ai/solar/releases/latest):
 
 - **`Solar-0.1.0-arm64.dmg`** — Drag **Solar.app** into **Applications**
-- **`Solar-0.1.0-arm64.pkg`** — Native macOS installer package
+- **`Solar-0.1.0-arm64.pkg`** — Native macOS installer package (embeds `MITNC-1.0` license)
 - **`SHA256SUMS.txt`** — Release verification checksums
 
-> **Requirement:** macOS (Apple Silicon `arm64`) with a Chromium-based browser installed (Google Chrome, Chrome Canary, Brave, Chromium, Edge, or Arc) for the out-of-process rendering host.
+> **Requirement:** macOS 14.0+ on Apple Silicon (`arm64`). Chromium Embedded Framework 158 is bundled inside `Solar.app`.
 
 ---
 
@@ -123,10 +109,14 @@ Requires Rust nightly (`nightly-aarch64-apple-darwin`) and Xcode Command Line To
 git clone https://github.com/systemics-ai/solar.git
 cd solar
 
-# Run all workspace unit tests across all 5 crates
-cargo test --workspace
+# Fetch bundled CEF 158 framework once (~180MB)
+bash scripts/fetch_cef.sh
+
+# Run all workspace unit tests across all crates
+CEF_PATH="$HOME/.local/share/cef-158" cargo test --workspace
 
 # Build release Solar.app, Solar.dmg, Solar.pkg, and SHA256SUMS.txt
+# Optional: SIGN_IDENTITY="Developer ID Application: ..." INSTALLER_IDENTITY="Developer ID Installer: ..." APPLE_NOTARY_PROFILE="..."
 bash scripts/package_macos.sh release
 ```
 
@@ -136,11 +126,12 @@ bash scripts/package_macos.sh release
 
 | Crate | Role |
 | --- | --- |
-| [`crates/solar-cdp`](crates/solar-cdp) | Native async WebSocket Chrome DevTools Protocol client (Page, Target, Runtime, Accessibility, Input, Emulation, Browser domains) |
-| [`crates/solar-engine`](crates/solar-engine) | Out-of-process Chromium host lifecycle, Retina screencasting, tab hibernation, crash recovery, and `runtime.json` discovery |
-| [`crates/solar-agent`](crates/solar-agent) | Streaming agent harnesses (External CLI, Custom CLI, Freehand, Browser Agent), RFC 8628 / PKCE OAuth flows, and multi-provider routing |
-| [`crates/solar-app`](crates/solar-app) | Native GPUI desktop browser shell, Liquid Glass Dark/Light theme, interactive text inputs, chrome controllers, and Agents chat sidebar |
-| [`crates/solar-mcp`](crates/solar-mcp) | Native Rust MCP JSON-RPC 2.0 stdio server and fast declarative UI test runner (`solar-mcp`) |
+| [`crates/solar-cdp`](crates/solar-cdp) | Native async WebSocket Chrome DevTools Protocol client |
+| [`crates/solar-engine`](crates/solar-engine) | Native CEF/CDP engine state, isolated detached window handles, authenticated loopback control API, and `0600` `runtime.json` discovery |
+| [`crates/solar-cef-helper`](crates/solar-cef-helper) | Seatbelt-sandboxed CEF 158 subprocess helper executable (`Renderer`, `GPU`, `Plugin`, `Alerts`, utility) |
+| [`crates/solar-agent`](crates/solar-agent) | Streaming agent harnesses (External CLI, Custom CLI, Freehand, Hierarchical Swarm), CSRF-validated OAuth, RLHF feedback store, HTTP timeouts, and process-group cleanup |
+| [`crates/solar-app`](crates/solar-app) | Native GPUI desktop browser shell, Liquid Glass Dark/Light theme, CEF 158 runtime & handlers, Touch ID / 1Password autofill, session/history persistence, and Markdown renderer |
+| [`crates/solar-mcp`](crates/solar-mcp) | Native Rust 17-tool MCP JSON-RPC 2.0 stdio server, batch step runner, and declarative UI test runner |
 
 ---
 

@@ -81,6 +81,7 @@ pub fn normalize_omnibox_input(raw: &str) -> String {
     if trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("about:")
+        || trimmed.starts_with("data:")
         || trimmed.starts_with("file://")
         || trimmed.starts_with("solar://")
     {

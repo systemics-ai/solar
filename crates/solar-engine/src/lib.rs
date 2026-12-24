@@ -29,6 +29,10 @@ mod tests {
             "https://rust-lang.org"
         );
         assert_eq!(
+            normalize_omnibox_input("data:text/html,<h1>Hi</h1>"),
+            "data:text/html,<h1>Hi</h1>"
+        );
+        assert_eq!(
             normalize_omnibox_input("rust gpui browser"),
             "https://www.google.com/search?q=rust+gpui+browser"
         );
@@ -125,6 +129,10 @@ mod tests {
             .await
             .control_http_url
             .expect("control_http_url should be bound");
+        let token = engine
+            .control_token()
+            .await
+            .expect("control_token should be generated");
 
         let client = reqwest::Client::new();
         let health: serde_json::Value = client
@@ -138,8 +146,29 @@ mod tests {
         assert_eq!(health["ok"], true);
         assert_eq!(health["native_cef"], true);
 
+        // Missing bearer token must be rejected with 401
+        let unauth = client
+            .post(format!("{ctrl}/tabs/open"))
+            .json(&serde_json::json!({ "url": "https://example.org" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status().as_u16(), 401);
+
+        // Browser cross-origin request must be rejected with 403 even with a valid token
+        let csrf = client
+            .post(format!("{ctrl}/tabs/open"))
+            .bearer_auth(&token)
+            .header("Origin", "https://evil.example")
+            .json(&serde_json::json!({ "url": "https://example.org" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(csrf.status().as_u16(), 403);
+
         let opened: serde_json::Value = client
             .post(format!("{ctrl}/tabs/open"))
+            .bearer_auth(&token)
             .json(&serde_json::json!({ "url": "https://example.org" }))
             .send()
             .await

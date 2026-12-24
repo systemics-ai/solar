@@ -10,6 +10,7 @@ pub enum DownloadState {
     Cancelled,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DownloadItem {
     pub guid: String,

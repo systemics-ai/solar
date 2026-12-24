@@ -88,6 +88,7 @@ impl BookmarkController {
         }
     }
 
+    #[allow(dead_code)]
     pub fn remove(&mut self, id: Uuid) -> bool {
         let before = self.items.len();
         self.items.retain(|b| b.id != id);

@@ -28,6 +28,7 @@ impl ThemeMode {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SolarTheme {
+    #[allow(dead_code)]
     pub mode: ThemeMode,
 
     // Vibrant translucent Liquid Glass shells (sit over WindowBackgroundAppearance::Blurred)

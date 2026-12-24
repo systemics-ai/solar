@@ -1,7 +1,27 @@
+use std::time::Duration;
+
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use uuid::Uuid;
+
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+async fn read_json_response(resp: reqwest::Response, endpoint: &str) -> Result<(reqwest::StatusCode, Value)> {
+    let status = resp.status();
+    let raw = resp.text().await.map_err(|e| anyhow!("HTTP {status} from {endpoint} (body read failed: {e})"))?;
+    let data = serde_json::from_str::<Value>(&raw).map_err(|e| {
+        let preview: String = raw.trim().chars().take(400).collect();
+        anyhow!("HTTP {status} from {endpoint}: non-JSON response ({e}): {preview}")
+    })?;
+    Ok((status, data))
+}
 
 use crate::oauth::resolve_provider_auth;
 use crate::types::{
@@ -64,7 +84,7 @@ impl OpenAiCompatibleProvider {
             _ => provider.base_url().to_owned(),
         };
         Self {
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             provider,
             base_url,
             requires_auth: !matches!(provider, ProviderKind::Ollama | ProviderKind::CustomOpenAi),
@@ -74,7 +94,7 @@ impl OpenAiCompatibleProvider {
 
     pub fn for_custom_endpoint(endpoint: CustomOpenAiEndpoint) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: build_http_client(),
             provider: ProviderKind::CustomOpenAi,
             base_url: endpoint.base_url.clone(),
             requires_auth: false,
@@ -212,17 +232,15 @@ impl ModelProvider for OpenAiCompatibleProvider {
             req
         };
 
-        let mut resp = build_req(&body).send().await?;
-        let mut status = resp.status();
-        let mut data: Value = resp.json().await?;
+        let resp = build_req(&body).send().await?;
+        let (mut status, mut data) = read_json_response(resp, &endpoint).await?;
         // Some local/smaller OpenAI-compatible endpoints reject `tools`; retry cleanly without tools.
         if !status.is_success() && body.get("tools").is_some() && status.as_u16() == 400 {
             let err_str = data.to_string().to_lowercase();
             if err_str.contains("tool") || err_str.contains("function") {
                 body.as_object_mut().map(|m| m.remove("tools"));
-                resp = build_req(&body).send().await?;
-                status = resp.status();
-                data = resp.json().await?;
+                let retry_resp = build_req(&body).send().await?;
+                (status, data) = read_json_response(retry_resp, &endpoint).await?;
             }
         }
         if !status.is_success() {
@@ -297,7 +315,7 @@ pub struct GeminiProvider {
 impl GeminiProvider {
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: build_http_client(),
         }
     }
 }
@@ -358,8 +376,7 @@ impl ModelProvider for GeminiProvider {
             "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
         );
         let resp = self.http.post(&endpoint).json(&body).send().await?;
-        let status = resp.status();
-        let data: Value = resp.json().await?;
+        let (status, data) = read_json_response(resp, "generativelanguage.googleapis.com").await?;
         if !status.is_success() {
             return Err(anyhow!("Gemini API error ({status}): {data}"));
         }

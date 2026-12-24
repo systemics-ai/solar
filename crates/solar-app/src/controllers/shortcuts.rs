@@ -1,14 +1,15 @@
 use gpui::{App, KeyBinding};
 
 use crate::browser::{
-    BookmarkActiveTab, CloseTab, DetachActiveTab, FindInPage, FindNext, FindPrevious,
-    FocusOmnibox, HardReloadTab, NavigateBack, NavigateForward, NewTab, NextTab, PrevTab,
-    PrintPage, QuitApp, ReloadTab, SwitchTab1, SwitchTab2, SwitchTab3, SwitchTab4, SwitchTab5,
-    SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9, ToggleBookmarksBar, ToggleDevTools,
-    ToggleDownloads, TogglePasswords, ToggleSidebar, ToggleTheme, TouchIdAutofill, ZoomIn,
-    ZoomOut, ZoomReset,
+    BookmarkActiveTab, ClearBrowsingData, CloseTab, DetachActiveTab, FindInPage, FindNext,
+    FindPrevious, FocusOmnibox, HardReloadTab, NavigateBack, NavigateForward, NewTab, NextTab,
+    PrevTab, PrintPage, QuitApp, ReloadTab, ReopenClosedTab, SwitchTab1, SwitchTab2, SwitchTab3,
+    SwitchTab4, SwitchTab5, SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9, ToggleBookmarksBar,
+    ToggleDevTools, ToggleDownloads, TogglePasswords, ToggleSidebar, ToggleTheme, TouchIdAutofill,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct ShortcutSpec {
     pub keystroke: &'static str,
@@ -20,6 +21,7 @@ pub struct ShortcutSpec {
 pub struct ShortcutRegistry;
 
 impl ShortcutRegistry {
+    #[allow(dead_code)]
     pub const SPECS: &'static [ShortcutSpec] = &[
         ShortcutSpec { keystroke: "cmd-l", label: "Focus Omnibox", category: "Navigation" },
         ShortcutSpec { keystroke: "cmd-r", label: "Reload Page", category: "Navigation" },
@@ -32,6 +34,8 @@ impl ShortcutRegistry {
         ShortcutSpec { keystroke: "cmd-]", label: "Forward", category: "Navigation" },
         ShortcutSpec { keystroke: "cmd-t", label: "New Tab", category: "Tabs" },
         ShortcutSpec { keystroke: "cmd-w", label: "Close Tab", category: "Tabs" },
+        ShortcutSpec { keystroke: "cmd-alt-t", label: "Reopen Closed Tab", category: "History" },
+        ShortcutSpec { keystroke: "cmd-shift-backspace", label: "Clear Browsing Data", category: "History" },
         ShortcutSpec { keystroke: "ctrl-tab", label: "Next Tab", category: "Tabs" },
         ShortcutSpec { keystroke: "ctrl-shift-tab", label: "Previous Tab", category: "Tabs" },
         ShortcutSpec { keystroke: "cmd-shift-n", label: "Detach Tab to Window", category: "Tabs" },
@@ -54,6 +58,8 @@ impl ShortcutRegistry {
             KeyBinding::new("cmd-l", FocusOmnibox, None),
             KeyBinding::new("cmd-t", NewTab, None),
             KeyBinding::new("cmd-w", CloseTab, None),
+            KeyBinding::new("cmd-alt-t", ReopenClosedTab, None),
+            KeyBinding::new("cmd-shift-backspace", ClearBrowsingData, None),
             KeyBinding::new("cmd-r", ReloadTab, None),
             KeyBinding::new("cmd-shift-r", HardReloadTab, None),
             KeyBinding::new("cmd-p", PrintPage, None),

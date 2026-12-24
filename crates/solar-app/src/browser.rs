@@ -29,9 +29,9 @@ use tokio::sync::{mpsc, watch};
 use crate::cef_runtime::{self, CefUiEvent};
 use crate::controllers::{
     BookmarkController, DetectedPasswordManager, DownloadController, DownloadState,
-    FindBarController, InputRect, LoginFieldKind, LoginSignalKind, PasswordManagerKind,
-    SavedAccountHint, StoredCredential, TouchIdAvailability, authenticate_touch_id,
-    build_autofill_js, build_fill_generated_password_js, build_fill_otp_js,
+    FindBarController, HistoryController, InputRect, LoginFieldKind, LoginSignalKind,
+    PasswordManagerKind, SavedAccountHint, SavedSession, StoredCredential, TouchIdAvailability,
+    authenticate_touch_id, build_autofill_js, build_fill_generated_password_js, build_fill_otp_js,
     check_touch_id_availability, detect_available_managers, extract_host, generate_strong_password,
     host_candidates_for_url, is_onepassword_app_installed, is_onepassword_cli_installed,
     list_saved_accounts_for_url, login_detector_poll_js, lookup_onepassword_only_for_url,
@@ -49,6 +49,8 @@ actions!(
         FocusOmnibox,
         NewTab,
         CloseTab,
+        ReopenClosedTab,
+        ClearBrowsingData,
         NextTab,
         PrevTab,
         DetachActiveTab,
@@ -214,6 +216,8 @@ pub struct SolarBrowser {
     viewport_scale: Arc<Mutex<f32>>,
     bookmarks: BookmarkController,
     downloads: DownloadController,
+    history: HistoryController,
+    is_secondary_window: bool,
     find_bar: FindBarController,
     passwords_open: bool,
     passwords_busy: bool,
@@ -941,6 +945,8 @@ impl SolarBrowser {
             viewport_scale,
             bookmarks: BookmarkController::load_default(),
             downloads: DownloadController::default(),
+            history: HistoryController::load_default(),
+            is_secondary_window: !should_boot,
             find_bar: FindBarController::default(),
             passwords_open: false,
             passwords_busy: false,
@@ -972,8 +978,116 @@ impl SolarBrowser {
         }
     }
 
-    pub fn open_initial_url(&mut self, url: String, cx: &mut Context<Self>) {
+    pub fn open_initial_url(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate_to(url, cx);
+        if self.native_mode {
+            self.drain_pending_native_navs(window, cx);
+        }
+    }
+
+    pub fn open_initial_panel(&mut self, panel: &str) {
+        match panel.trim().to_ascii_lowercase().as_str() {
+            "launcher" => {
+                self.sidebar.open = true;
+                self.sidebar.launcher_open = true;
+            }
+            "providers" => {
+                self.sidebar.open = true;
+                self.sidebar.providers_open = true;
+            }
+            "swarm" => {
+                self.sidebar.open = true;
+                self.sidebar.swarm_open = true;
+            }
+            "settings" => {
+                self.sidebar.open = true;
+                self.sidebar.settings_open = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn restore_saved_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_secondary_window || !self.native_mode {
+            return;
+        }
+        let session = SavedSession::load_default();
+        if session.tabs.is_empty() {
+            return;
+        }
+        let has_real_tab = session.tabs.iter().any(|t| t.url != "solar://newtab");
+        if !has_real_tab {
+            return;
+        }
+        let mut restored_tabs = Vec::with_capacity(session.tabs.len());
+        let active_idx = session.active_index.min(session.tabs.len().saturating_sub(1));
+        let mut active_id = None;
+        for (idx, entry) in session.tabs.iter().enumerate() {
+            let tid = TabId::new();
+            let is_active = idx == active_idx;
+            if is_active {
+                active_id = Some(tid);
+                if entry.url != "solar://newtab" {
+                    self.pending_native_navs.push((tid, entry.url.clone()));
+                }
+            }
+            restored_tabs.push(TabInfo {
+                id: tid,
+                title: if entry.title.trim().is_empty() {
+                    if entry.url == "solar://newtab" {
+                        "Start Page".into()
+                    } else {
+                        entry.url.clone()
+                    }
+                } else {
+                    entry.title.clone()
+                },
+                url: entry.url.clone(),
+                is_loading: is_active && entry.url != "solar://newtab",
+                lifecycle: if is_active {
+                    TabLifecycle::Active
+                } else {
+                    TabLifecycle::Background
+                },
+                target_id: None,
+                session_id: None,
+                last_active_at: Utc::now(),
+                pinned: false,
+            });
+        }
+        self.tabs = restored_tabs;
+        self.active_tab = active_id;
+        let display = self
+            .current_active_tab()
+            .map(|t| {
+                if t.url == "solar://newtab" {
+                    String::new()
+                } else {
+                    t.url.clone()
+                }
+            })
+            .unwrap_or_default();
+        self.omnibox
+            .update(cx, |input, cx| input.set_text(display, cx));
+        self.sync_native_tabs_to_engine();
+        self.drain_pending_native_navs(window, cx);
+        cx.notify();
+    }
+
+    fn persist_session(&self) {
+        if self.is_secondary_window {
+            return;
+        }
+        let entries: Vec<(String, String)> = self
+            .tabs
+            .iter()
+            .map(|t| (t.url.clone(), t.title.clone()))
+            .collect();
+        let active_idx = self
+            .active_tab
+            .and_then(|aid| self.tabs.iter().position(|t| t.id == aid))
+            .unwrap_or(0);
+        SavedSession::from_tabs(&entries, active_idx).save_default();
     }
 
     fn theme(&self) -> SolarTheme {
@@ -1374,7 +1488,7 @@ impl SolarBrowser {
             // Single clip host view clips CEF's CALayer to `radius_xl()` (16px) minus `.p(px(1.0))`.
             // GPUI's post-NativeView SDF corner mask restores exact chrome_glass + 1px border curves.
             let is_dark = self.theme_mode == ThemeMode::Dark;
-            let host_ns_view = cef_runtime::create_tab_host_view(15.0);
+            let host_ns_view = cef_runtime::create_tab_host_view(15.0, vp_w, vp_h);
             let ptr = cef_runtime::ns_view_as_non_null(&host_ns_view);
             let Ok(native_view) = (unsafe { NativeView::new(ptr, window, cx) }) else {
                 continue;
@@ -1431,8 +1545,13 @@ impl SolarBrowser {
                 self.sync_native_tabs_to_engine();
             }
             CefUiEvent::UrlChanged(tab_id, url) => {
+                let mut visit_title = String::new();
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.url = url.clone();
+                    visit_title = tab.title.clone();
+                }
+                if !self.is_secondary_window {
+                    self.history.record_visit(&url, &visit_title);
                 }
                 if self.active_tab == Some(tab_id) {
                     self.inline_autofill = None;
@@ -1461,6 +1580,7 @@ impl SolarBrowser {
                     self.maybe_poll_login_form();
                 }
                 self.sync_native_tabs_to_engine();
+                self.persist_session();
             }
             CefUiEvent::LoadingChanged {
                 tab_id,
@@ -1529,9 +1649,40 @@ impl SolarBrowser {
                     self.pending_permission = None;
                 }
             }
+            CefUiEvent::CertificateError { tab_id, url } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.is_loading = false;
+                }
+                let host = extract_host(&url).unwrap_or(url);
+                self.login_banner_notice = Some((
+                    format!("Blocked insecure TLS certificate for {host}."),
+                    true,
+                    Instant::now(),
+                ));
+            }
+            CefUiEvent::RendererCrashed { tab_id } => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.is_loading = false;
+                }
+                self.login_banner_notice = Some((
+                    "Tab renderer stopped unexpectedly. Press ⌘R to reload.".into(),
+                    true,
+                    Instant::now(),
+                ));
+            }
             CefUiEvent::BrowserCreated(_) => {}
             CefUiEvent::BrowserClosed(tab_id) => {
-                self.native_tabs.remove(&tab_id);
+                let was_mounted = self.native_tabs.remove(&tab_id).is_some();
+                if was_mounted
+                    && self.tabs.iter().any(|t| {
+                        t.id == tab_id
+                            && t.url != "solar://newtab"
+                            && t.lifecycle != TabLifecycle::Hibernated
+                    })
+                {
+                    self.close_tab(tab_id, cx);
+                    self.drain_pending_native_navs(window, cx);
+                }
             }
         }
     }
@@ -1630,6 +1781,7 @@ impl SolarBrowser {
                 self.pending_native_navs.push((tab_id, dest));
             }
             self.sync_native_tabs_to_engine();
+            self.persist_session();
             cx.notify();
             return;
         }
@@ -1649,6 +1801,8 @@ impl SolarBrowser {
             }
             self.tab_nav_caps.remove(&tab_id);
             if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+                let closed_url = self.tabs[idx].url.clone();
+                self.history.push_closed_tab(&closed_url);
                 self.tabs.remove(idx);
                 if self.tabs.is_empty() {
                     let fallback = TabInfo {
@@ -1684,6 +1838,7 @@ impl SolarBrowser {
             self.omnibox
                 .update(cx, |input, cx| input.set_text(display, cx));
             self.sync_native_tabs_to_engine();
+            self.persist_session();
             cx.notify();
             return;
         }
@@ -1723,6 +1878,7 @@ impl SolarBrowser {
                 }
             }
             self.sync_native_tabs_to_engine();
+            self.persist_session();
             cx.notify();
             return;
         }
@@ -1930,7 +2086,7 @@ impl SolarBrowser {
         self.switch_tab_by_index(next, cx);
     }
 
-    /// Detach the active tab into its own window.
+    /// Detach the active tab into its own window with an isolated `BrowserEngine` handle.
     fn detach_active_tab(&mut self, cx: &mut Context<Self>) {
         let Some(tab) = self.current_active_tab().cloned() else {
             return;
@@ -1938,7 +2094,17 @@ impl SolarBrowser {
         let url = tab.url.clone();
         let tab_id = tab.id;
         let rt = Arc::clone(&self.runtime);
-        let eng = self.engine.clone();
+        let detached_engine = if self.native_mode {
+            let status = self.engine_status.clone();
+            let debug_port = status.debug_port.unwrap_or(0);
+            let version = status.browser_version;
+            let profile = std::path::PathBuf::from(status.profile_dir);
+            rt.block_on(BrowserEngine::new_detached_native(
+                debug_port, version, profile,
+            ))
+        } else {
+            self.engine.clone()
+        };
         let bounds = Bounds::centered(None, size(px(1280.0), px(840.0)), cx);
 
         let current_mode = self.theme_mode;
@@ -1955,10 +2121,15 @@ impl SolarBrowser {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    let mut browser =
-                        SolarBrowser::new_detached(rt, eng, Some(current_mode), window, cx);
+                    let mut browser = SolarBrowser::new_detached(
+                        rt,
+                        detached_engine,
+                        Some(current_mode),
+                        window,
+                        cx,
+                    );
                     if url != "solar://newtab" {
-                        browser.open_initial_url(url, cx);
+                        browser.open_initial_url(url, window, cx);
                     }
                     browser.focus_handle(cx).focus(window, cx);
                     browser
@@ -2807,6 +2978,40 @@ impl SolarBrowser {
         self.detach_active_tab(cx);
     }
 
+    fn action_reopen_closed_tab(
+        &mut self,
+        _: &ReopenClosedTab,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(url) = self.history.pop_closed_tab() {
+            self.open_new_tab(&url, cx);
+        }
+    }
+
+    fn action_clear_browsing_data(
+        &mut self,
+        _: &ClearBrowsingData,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.native_mode {
+            let _ = cef_runtime::clear_browsing_cookies();
+        }
+        self.history.clear_all();
+        self.permission_decisions.clear();
+        self.unlocked_autofill_cache = None;
+        self.cached_otp = None;
+        self.active_login_draft = None;
+        self.inline_autofill = None;
+        self.login_banner_notice = Some((
+            "Cleared cookies, history & site permissions.".into(),
+            false,
+            Instant::now(),
+        ));
+        cx.notify();
+    }
+
     fn action_switch_tab_1(&mut self, _: &SwitchTab1, _: &mut Window, cx: &mut Context<Self>) {
         self.switch_tab_by_index(0, cx);
     }
@@ -3368,7 +3573,7 @@ impl SolarBrowser {
             if matches.is_empty() {
                 let _ = tx.send(PasswordUiEvent::AutofillFinished {
                     status: format!(
-                        "No saved login for {host} in Keychain/CLI vaults. Save one below or open Apple Passwords."
+                        "No saved web login for {host}. Sign in once or save below to unlock with Touch ID."
                     ),
                     is_error: false,
                     matches: Vec::new(),
@@ -9858,6 +10063,8 @@ fn reserve_solar_actions(nv: &NativeView) {
     nv.reserve_action::<FocusOmnibox>();
     nv.reserve_action::<NewTab>();
     nv.reserve_action::<CloseTab>();
+    nv.reserve_action::<ReopenClosedTab>();
+    nv.reserve_action::<ClearBrowsingData>();
     nv.reserve_action::<NextTab>();
     nv.reserve_action::<PrevTab>();
     nv.reserve_action::<DetachActiveTab>();
@@ -9916,6 +10123,8 @@ impl Render for SolarBrowser {
             .on_action(cx.listener(Self::action_focus_omnibox))
             .on_action(cx.listener(Self::action_new_tab))
             .on_action(cx.listener(Self::action_close_tab))
+            .on_action(cx.listener(Self::action_reopen_closed_tab))
+            .on_action(cx.listener(Self::action_clear_browsing_data))
             .on_action(cx.listener(Self::action_next_tab))
             .on_action(cx.listener(Self::action_prev_tab))
             .on_action(cx.listener(Self::action_detach_tab))
