@@ -23,6 +23,8 @@ use std::ffi::c_void;
 use std::sync::Arc;
 #[cfg(target_os = "windows")]
 use std::sync::atomic::AtomicBool;
+#[cfg(target_os = "windows")]
+static OSR_FRAME_READY: AtomicBool = AtomicBool::new(false);
 
 use cef::rc::Rc as _;
 use cef::{
@@ -69,8 +71,6 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 #[cfg(target_os = "macos")]
 use objc2_quartz_core::CALayer;
 use solar_engine::{BrowserEngine, DownloadEvent, TabId};
-#[cfg(target_os = "windows")]
-use solar_engine::ViewportFrame;
 use tokio::sync::mpsc;
 use tracing::info;
 #[cfg(target_os = "macos")]
@@ -1107,12 +1107,25 @@ pub fn set_app_appearance(dark: bool) {
 pub fn set_app_appearance(_dark: bool) {}
 
 pub fn tab_set_focus(tab_id: TabId, focus: bool) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            host.set_focus(if focus { 1 } else { 0 });
-            schedule_pump_work(0);
-        }
-    });
+    #[cfg(target_os = "windows")]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(host) = browser.host() {
+                    host.set_focus(if focus { 1 } else { 0 });
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                host.set_focus(if focus { 1 } else { 0 });
+                schedule_pump_work(0);
+            }
+        });
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1134,8 +1147,8 @@ pub fn set_tab_view_corner_radius(view: &NSView, radius: f64) {
 #[derive(Clone)]
 struct OsrTabState {
     metrics: Arc<Mutex<(u32, u32, f32)>>,
-    latest_frame: Arc<Mutex<Option<ViewportFrame>>>,
-    seq: Arc<AtomicU64>,
+    latest_image: Arc<Mutex<Option<Arc<gpui::RenderImage>>>>,
+    is_hidden: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "windows")]
@@ -1206,7 +1219,12 @@ wrap_render_handler! {
             width: ::std::os::raw::c_int,
             height: ::std::os::raw::c_int,
         ) {
-            if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
+            if type_ != PaintElementType::VIEW
+                || buffer.is_null()
+                || width <= 0
+                || height <= 0
+                || self.state.is_hidden.load(Ordering::Acquire)
+            {
                 return;
             }
             let w = width as u32;
@@ -1216,15 +1234,16 @@ wrap_render_handler! {
                 None => return,
             };
             let bgra = unsafe { std::slice::from_raw_parts(buffer, byte_len) }.to_vec();
-            let seq = self.state.seq.fetch_add(1, Ordering::Relaxed) + 1;
-            if let Ok(mut slot) = self.state.latest_frame.lock() {
-                *slot = Some(ViewportFrame {
-                    width: w,
-                    height: h,
-                    bgra,
-                    seq,
-                });
+            let Some(rgba_buf) = image::RgbaImage::from_raw(w, h, bgra) else {
+                return;
+            };
+            let img = Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+                image::Frame::new(rgba_buf)
+            ]));
+            if let Ok(mut slot) = self.state.latest_image.lock() {
+                *slot = Some(img);
             }
+            OSR_FRAME_READY.store(true, Ordering::Release);
         }
     }
 }
@@ -1249,20 +1268,104 @@ pub fn tab_resize_osr(tab_id: TabId, width: u32, height: u32, scale_factor: f32)
             }
         });
     if changed {
-        with_tab_browser(tab_id, |browser| {
-            if let Some(host) = browser.host() {
-                host.notify_screen_info_changed();
-                host.was_resized();
-            }
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(host) = browser.host() {
+                    host.notify_screen_info_changed();
+                    host.was_resized();
+                }
+            });
         });
     }
 }
 
 #[cfg(target_os = "windows")]
-pub fn take_tab_osr_frame(tab_id: TabId) -> Option<ViewportFrame> {
-    let state = osr_tabs_map().lock().ok()?.get(&tab_id)?.clone();
-    let mut slot = state.latest_frame.lock().ok()?;
-    slot.take()
+pub fn tab_activate_osr(
+    active_id: Option<TabId>,
+    prev_id: Option<TabId>,
+    viewport: Option<(u32, u32, f32)>,
+) {
+    let mut metrics_changed = false;
+    if let Ok(map) = osr_tabs_map().lock() {
+        if let Some(pid) = prev_id
+            && Some(pid) != active_id
+            && let Some(prev_st) = map.get(&pid)
+        {
+            prev_st.is_hidden.store(true, Ordering::Release);
+        }
+        if let Some(aid) = active_id
+            && let Some(act_st) = map.get(&aid)
+        {
+            act_st.is_hidden.store(false, Ordering::Release);
+            if let Some((raw_w, raw_h, raw_s)) = viewport
+                && let Ok(mut m) = act_st.metrics.lock()
+            {
+                let w = raw_w.max(320);
+                let h = raw_h.max(240);
+                let s = raw_s.clamp(1.0, 3.0);
+                if m.0 != w || m.1 != h || (m.2 - s).abs() > 0.01 {
+                    *m = (w, h, s);
+                    metrics_changed = true;
+                }
+            }
+        }
+    }
+    post_to_cef_ui(move || {
+        if let Some(pid) = prev_id
+            && Some(pid) != active_id
+        {
+            with_tab_browser(pid, |browser| {
+                if let Some(host) = browser.host() {
+                    host.set_focus(0);
+                    host.was_hidden(1);
+                }
+            });
+        }
+        if let Some(aid) = active_id {
+            with_tab_browser(aid, |browser| {
+                if let Some(host) = browser.host() {
+                    host.was_hidden(0);
+                    if metrics_changed {
+                        host.notify_screen_info_changed();
+                        host.was_resized();
+                    }
+                    host.set_focus(1);
+                    host.invalidate(PaintElementType::VIEW);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+pub fn has_osr_frame_ready() -> bool {
+    OSR_FRAME_READY.load(Ordering::Acquire)
+}
+
+#[cfg(not(target_os = "windows"))]
+#[inline]
+pub fn has_osr_frame_ready() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+pub fn take_ready_osr_images() -> Vec<(TabId, Arc<gpui::RenderImage>)> {
+    if !OSR_FRAME_READY.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
+    let states: Vec<(TabId, OsrTabState)> = osr_tabs_map()
+        .lock()
+        .map(|m| m.iter().map(|(id, st)| (*id, st.clone())).collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for (tid, st) in states {
+        if let Ok(mut slot) = st.latest_image.lock()
+            && let Some(img) = slot.take()
+        {
+            out.push((tid, img));
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "windows")]
@@ -1275,26 +1378,30 @@ pub fn tab_send_mouse_click(
     click_count: i32,
     modifiers: u32,
 ) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            let ev = MouseEvent { x, y, modifiers };
-            host.send_mouse_click_event(
-                Some(&ev),
-                button,
-                if mouse_up { 1 } else { 0 },
-                click_count.max(1),
-            );
-        }
+    post_to_cef_ui(move || {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                let ev = MouseEvent { x, y, modifiers };
+                host.send_mouse_click_event(
+                    Some(&ev),
+                    button,
+                    if mouse_up { 1 } else { 0 },
+                    click_count.max(1),
+                );
+            }
+        });
     });
 }
 
 #[cfg(target_os = "windows")]
 pub fn tab_send_mouse_move(tab_id: TabId, x: i32, y: i32, modifiers: u32) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            let ev = MouseEvent { x, y, modifiers };
-            host.send_mouse_move_event(Some(&ev), 0);
-        }
+    post_to_cef_ui(move || {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                let ev = MouseEvent { x, y, modifiers };
+                host.send_mouse_move_event(Some(&ev), 0);
+            }
+        });
     });
 }
 
@@ -1307,11 +1414,13 @@ pub fn tab_send_mouse_wheel(
     delta_y: i32,
     modifiers: u32,
 ) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            let ev = MouseEvent { x, y, modifiers };
-            host.send_mouse_wheel_event(Some(&ev), delta_x, delta_y);
-        }
+    post_to_cef_ui(move || {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                let ev = MouseEvent { x, y, modifiers };
+                host.send_mouse_wheel_event(Some(&ev), delta_x, delta_y);
+            }
+        });
     });
 }
 
@@ -1322,34 +1431,36 @@ pub fn tab_send_key_event(
     char_utf16: Option<u16>,
     modifiers: u32,
 ) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            let down = KeyEvent {
-                type_: KeyEventType::RAWKEYDOWN,
-                modifiers,
-                windows_key_code,
-                ..KeyEvent::default()
-            };
-            host.send_key_event(Some(&down));
-            if let Some(ch) = char_utf16 {
-                let ch_ev = KeyEvent {
-                    type_: KeyEventType::CHAR,
+    post_to_cef_ui(move || {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                let down = KeyEvent {
+                    type_: KeyEventType::RAWKEYDOWN,
                     modifiers,
-                    windows_key_code: ch as i32,
-                    character: ch,
-                    unmodified_character: ch,
+                    windows_key_code,
                     ..KeyEvent::default()
                 };
-                host.send_key_event(Some(&ch_ev));
+                host.send_key_event(Some(&down));
+                if let Some(ch) = char_utf16 {
+                    let ch_ev = KeyEvent {
+                        type_: KeyEventType::CHAR,
+                        modifiers,
+                        windows_key_code: ch as i32,
+                        character: ch,
+                        unmodified_character: ch,
+                        ..KeyEvent::default()
+                    };
+                    host.send_key_event(Some(&ch_ev));
+                }
+                let up = KeyEvent {
+                    type_: KeyEventType::KEYUP,
+                    modifiers,
+                    windows_key_code,
+                    ..KeyEvent::default()
+                };
+                host.send_key_event(Some(&up));
             }
-            let up = KeyEvent {
-                type_: KeyEventType::KEYUP,
-                modifiers,
-                windows_key_code,
-                ..KeyEvent::default()
-            };
-            host.send_key_event(Some(&up));
-        }
+        });
     });
 }
 
@@ -1422,6 +1533,20 @@ wrap_life_span_handler! {
                 let b_clone = b.clone();
                 if let Ok(mut map) = browsers_map().lock() {
                     map.insert(self.tab_id, b_clone);
+                }
+                #[cfg(target_os = "windows")]
+                if let Some(host) = b.host() {
+                    let is_hidden = osr_tabs_map()
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&self.tab_id).map(|st| st.is_hidden.load(Ordering::Acquire)))
+                        .unwrap_or(false);
+                    if is_hidden {
+                        host.was_hidden(1);
+                    } else {
+                        host.was_hidden(0);
+                        host.invalidate(PaintElementType::VIEW);
+                    }
                 }
                 let _ = self.tx.send(CefUiEvent::BrowserCreated(self.tab_id));
             }
@@ -2022,6 +2147,7 @@ pub fn create_osr_browser(
     width: u32,
     height: u32,
     scale_factor: f32,
+    is_active: bool,
     tx: mpsc::UnboundedSender<CefUiEvent>,
     engine: BrowserEngine,
 ) -> bool {
@@ -2034,8 +2160,8 @@ pub fn create_osr_browser(
             height.max(240),
             scale_factor.clamp(1.0, 3.0),
         ))),
-        latest_frame: Arc::new(Mutex::new(None)),
-        seq: Arc::new(AtomicU64::new(0)),
+        latest_image: Arc::new(Mutex::new(None)),
+        is_hidden: Arc::new(AtomicBool::new(!is_active)),
     };
     if let Ok(mut map) = osr_tabs_map().lock() {
         map.insert(tab_id, state.clone());
@@ -2085,49 +2211,112 @@ fn with_tab_browser<R>(tab_id: TabId, f: impl FnOnce(&Browser) -> R) -> Option<R
 }
 
 pub fn tab_navigate(tab_id: TabId, url: &str) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(frame) = browser.main_frame() {
-            frame.load_url(Some(&CefString::from(url)));
-            schedule_pump_work(0);
-        }
-    });
+    #[cfg(target_os = "windows")]
+    {
+        let owned_url = url.to_owned();
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(frame) = browser.main_frame() {
+                    frame.load_url(Some(&CefString::from(owned_url.as_str())));
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(frame) = browser.main_frame() {
+                frame.load_url(Some(&CefString::from(url)));
+                schedule_pump_work(0);
+            }
+        });
+    }
 }
 
 pub fn tab_go_back(tab_id: TabId) {
-    with_tab_browser(tab_id, |browser| {
-        browser.go_back();
-        schedule_pump_work(0);
-    });
+    #[cfg(target_os = "windows")]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| browser.go_back());
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            browser.go_back();
+            schedule_pump_work(0);
+        });
+    }
 }
 
 pub fn tab_go_forward(tab_id: TabId) {
-    with_tab_browser(tab_id, |browser| {
-        browser.go_forward();
-        schedule_pump_work(0);
-    });
+    #[cfg(target_os = "windows")]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| browser.go_forward());
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            browser.go_forward();
+            schedule_pump_work(0);
+        });
+    }
 }
 
 pub fn tab_reload(tab_id: TabId) {
-    with_tab_browser(tab_id, |browser| {
-        browser.reload();
-        schedule_pump_work(0);
-    });
+    #[cfg(target_os = "windows")]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| browser.reload());
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            browser.reload();
+            schedule_pump_work(0);
+        });
+    }
 }
 
 pub fn tab_reload_ignore_cache(tab_id: TabId) {
-    with_tab_browser(tab_id, |browser| {
-        browser.reload_ignore_cache();
-        schedule_pump_work(0);
-    });
+    #[cfg(target_os = "windows")]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| browser.reload_ignore_cache());
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            browser.reload_ignore_cache();
+            schedule_pump_work(0);
+        });
+    }
 }
 
 pub fn tab_set_muted(tab_id: TabId, muted: bool) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            host.set_audio_muted(i32::from(muted));
-            schedule_pump_work(0);
-        }
-    });
+    #[cfg(target_os = "windows")]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(host) = browser.host() {
+                    host.set_audio_muted(i32::from(muted));
+                }
+            });
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                host.set_audio_muted(i32::from(muted));
+                schedule_pump_work(0);
+            }
+        });
+    }
 }
 
 pub fn tab_print(tab_id: TabId) {
@@ -2222,20 +2411,37 @@ pub fn clear_browsing_cookies() -> bool {
 }
 
 pub fn tab_close(tab_id: TabId) {
-    let browser = browsers_map()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(&tab_id).cloned());
-    if let Some(browser) = browser
-        && let Some(host) = browser.host()
-    {
-        detach_browser_ns_view(&browser);
-        host.close_browser(1);
-        schedule_pump_work(0);
-    }
     #[cfg(target_os = "windows")]
-    if let Ok(mut map) = osr_tabs_map().lock() {
-        map.remove(&tab_id);
+    {
+        if let Ok(mut map) = osr_tabs_map().lock() {
+            map.remove(&tab_id);
+        }
+        post_to_cef_ui(move || {
+            let browser = browsers_map()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&tab_id).cloned());
+            if let Some(browser) = browser
+                && let Some(host) = browser.host()
+            {
+                detach_browser_ns_view(&browser);
+                host.close_browser(1);
+            }
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let browser = browsers_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&tab_id).cloned());
+        if let Some(browser) = browser
+            && let Some(host) = browser.host()
+        {
+            detach_browser_ns_view(&browser);
+            host.close_browser(1);
+            schedule_pump_work(0);
+        }
     }
 }
 

@@ -275,11 +275,15 @@ pub struct SolarBrowser {
     tab_context_menu: Option<TabContextMenuState>,
     tab_drop_hint: Option<TabDropHint>,
     active_tab: Option<TabId>,
+    tab_frames: HashMap<TabId, Arc<RenderImage>>,
     native_mode: bool,
     native_tabs: HashMap<TabId, NativeTabView>,
     tab_nav_caps: HashMap<TabId, (bool, bool)>,
     pending_native_navs: Vec<(TabId, String)>,
     pending_focus_active_native: bool,
+    pending_native_work: Arc<AtomicBool>,
+    sidebar_running_flag: Arc<AtomicBool>,
+    session_save_tx: mpsc::UnboundedSender<SavedSession>,
     page_fullscreen: bool,
     pending_permission: Option<PendingPermissionPrompt>,
     permission_decisions: HashMap<(String, String), bool>,
@@ -643,6 +647,19 @@ impl SolarBrowser {
         let (password_events_tx, mut password_events_rx) =
             mpsc::unbounded_channel::<PasswordUiEvent>();
         let (cef_event_tx, mut cef_event_rx) = mpsc::unbounded_channel::<CefUiEvent>();
+        let (session_save_tx, mut session_save_rx) = mpsc::unbounded_channel::<SavedSession>();
+        runtime.spawn(async move {
+            while let Some(mut latest) = session_save_rx.recv().await {
+                while let Ok(next) = session_save_rx.try_recv() {
+                    latest = next;
+                }
+                let _ = tokio::task::spawn_blocking(move || latest.save_default()).await;
+            }
+        });
+        let pending_native_work = Arc::new(AtomicBool::new(false));
+        let pending_native_work_for_pump = Arc::clone(&pending_native_work);
+        let sidebar_running_flag = Arc::new(AtomicBool::new(false));
+        let sidebar_running_for_pump = Arc::clone(&sidebar_running_flag);
         let mut native_cmd_rx = if native_mode && should_boot {
             Some(runtime.block_on(engine.register_native_command_sink()))
         } else {
@@ -661,10 +678,15 @@ impl SolarBrowser {
         // AgentEvents (and legacy CDP frames when not in native mode) into GPUI.
         let pump_task = cx.spawn_in(window, async move |this, cx| {
             let mut tick: u64 = 0;
+            let poll_interval = if cfg!(target_os = "windows") {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(8)
+            };
+            let status_period: u64 = if native_mode { 240 } else { 18 };
+            let mut last_pumped_metrics: Option<(u32, u32, u32)> = None;
             loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(8))
-                    .await;
+                cx.background_executor().timer(poll_interval).await;
                 tick = tick.wrapping_add(1);
 
                 // 1. Check latest BGRA frame from legacy CDP screencast (or Windows CEF OSR)
@@ -693,6 +715,21 @@ impl SolarBrowser {
                 } else {
                     None
                 };
+                #[cfg(target_os = "windows")]
+                let osr_metrics_changed = osr_viewport_metrics.is_some_and(|(w, h, scale)| {
+                    let key = (w, h, (scale * 100.0).round() as u32);
+                    if last_pumped_metrics != Some(key) {
+                        last_pumped_metrics = Some(key);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                #[cfg(not(target_os = "windows"))]
+                let osr_metrics_changed = {
+                    let _ = &mut last_pumped_metrics;
+                    false
+                };
 
                 // 2. Drain pending AgentEvents, CefUiEvents, NativeCommands & DownloadEvents
                 let mut drained_events = Vec::new();
@@ -719,7 +756,7 @@ impl SolarBrowser {
                 }
 
                 // 3. Periodically refresh status (and tabs/resize in legacy CDP mode)
-                let periodic = if tick % 18 == 0 {
+                let periodic = if tick % status_period == 0 {
                     let eng = poll_engine.clone();
                     let check_health = !native_mode && tick % 540 == 0;
                     let vp_size = if !native_mode {
@@ -757,6 +794,10 @@ impl SolarBrowser {
                 };
 
                 let animate_tick = tick % 18 == 0;
+                let has_osr_frame = cef_runtime::has_osr_frame_ready();
+                let has_native_work = pending_native_work_for_pump.load(Ordering::Acquire);
+                let is_agent_running = sidebar_running_for_pump.load(Ordering::Relaxed);
+                let login_poll_due = tick == 1 || tick % 45 == 0;
                 if next_frame.is_none()
                     && drained_events.is_empty()
                     && drained_cef.is_empty()
@@ -764,8 +805,11 @@ impl SolarBrowser {
                     && drained_downloads.is_empty()
                     && drained_passwords.is_empty()
                     && periodic.is_none()
-                    && !animate_tick
-                    && !native_mode
+                    && !has_osr_frame
+                    && !osr_metrics_changed
+                    && !has_native_work
+                    && !(animate_tick && is_agent_running)
+                    && !login_poll_due
                 {
                     continue;
                 }
@@ -785,10 +829,10 @@ impl SolarBrowser {
                         dirty = true;
                     }
                     #[cfg(target_os = "windows")]
-                    if this.native_mode
-                        && let Some(aid) = this.active_tab
-                    {
-                        if let Some((w, h, scale)) = osr_viewport_metrics {
+                    if this.native_mode {
+                        if let Some(aid) = this.active_tab
+                            && let Some((w, h, scale)) = osr_viewport_metrics
+                        {
                             let scale_key = (scale * 100.0).round() as u32;
                             if let Some(ntv) = this.native_tabs.get_mut(&aid)
                                 && ntv.last_size != (w, h, scale_key)
@@ -797,15 +841,18 @@ impl SolarBrowser {
                                 cef_runtime::tab_resize_osr(aid, w, h, scale);
                             }
                         }
-                        if let Some(osr_frame) = cef_runtime::take_tab_osr_frame(aid)
-                            && let Some(img_arc) = viewport_frame_to_render_image(&osr_frame)
-                        {
-                            if let Some(prev) =
-                                std::mem::replace(&mut this.current_frame, Some(img_arc))
-                            {
-                                cx.drop_image(prev, None);
+                        for (tid, img_arc) in cef_runtime::take_ready_osr_images() {
+                            if this.tabs.iter().any(|t| t.id == tid) {
+                                if this.active_tab == Some(tid) {
+                                    this.current_frame = Some(Arc::clone(&img_arc));
+                                    dirty = true;
+                                }
+                                if let Some(prev) = this.tab_frames.insert(tid, img_arc) {
+                                    cx.drop_image(prev, None);
+                                }
+                            } else {
+                                cx.drop_image(img_arc, None);
                             }
-                            dirty = true;
                         }
                     }
                     if !drained_cef.is_empty() {
@@ -1083,11 +1130,15 @@ impl SolarBrowser {
             tab_context_menu: None,
             tab_drop_hint: None,
             active_tab: initial_active,
+            tab_frames: HashMap::new(),
             native_mode,
             native_tabs: HashMap::new(),
             tab_nav_caps: HashMap::new(),
             pending_native_navs: Vec::new(),
             pending_focus_active_native: false,
+            pending_native_work,
+            sidebar_running_flag,
+            session_save_tx,
             page_fullscreen: false,
             pending_permission: None,
             permission_decisions: HashMap::new(),
@@ -1183,6 +1234,7 @@ impl SolarBrowser {
                 active_id = Some(tid);
                 if entry.url != "solar://newtab" {
                     self.pending_native_navs.push((tid, entry.url.clone()));
+                    self.pending_native_work.store(true, Ordering::Release);
                 }
             }
             restored_tabs.push(TabInfo {
@@ -1237,7 +1289,24 @@ impl SolarBrowser {
         if self.is_secondary_window {
             return;
         }
-        SavedSession::from_tab_infos(&self.tabs, &self.tab_groups, self.active_tab).save_default();
+        let snapshot = SavedSession::from_tab_infos(&self.tabs, &self.tab_groups, self.active_tab);
+        let _ = self.session_save_tx.send(snapshot);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn current_osr_viewport_metrics(&self) -> Option<(u32, u32, f32)> {
+        let size_opt = self.viewport_bounds.lock().ok().and_then(|g| *g).map(|b| {
+            let w: f32 = b.size.width.into();
+            let h: f32 = b.size.height.into();
+            (w.round().max(320.0) as u32, h.round().max(240.0) as u32)
+        });
+        let scale = self
+            .viewport_scale
+            .lock()
+            .ok()
+            .map(|g| (*g).clamp(1.0, 3.0))
+            .unwrap_or(1.0);
+        size_opt.map(|(w, h)| (w, h, scale))
     }
 
     fn theme(&self) -> SolarTheme {
@@ -1466,6 +1535,8 @@ impl SolarBrowser {
     }
 
     fn sync_agent_status_to_engine(&self) {
+        self.sidebar_running_flag
+            .store(self.sidebar.running, Ordering::Relaxed);
         if self.is_secondary_window {
             return;
         }
@@ -1647,6 +1718,7 @@ impl SolarBrowser {
                 }
                 if dest != "solar://newtab" {
                     self.pending_native_navs.push((tab_id, dest));
+                    self.pending_native_work.store(true, Ordering::Release);
                 }
                 self.sync_native_tabs_to_engine();
                 self.drain_pending_native_navs(window, cx);
@@ -1794,6 +1866,7 @@ impl SolarBrowser {
     }
 
     fn drain_pending_native_navs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_native_work.store(false, Ordering::Release);
         let queued = std::mem::take(&mut self.pending_native_navs);
         let (vp_w, vp_h) = self
             .viewport_bounds
@@ -1873,6 +1946,7 @@ impl SolarBrowser {
                     vp_w,
                     vp_h,
                     scale,
+                    self.active_tab == Some(tab_id),
                     self.cef_event_tx.clone(),
                     self.engine.clone(),
                 ) {
@@ -2102,10 +2176,15 @@ impl SolarBrowser {
                 if self.native_tabs.remove(&active_id).is_some() {
                     cef_runtime::tab_close(active_id);
                 }
+                if let Some(prev) = self.tab_frames.remove(&active_id) {
+                    cx.drop_image(prev, None);
+                }
+                self.current_frame = None;
             } else if self.native_tabs.contains_key(&active_id) {
                 cef_runtime::tab_navigate(active_id, &url);
             } else {
                 self.pending_native_navs.push((active_id, url));
+                self.pending_native_work.store(true, Ordering::Release);
             }
             self.sync_native_tabs_to_engine();
             cx.notify();
@@ -2155,7 +2234,15 @@ impl SolarBrowser {
                 color: None,
                 group_id: None,
             });
+            let prev_active = self.active_tab;
             self.active_tab = Some(tab_id);
+            #[cfg(target_os = "windows")]
+            {
+                self.current_frame = None;
+                cef_runtime::tab_activate_osr(None, prev_active, None);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = prev_active;
             let omnibox_text = if dest == "solar://newtab" {
                 String::new()
             } else {
@@ -2165,6 +2252,7 @@ impl SolarBrowser {
                 .update(cx, |input, cx| input.set_text(omnibox_text, cx));
             if dest != "solar://newtab" {
                 self.pending_native_navs.push((tab_id, dest));
+                self.pending_native_work.store(true, Ordering::Release);
             }
             self.sync_native_tabs_to_engine();
             self.persist_session();
@@ -2184,6 +2272,12 @@ impl SolarBrowser {
         if self.native_mode {
             if self.native_tabs.remove(&tab_id).is_some() {
                 cef_runtime::tab_close(tab_id);
+            }
+            if let Some(prev) = self.tab_frames.remove(&tab_id) {
+                cx.drop_image(prev, None);
+            }
+            if self.active_tab == Some(tab_id) {
+                self.current_frame = None;
             }
             self.tab_nav_caps.remove(&tab_id);
             if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
@@ -2259,7 +2353,32 @@ impl SolarBrowser {
             {
                 g.collapsed = false;
             }
+            let prev_active = self.active_tab;
             self.active_tab = Some(tab_id);
+            #[cfg(target_os = "windows")]
+            {
+                let vp_metrics = self.current_osr_viewport_metrics();
+                if let Some((w, h, scale)) = vp_metrics
+                    && let Some(ntv) = self.native_tabs.get_mut(&tab_id)
+                {
+                    ntv.last_size = (w, h, (scale * 100.0).round() as u32);
+                }
+                let active_osr = if target_url.as_deref() != Some("solar://newtab")
+                    && self.native_tabs.contains_key(&tab_id)
+                {
+                    Some(tab_id)
+                } else {
+                    None
+                };
+                self.current_frame = if active_osr.is_some() {
+                    self.tab_frames.get(&tab_id).cloned()
+                } else {
+                    None
+                };
+                cef_runtime::tab_activate_osr(active_osr, prev_active, vp_metrics);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = prev_active;
             if let Some(url) = target_url {
                 let display = if url == "solar://newtab" {
                     String::new()
@@ -2270,8 +2389,10 @@ impl SolarBrowser {
                     .update(cx, |input, cx| input.set_text(display, cx));
                 if url != "solar://newtab" && !self.native_tabs.contains_key(&tab_id) {
                     self.pending_native_navs.push((tab_id, url));
+                    self.pending_native_work.store(true, Ordering::Release);
                 } else if url != "solar://newtab" {
                     self.pending_focus_active_native = true;
+                    self.pending_native_work.store(true, Ordering::Release);
                 }
             }
             self.sync_native_tabs_to_engine();
@@ -2294,6 +2415,9 @@ impl SolarBrowser {
                     if self.native_tabs.remove(&tab.id).is_some() {
                         cef_runtime::tab_close(tab.id);
                         tab.lifecycle = TabLifecycle::Hibernated;
+                    }
+                    if let Some(prev) = self.tab_frames.remove(&tab.id) {
+                        cx.drop_image(prev, None);
                     }
                 }
             }
@@ -2455,6 +2579,7 @@ impl SolarBrowser {
             {
                 cef_runtime::tab_stop_finding(aid);
                 self.pending_focus_active_native = true;
+                self.pending_native_work.store(true, Ordering::Release);
             }
             cx.notify();
             return;
@@ -2669,7 +2794,15 @@ impl SolarBrowser {
                 group_id,
             },
         );
+        let prev_active = self.active_tab;
         self.active_tab = Some(tab_id);
+        #[cfg(target_os = "windows")]
+        {
+            self.current_frame = None;
+            cef_runtime::tab_activate_osr(None, prev_active, None);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = prev_active;
         self.omnibox
             .update(cx, |input, cx| input.set_text(String::new(), cx));
         self.normalize_tabs();
@@ -2721,7 +2854,15 @@ impl SolarBrowser {
         };
         if self.native_mode {
             self.tabs.insert((idx + 1).min(self.tabs.len()), new_tab);
+            let prev_active = self.active_tab;
             self.active_tab = Some(new_id);
+            #[cfg(target_os = "windows")]
+            {
+                self.current_frame = None;
+                cef_runtime::tab_activate_osr(None, prev_active, None);
+            }
+            #[cfg(not(target_os = "windows"))]
+            let _ = prev_active;
             let omnibox_text = if dest == "solar://newtab" {
                 String::new()
             } else {
@@ -2731,6 +2872,7 @@ impl SolarBrowser {
                 .update(cx, |input, cx| input.set_text(omnibox_text, cx));
             if dest != "solar://newtab" {
                 self.pending_native_navs.push((new_id, dest));
+                self.pending_native_work.store(true, Ordering::Release);
             }
             self.normalize_tabs();
             self.sync_native_tabs_to_engine();
@@ -2758,6 +2900,7 @@ impl SolarBrowser {
                 && url != "solar://newtab"
             {
                 self.pending_native_navs.push((tab_id, url));
+                self.pending_native_work.store(true, Ordering::Release);
             }
         } else {
             self.reload();
@@ -2803,6 +2946,9 @@ impl SolarBrowser {
             && self.native_tabs.remove(&tab_id).is_some()
         {
             cef_runtime::tab_close(tab_id);
+            if let Some(prev) = self.tab_frames.remove(&tab_id) {
+                cx.drop_image(prev, None);
+            }
             tab.lifecycle = TabLifecycle::Hibernated;
             self.sync_native_tabs_to_engine();
             cx.notify();
@@ -2971,6 +3117,12 @@ impl SolarBrowser {
                 if close_set.contains(&tab.id) {
                     if self.native_tabs.remove(&tab.id).is_some() {
                         cef_runtime::tab_close(tab.id);
+                    }
+                    if let Some(prev) = self.tab_frames.remove(&tab.id) {
+                        cx.drop_image(prev, None);
+                    }
+                    if self.active_tab == Some(tab.id) {
+                        self.current_frame = None;
                     }
                     self.tab_nav_caps.remove(&tab.id);
                     self.history.push_closed_tab(&tab.url);
@@ -5097,8 +5249,22 @@ impl SolarBrowser {
                 .h(px(28.0))
                 .rounded(theme.radius_pill())
                 .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.tab_context_menu = None;
+                        if this.active_tab != Some(tab_id) {
+                            this.switch_tab(tab_id, cx);
+                            if this.native_mode {
+                                this.drain_pending_native_navs(window, cx);
+                            }
+                        }
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.switch_tab(tab_id, cx);
+                    if this.active_tab != Some(tab_id) {
+                        this.switch_tab(tab_id, cx);
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Middle,
@@ -5313,6 +5479,9 @@ impl SolarBrowser {
                                 .size(px(18.0))
                                 .rounded(theme.radius_pill())
                                 .hover(|s| s.bg(theme.hover_bg))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.toggle_mute_tab(tab_id, cx);
@@ -5329,6 +5498,9 @@ impl SolarBrowser {
                             .size(px(18.0))
                             .rounded(theme.radius_pill())
                             .hover(|s| s.bg(theme.hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(tab_id, cx);
