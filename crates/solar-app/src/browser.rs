@@ -5,13 +5,16 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
 use gpui::{
-    App, BorderStyle, Bounds, ClipboardItem, ContentMask, Context, Corners, Edges, Entity,
-    FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, NativeView, PaintQuad, RenderImage, ScrollEvent, ScrollHandle, Task,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions,
-    canvas, div, img, point, prelude::*, px, size, svg,
+    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, RenderImage, ScrollEvent,
+    ScrollHandle, Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, actions, div, img, point, prelude::*, px, size, svg,
 };
+#[cfg(target_os = "macos")]
+use gpui::{BorderStyle, ContentMask, Corners, Edges, NativeView, PaintQuad, canvas};
+#[cfg(target_os = "macos")]
 use objc2::rc::Retained;
+#[cfg(target_os = "macos")]
 use objc2_app_kit::NSView;
 use solar_agent::{
     AgentEvent, AgentSpeedProfile, CustomOpenAiEndpoint, ExternalCliKind, FeedbackRating,
@@ -172,10 +175,17 @@ impl std::fmt::Debug for PendingSaveLogin {
     }
 }
 
+#[cfg(target_os = "macos")]
 struct NativeTabView {
     #[allow(dead_code)]
     host_ns_view: Retained<NSView>,
     native_view: NativeView,
+}
+
+#[cfg(not(target_os = "macos"))]
+struct NativeTabView {
+    #[allow(dead_code)]
+    last_size: (u32, u32, u32),
 }
 
 pub struct SolarBrowser {
@@ -561,7 +571,7 @@ impl SolarBrowser {
                     .await;
                 tick = tick.wrapping_add(1);
 
-                // 1. Check latest BGRA frame from legacy CDP screencast
+                // 1. Check latest BGRA frame from legacy CDP screencast (or Windows CEF OSR)
                 let mut next_frame: Option<Option<Arc<RenderImage>>> = None;
                 if !native_mode && frame_rx.has_changed().unwrap_or(false) {
                     let latest = frame_rx.borrow_and_update().clone();
@@ -571,6 +581,22 @@ impl SolarBrowser {
                             .and_then(viewport_frame_to_render_image),
                     );
                 }
+                #[cfg(target_os = "windows")]
+                let osr_viewport_metrics = if native_mode {
+                    let size_opt = bounds_for_pump.lock().ok().and_then(|g| *g).map(|b| {
+                        let w: f32 = b.size.width.into();
+                        let h: f32 = b.size.height.into();
+                        (w.round().max(320.0) as u32, h.round().max(240.0) as u32)
+                    });
+                    let scale = scale_for_pump
+                        .lock()
+                        .ok()
+                        .map(|g| (*g).clamp(1.0, 3.0))
+                        .unwrap_or(1.0);
+                    size_opt.map(|(w, h)| (w, h, scale))
+                } else {
+                    None
+                };
 
                 // 2. Drain pending AgentEvents, CefUiEvents, NativeCommands & DownloadEvents
                 let mut drained_events = Vec::new();
@@ -661,6 +687,30 @@ impl SolarBrowser {
                     {
                         this.drain_pending_native_navs(window, cx);
                         dirty = true;
+                    }
+                    #[cfg(target_os = "windows")]
+                    if this.native_mode
+                        && let Some(aid) = this.active_tab
+                    {
+                        if let Some((w, h, scale)) = osr_viewport_metrics {
+                            let scale_key = (scale * 100.0).round() as u32;
+                            if let Some(ntv) = this.native_tabs.get_mut(&aid)
+                                && ntv.last_size != (w, h, scale_key)
+                            {
+                                ntv.last_size = (w, h, scale_key);
+                                cef_runtime::tab_resize_osr(aid, w, h, scale);
+                            }
+                        }
+                        if let Some(osr_frame) = cef_runtime::take_tab_osr_frame(aid)
+                            && let Some(img_arc) = viewport_frame_to_render_image(&osr_frame)
+                        {
+                            if let Some(prev) =
+                                std::mem::replace(&mut this.current_frame, Some(img_arc))
+                            {
+                                cx.drop_image(prev, None);
+                            }
+                            dirty = true;
+                        }
                     }
                     if !drained_cef.is_empty() {
                         for ev in drained_cef {
@@ -1654,7 +1704,6 @@ impl SolarBrowser {
                 (w.round().max(360.0) as u32, h.round().max(240.0) as u32)
             })
             .unwrap_or((1020, 820));
-        let theme = self.theme();
 
         for (tab_id, url) in queued {
             if !self.tabs.iter().any(|t| t.id == tab_id) || url == "solar://newtab" {
@@ -1667,36 +1716,79 @@ impl SolarBrowser {
                 }
                 continue;
             }
-            // Single clip host view clips CEF's CALayer to `radius_xl()` (16px) minus `.p(px(1.0))`.
-            // GPUI's post-NativeView SDF corner mask restores exact chrome_glass + 1px border curves.
-            let is_dark = self.theme_mode == ThemeMode::Dark;
-            let host_ns_view = cef_runtime::create_tab_host_view(15.0, vp_w, vp_h);
-            let ptr = cef_runtime::ns_view_as_non_null(&host_ns_view);
-            let Ok(native_view) = (unsafe { NativeView::new(ptr, window, cx) }) else {
-                continue;
-            };
-            native_view.set_background(theme.viewport_bg, cx);
-            reserve_solar_actions(&native_view);
-            if cef_runtime::create_native_browser(
-                tab_id,
-                &url,
-                &host_ns_view,
-                vp_w,
-                vp_h,
-                is_dark,
-                self.cef_event_tx.clone(),
-                self.engine.clone(),
-            ) {
-                self.native_tabs.insert(
+            #[cfg(target_os = "macos")]
+            {
+                let theme = self.theme();
+                // Single clip host view clips CEF's CALayer to `radius_xl()` (16px) minus `.p(px(1.0))`.
+                // GPUI's post-NativeView SDF corner mask restores exact chrome_glass + 1px border curves.
+                let is_dark = self.theme_mode == ThemeMode::Dark;
+                let host_ns_view = cef_runtime::create_tab_host_view(15.0, vp_w, vp_h);
+                let ptr = cef_runtime::ns_view_as_non_null(&host_ns_view);
+                let Ok(native_view) = (unsafe { NativeView::new(ptr, window, cx) }) else {
+                    continue;
+                };
+                native_view.set_background(theme.viewport_bg, cx);
+                reserve_solar_actions(&native_view);
+                if cef_runtime::create_native_browser(
                     tab_id,
-                    NativeTabView {
-                        host_ns_view,
-                        native_view,
-                    },
-                );
-                if self.active_tab == Some(tab_id) {
-                    self.pending_focus_active_native = true;
+                    &url,
+                    &host_ns_view,
+                    vp_w,
+                    vp_h,
+                    is_dark,
+                    self.cef_event_tx.clone(),
+                    self.engine.clone(),
+                ) {
+                    self.native_tabs.insert(
+                        tab_id,
+                        NativeTabView {
+                            host_ns_view,
+                            native_view,
+                        },
+                    );
+                    if self.active_tab == Some(tab_id) {
+                        self.pending_focus_active_native = true;
+                    }
                 }
+            }
+
+            #[cfg(target_os = "windows")]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                let parent_hwnd = HasWindowHandle::window_handle(window)
+                    .ok()
+                    .and_then(|wh| match wh.as_raw() {
+                        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
+                        _ => None,
+                    })
+                    .unwrap_or(std::ptr::null_mut());
+                let scale = window.scale_factor().clamp(1.0, 3.0);
+                let scale_key = (scale * 100.0).round() as u32;
+                if cef_runtime::create_osr_browser(
+                    tab_id,
+                    &url,
+                    parent_hwnd,
+                    vp_w,
+                    vp_h,
+                    scale,
+                    self.cef_event_tx.clone(),
+                    self.engine.clone(),
+                ) {
+                    self.native_tabs.insert(
+                        tab_id,
+                        NativeTabView {
+                            last_size: (vp_w, vp_h, scale_key),
+                        },
+                    );
+                    if self.active_tab == Some(tab_id) {
+                        self.pending_focus_active_native = true;
+                    }
+                }
+            }
+
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                let _ = (vp_w, vp_h);
             }
         }
 
@@ -1704,10 +1796,17 @@ impl SolarBrowser {
             self.pending_focus_active_native = false;
             if !self.is_chrome_input_focused(window, cx)
                 && let Some(aid) = self.active_tab
-                && let Some(ntv) = self.native_tabs.get(&aid)
+                && let Some(_ntv) = self.native_tabs.get(&aid)
             {
-                let handle = ntv.native_view.focus_handle(cx);
-                window.focus(&handle, cx);
+                #[cfg(target_os = "macos")]
+                {
+                    let handle = _ntv.native_view.focus_handle(cx);
+                    window.focus(&handle, cx);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    window.focus(&self.viewport_focus, cx);
+                }
                 cef_runtime::tab_set_focus(aid, true);
             }
         }
@@ -2169,6 +2268,7 @@ impl SolarBrowser {
         let dark = mode == ThemeMode::Dark;
         if self.native_mode {
             cef_runtime::set_app_appearance(dark);
+            #[cfg(target_os = "macos")]
             for ntv in self.native_tabs.values() {
                 ntv.native_view.set_background(theme.viewport_bg, cx);
             }
@@ -2296,8 +2396,12 @@ impl SolarBrowser {
                 window_background: WindowBackgroundAppearance::Blurred,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Solar".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(16.0), px(15.0))),
+                    appears_transparent: cfg!(target_os = "macos"),
+                    traffic_light_position: if cfg!(target_os = "macos") {
+                        Some(point(px(16.0), px(15.0)))
+                    } else {
+                        None
+                    },
                 }),
                 ..Default::default()
             },
@@ -2935,6 +3039,29 @@ impl SolarBrowser {
     ) {
         window.focus(&self.viewport_focus, cx);
         if let Some((x, y)) = self.viewport_local_point(ev.position) {
+            #[cfg(target_os = "windows")]
+            if self.native_mode
+                && let Some(aid) = self.active_tab
+                && self.native_tabs.contains_key(&aid)
+            {
+                let btn = match ev.button {
+                    MouseButton::Right => cef::MouseButtonType::RIGHT,
+                    MouseButton::Middle => cef::MouseButtonType::MIDDLE,
+                    _ => cef::MouseButtonType::LEFT,
+                };
+                let mods = cef_modifiers_from_gpui(&ev.modifiers);
+                cef_runtime::tab_send_mouse_click(
+                    aid,
+                    x.round() as i32,
+                    y.round() as i32,
+                    btn,
+                    false,
+                    ev.click_count as i32,
+                    mods,
+                );
+                cef_runtime::tab_set_focus(aid, true);
+                return;
+            }
             let engine = self.engine.clone();
             let button = match ev.button {
                 MouseButton::Right => MouseButtonKind::Right,
@@ -2957,6 +3084,28 @@ impl SolarBrowser {
         _cx: &mut Context<Self>,
     ) {
         if let Some((x, y)) = self.viewport_local_point(ev.position) {
+            #[cfg(target_os = "windows")]
+            if self.native_mode
+                && let Some(aid) = self.active_tab
+                && self.native_tabs.contains_key(&aid)
+            {
+                let btn = match ev.button {
+                    MouseButton::Right => cef::MouseButtonType::RIGHT,
+                    MouseButton::Middle => cef::MouseButtonType::MIDDLE,
+                    _ => cef::MouseButtonType::LEFT,
+                };
+                let mods = cef_modifiers_from_gpui(&ev.modifiers);
+                cef_runtime::tab_send_mouse_click(
+                    aid,
+                    x.round() as i32,
+                    y.round() as i32,
+                    btn,
+                    true,
+                    1,
+                    mods,
+                );
+                return;
+            }
             let engine = self.engine.clone();
             let button = match ev.button {
                 MouseButton::Right => MouseButtonKind::Right,
@@ -2978,6 +3127,15 @@ impl SolarBrowser {
         _cx: &mut Context<Self>,
     ) {
         if let Some((x, y)) = self.viewport_local_point(ev.position) {
+            #[cfg(target_os = "windows")]
+            if self.native_mode
+                && let Some(aid) = self.active_tab
+                && self.native_tabs.contains_key(&aid)
+            {
+                let mods = cef_modifiers_from_gpui(&ev.modifiers);
+                cef_runtime::tab_send_mouse_move(aid, x.round() as i32, y.round() as i32, mods);
+                return;
+            }
             let engine = self.engine.clone();
             self.runtime.spawn(async move {
                 let _ = engine
@@ -2997,6 +3155,22 @@ impl SolarBrowser {
             let delta = ev.delta.pixel_delta(px(28.0));
             let dx: f32 = delta.x.into();
             let dy: f32 = delta.y.into();
+            #[cfg(target_os = "windows")]
+            if self.native_mode
+                && let Some(aid) = self.active_tab
+                && self.native_tabs.contains_key(&aid)
+            {
+                let mods = cef_modifiers_from_gpui(&ev.modifiers);
+                cef_runtime::tab_send_mouse_wheel(
+                    aid,
+                    x.round() as i32,
+                    y.round() as i32,
+                    dx.round() as i32,
+                    dy.round() as i32,
+                    mods,
+                );
+                return;
+            }
             let engine = self.engine.clone();
             self.runtime.spawn(async move {
                 let _ = engine
@@ -3018,9 +3192,14 @@ impl SolarBrowser {
         let alt = ev.keystroke.modifiers.alt;
         let ctrl = ev.keystroke.modifiers.control;
         let shift = ev.keystroke.modifiers.shift;
+        let primary_cmd = if cfg!(target_os = "macos") {
+            platform && !ctrl
+        } else {
+            ctrl && !alt
+        };
 
-        // Handle macOS Cmd+V paste directly from system clipboard into Chromium viewport
-        if platform && !ctrl && key.eq_ignore_ascii_case("v") {
+        // Handle Cmd+V (macOS) / Ctrl+V (Windows/Linux) paste directly into Chromium viewport
+        if primary_cmd && key.eq_ignore_ascii_case("v") {
             if let Some(item) = cx.read_from_clipboard()
                 && let Some(text) = item.text()
                 && !text.is_empty()
@@ -3048,6 +3227,25 @@ impl SolarBrowser {
             mods |= 8;
         }
 
+        #[cfg(target_os = "windows")]
+        if self.native_mode
+            && let Some(aid) = self.active_tab
+            && self.native_tabs.contains_key(&aid)
+            && !primary_cmd
+        {
+            let cef_mods = cef_modifiers_from_gpui(&ev.keystroke.modifiers);
+            let vk = windows_vk_from_key(&key);
+            let ch_utf16 = match key.as_str() {
+                "enter" | "return" => Some('\r' as u16),
+                "space" => Some(' ' as u16),
+                "backspace" | "delete" | "tab" | "escape" | "up" | "down" | "left" | "right"
+                | "home" | "end" | "pageup" | "pagedown" => None,
+                _ => key_char.as_deref().and_then(|s| s.encode_utf16().next()),
+            };
+            cef_runtime::tab_send_key_event(aid, vk, ch_utf16, cef_mods);
+            return;
+        }
+
         let engine = self.engine.clone();
         self.runtime.spawn(async move {
             let mapped = match key.as_str() {
@@ -3068,27 +3266,32 @@ impl SolarBrowser {
                 other => other,
             };
 
-            // Explicit Chromium editing commands so Backspace/Delete/Cmd+A/X/C/Z work
-            // reliably in every <input>, <textarea>, and contenteditable on macOS.
+            // Explicit Chromium editing commands so Backspace/Delete/Cmd|Ctrl+A/X/C/Z work
+            // reliably in every <input>, <textarea>, and contenteditable.
             let commands: Vec<&'static str> = if mapped == "Backspace" {
-                if platform {
+                if cfg!(target_os = "macos") && platform {
                     vec!["deleteToBeginningOfLine"]
-                } else if alt {
+                } else if (cfg!(target_os = "macos") && alt)
+                    || (!cfg!(target_os = "macos") && ctrl)
+                {
                     vec!["deleteWordBackward"]
                 } else {
                     vec!["deleteBackward"]
                 }
             } else if mapped == "Delete" {
-                if alt {
+                if (cfg!(target_os = "macos") && alt)
+                    || (!cfg!(target_os = "macos") && ctrl)
+                {
                     vec!["deleteWordForward"]
                 } else {
                     vec!["deleteForward"]
                 }
-            } else if platform && !ctrl {
+            } else if primary_cmd {
                 match key.to_ascii_lowercase().as_str() {
                     "a" => vec!["selectAll"],
                     "c" => vec!["copy"],
                     "x" => vec!["cut"],
+                    "y" if !cfg!(target_os = "macos") => vec!["redo"],
                     "z" if shift => vec!["redo"],
                     "z" => vec!["undo"],
                     _ => vec![],
@@ -4020,7 +4223,11 @@ impl SolarBrowser {
             .items_center()
             .h(px(40.0))
             .w_full()
-            .pl(px(80.0)) // Reserve space for macOS traffic lights
+            .pl(if cfg!(target_os = "macos") {
+                px(80.0) // Reserve space for macOS traffic lights
+            } else {
+                px(12.0)
+            })
             .pr(px(12.0))
             .pt(px(2.0))
             .gap(px(8.0))
@@ -4713,8 +4920,10 @@ impl SolarBrowser {
                                     ))
                                     .child(if busy {
                                         "Authenticating…"
-                                    } else {
+                                    } else if cfg!(target_os = "macos") {
                                         "Unlock & Autofill with Touch ID (⌘\\)"
+                                    } else {
+                                        "Unlock & Autofill Saved Login (Ctrl+\\)"
                                     }),
                             ),
                     )
@@ -4943,7 +5152,13 @@ impl SolarBrowser {
                                 div()
                                     .text_size(px(10.5))
                                     .text_color(theme.text_muted)
-                                    .child("Save Login to macOS Keychain"),
+                                    .child(if cfg!(target_os = "macos") {
+                                        "Save Login to macOS Keychain"
+                                    } else if cfg!(target_os = "windows") {
+                                        "Save Login to Windows Credential Manager"
+                                    } else {
+                                        "Save Login"
+                                    }),
                             )
                             .child(
                                 div()
@@ -6555,14 +6770,16 @@ impl SolarBrowser {
 
     fn render_viewport(&self, theme: SolarTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let on_start = self.is_on_start_page();
-        let native_mode = self.native_mode;
-        let active_native_view = if native_mode {
+        #[cfg(target_os = "macos")]
+        let active_native_view = if self.native_mode {
             self.active_tab
                 .and_then(|aid| self.native_tabs.get(&aid))
                 .map(|ntv| ntv.native_view.clone())
         } else {
             None
         };
+        #[cfg(not(target_os = "macos"))]
+        let active_native_view: Option<()> = None;
         let showing_native = !on_start && active_native_view.is_some();
         let frame = self.current_frame.clone();
         let bounds_observer = ViewportBoundsObserver {
@@ -6589,7 +6806,7 @@ impl SolarBrowser {
                     .shadow(theme.glass_panel_shadow())
             })
             .track_focus(&self.viewport_focus)
-            .when(!on_start && !native_mode, |el| {
+            .when(!on_start && !showing_native, |el| {
                 el.on_mouse_down(MouseButton::Left, cx.listener(Self::on_viewport_mouse_down))
                     .on_mouse_down(MouseButton::Right, cx.listener(Self::on_viewport_mouse_down))
                     .on_mouse_up(MouseButton::Left, cx.listener(Self::on_viewport_mouse_up))
@@ -6612,9 +6829,16 @@ impl SolarBrowser {
                     .child(div().absolute().inset_0().child(bounds_observer))
                     .child(if on_start {
                         self.render_start_page(theme, cx).into_any_element()
-                    } else if let Some(nv) = active_native_view {
-                        nv.into_any_element()
-                    } else if !native_mode && let Some(render_img) = frame {
+                    } else if let Some(_nv) = active_native_view {
+                        #[cfg(target_os = "macos")]
+                        {
+                            _nv.into_any_element()
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            div().into_any_element()
+                        }
+                    } else if let Some(render_img) = frame {
                         img(render_img)
                             .size_full()
                             .rounded(theme.radius_xl())
@@ -6669,7 +6893,14 @@ impl SolarBrowser {
                     }),
             )
             .when(showing_native, |el| {
-                el.child(render_native_viewport_corner_mask(theme))
+                #[cfg(target_os = "macos")]
+                {
+                    el.child(render_native_viewport_corner_mask(theme))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    el
+                }
             })
             .when(self.find_bar.open, |el| {
                 el.child(self.render_find_bar(theme, cx))
@@ -7780,9 +8011,7 @@ impl SolarBrowser {
                                                 .text_size(px(10.0))
                                                 .text_color(theme.accent_ink)
                                                 .on_click(cx.listener(move |_, _, _, _| {
-                                                    let _ = std::process::Command::new("open")
-                                                        .arg(&url)
-                                                        .spawn();
+                                                    cef_runtime::open_external_target(&url);
                                                 }))
                                                 .child(
                                                     "Open in System Browser (for Google SSO)",
@@ -8328,9 +8557,7 @@ impl SolarBrowser {
                                                 .hover(|s| s.bg(theme.hover_bg))
                                                 .on_click(cx.listener(move |_, _, _, _| {
                                                     let _ = std::fs::create_dir_all(&fb_dir);
-                                                    let _ = std::process::Command::new("open")
-                                                        .arg(&fb_dir)
-                                                        .spawn();
+                                                    cef_runtime::open_folder_in_file_manager(&fb_dir);
                                                 }))
                                                 .child("Open Folder"),
                                         ),
@@ -10075,6 +10302,7 @@ const ICON_REUSE: &[&str] = &["M3.5 7.5h7a2.5 2.5 0 0 1 0 5H9", "M6 5L3.5 7.5 6 
 
 /// Restores `chrome_glass` corner spandrels and the continuous 1px rounded hairline border
 /// over GPUI's rectangular `NativeView` cutout using exact Metal SDF geometry (zero pointer capture).
+#[cfg(target_os = "macos")]
 fn render_native_viewport_corner_mask(theme: SolarTheme) -> impl IntoElement {
     canvas(
         |_, _, _| {},
@@ -10247,6 +10475,55 @@ fn parse_autofill_eval(
     )
 }
 
+#[cfg(target_os = "windows")]
+fn cef_modifiers_from_gpui(mods: &gpui::Modifiers) -> u32 {
+    // CEF event flags (cef_event_flags_t): SHIFT=1<<1, CONTROL=1<<2, ALT=1<<3, COMMAND=1<<7
+    let mut out = 0u32;
+    if mods.shift {
+        out |= 1 << 1;
+    }
+    if mods.control {
+        out |= 1 << 2;
+    }
+    if mods.alt {
+        out |= 1 << 3;
+    }
+    if mods.platform {
+        out |= 1 << 7;
+    }
+    out
+}
+
+#[cfg(target_os = "windows")]
+fn windows_vk_from_key(key: &str) -> i32 {
+    match key.to_ascii_lowercase().as_str() {
+        "backspace" => 0x08,
+        "tab" => 0x09,
+        "enter" | "return" => 0x0D,
+        "escape" => 0x1B,
+        "space" => 0x20,
+        "pageup" => 0x21,
+        "pagedown" => 0x22,
+        "end" => 0x23,
+        "home" => 0x24,
+        "left" => 0x25,
+        "up" => 0x26,
+        "right" => 0x27,
+        "down" => 0x28,
+        "delete" => 0x2E,
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_alphanumeric() {
+                b.to_ascii_uppercase() as i32
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn reserve_solar_actions(nv: &NativeView) {
     nv.reserve_action::<FocusOmnibox>();
     nv.reserve_action::<NewTab>();

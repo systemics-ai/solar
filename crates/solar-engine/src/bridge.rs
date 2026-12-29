@@ -524,7 +524,7 @@ impl BrowserEngine {
                     guard.status = status.clone();
                 }
                 let dl_dir = dirs::download_dir()
-                    .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+                    .unwrap_or_else(std::env::temp_dir)
                     .to_string_lossy()
                     .to_string();
                 let _ = client.browser_set_download_behavior(&dl_dir).await;

@@ -58,7 +58,7 @@ pub struct DownloadController {
 
 impl Default for DownloadController {
     fn default() -> Self {
-        let download_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+        let download_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
         Self {
             items: Vec::new(),
             download_dir,
@@ -136,14 +136,35 @@ impl DownloadController {
     pub fn reveal_in_finder(&self, guid: &str) {
         if let Some(item) = self.items.iter().find(|d| d.guid == guid) {
             let target = item.full_path();
-            let arg = if target.exists() {
-                target
-            } else {
-                item.save_dir.clone()
-            };
-            let _ = std::process::Command::new("open")
-                .args(["-R", &arg.to_string_lossy()])
-                .spawn();
+            #[cfg(target_os = "macos")]
+            {
+                let arg = if target.exists() {
+                    target
+                } else {
+                    item.save_dir.clone()
+                };
+                let _ = std::process::Command::new("open")
+                    .args(["-R", &arg.to_string_lossy()])
+                    .spawn();
+            }
+            #[cfg(target_os = "windows")]
+            {
+                if target.exists() {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(format!("/select,{}", target.display()))
+                        .spawn();
+                } else {
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg(&item.save_dir)
+                        .spawn();
+                }
+            }
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            {
+                let _ = std::process::Command::new("xdg-open")
+                    .arg(&item.save_dir)
+                    .spawn();
+            }
         }
     }
 }

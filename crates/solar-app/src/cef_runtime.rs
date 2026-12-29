@@ -1,12 +1,28 @@
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_void};
-use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+#[cfg(target_os = "macos")]
+use std::cell::Cell;
+#[cfg(target_os = "macos")]
+use std::ffi::{CStr, c_char, c_void};
+#[cfg(target_os = "macos")]
+use std::net::TcpListener;
+#[cfg(target_os = "macos")]
+use std::ptr::NonNull;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+#[cfg(not(target_os = "macos"))]
+use std::net::TcpListener;
+#[cfg(target_os = "windows")]
+use std::ffi::c_void;
+#[cfg(target_os = "windows")]
+use std::sync::Arc;
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicBool;
 
 use cef::rc::Rc as _;
 use cef::{
@@ -14,47 +30,116 @@ use cef::{
     CefString, CefStringUserfree, Client, CommandLine, ContextMenuHandler, ContextMenuParams,
     DictionaryValue, DisplayHandler, DownloadHandler, DownloadItem, DownloadItemCallback,
     Errorcode, EventFlags, FindHandler, Frame, ImplApp, ImplBeforeDownloadCallback, ImplBrowser,
-    ImplBrowserHost, ImplBrowserProcessHandler, ImplClient, ImplCommandLine,
-    ImplContextMenuHandler, ImplContextMenuParams, ImplCookieManager, ImplDisplayHandler,
-    ImplDownloadHandler, ImplDownloadItem, ImplFindHandler, ImplFrame, ImplLifeSpanHandler,
-    ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel, ImplPermissionHandler,
-    ImplPermissionPromptCallback, ImplRequest, ImplRequestHandler, LifeSpanHandler, LoadHandler,
-    LogSeverity, MediaAccessCallback, MenuModel, PermissionHandler, PermissionPromptCallback,
-    PermissionRequestResult, PermissionRequestTypes, PopupFeatures, Rect, Request, RequestHandler,
-    RuntimeStyle, Settings, Sslinfo, TerminationStatus, WindowInfo, WindowOpenDisposition, WrapApp,
-    WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler, WrapDisplayHandler,
-    WrapDownloadHandler, WrapFindHandler, WrapLifeSpanHandler, WrapLoadHandler,
-    WrapPermissionHandler, WrapRequestHandler, wrap_app, wrap_browser_process_handler, wrap_client,
-    wrap_context_menu_handler, wrap_display_handler, wrap_download_handler, wrap_find_handler,
-    wrap_life_span_handler, wrap_load_handler, wrap_permission_handler, wrap_request_handler,
+    ImplBrowserHost, ImplBrowserProcessHandler, ImplClient, ImplCommandLine, ImplContextMenuHandler,
+    ImplContextMenuParams, ImplCookieManager, ImplDisplayHandler, ImplDownloadHandler,
+    ImplDownloadItem, ImplFindHandler,
+    ImplFrame, ImplLifeSpanHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel,
+    ImplPermissionHandler, ImplPermissionPromptCallback, ImplRequest, ImplRequestHandler,
+    LifeSpanHandler, LoadHandler, LogSeverity, MediaAccessCallback, MenuModel, PermissionHandler,
+    PermissionPromptCallback, PermissionRequestResult, PermissionRequestTypes, PopupFeatures, Rect,
+    RenderHandler, Request, RequestHandler, RuntimeStyle, Settings, Sslinfo, TerminationStatus,
+    WindowInfo, WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient,
+    WrapContextMenuHandler, WrapDisplayHandler, WrapDownloadHandler, WrapFindHandler,
+    WrapLifeSpanHandler, WrapLoadHandler, WrapPermissionHandler, WrapRequestHandler, wrap_app,
+    wrap_browser_process_handler, wrap_client, wrap_context_menu_handler, wrap_display_handler,
+    wrap_download_handler, wrap_find_handler, wrap_life_span_handler, wrap_load_handler,
+    wrap_permission_handler, wrap_request_handler,
 };
+#[cfg(target_os = "windows")]
+use cef::{
+    ImplRenderHandler, ImplTask, KeyEvent, KeyEventType, MouseButtonType, MouseEvent,
+    PaintElementType, ScreenInfo, Task, ThreadId, WrapRenderHandler, WrapTask,
+    wrap_render_handler, wrap_task,
+};
+#[cfg(target_os = "macos")]
 use dispatch2::DispatchQueue;
+#[cfg(target_os = "macos")]
 use objc2::rc::{Allocated, Retained};
+#[cfg(target_os = "macos")]
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Imp, Sel};
+#[cfg(target_os = "macos")]
 use objc2::{class, msg_send, sel};
+#[cfg(target_os = "macos")]
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
     NSAutoresizingMaskOptions, NSView,
 };
+#[cfg(target_os = "macos")]
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+#[cfg(target_os = "macos")]
 use objc2_quartz_core::CALayer;
 use solar_engine::{BrowserEngine, DownloadEvent, TabId};
+#[cfg(target_os = "windows")]
+use solar_engine::ViewportFrame;
 use tokio::sync::mpsc;
-use tracing::{info, warn};
+use tracing::info;
+#[cfg(target_os = "macos")]
+use tracing::warn;
 
 // ---------------------------------------------------------------------------
-// CoreFoundation run-loop timer bindings for external CEF message pump
+// Cross-platform external URL / file opener
 // ---------------------------------------------------------------------------
+
+/// Opens a URL or folder with the OS default handler without flashing a console on Windows.
+pub fn open_external_target(target: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(target).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", target])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
+    }
+}
+
+/// Opens a directory in the platform's native file manager (Finder / Explorer / xdg-open).
+pub fn open_folder_in_file_manager(path: &Path) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS CoreFoundation run-loop timer & Objective-C protocol patching
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
 type CFRunLoopRef = *mut c_void;
+#[cfg(target_os = "macos")]
 type CFRunLoopTimerRef = *mut c_void;
+#[cfg(target_os = "macos")]
 type CFStringRef = *const c_void;
+#[cfg(target_os = "macos")]
 type CFAllocatorRef = *const c_void;
+#[cfg(target_os = "macos")]
 type CFAbsoluteTime = f64;
+#[cfg(target_os = "macos")]
 type CFTimeInterval = f64;
+#[cfg(target_os = "macos")]
 type CFIndex = isize;
+#[cfg(target_os = "macos")]
 type CFOptionFlags = usize;
+#[cfg(target_os = "macos")]
 type CFRunLoopTimerCallBack = extern "C" fn(timer: CFRunLoopTimerRef, info: *mut c_void);
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct CFRunLoopTimerContext {
     version: CFIndex,
@@ -64,6 +149,7 @@ struct CFRunLoopTimerContext {
     copy_description: Option<extern "C" fn(*const c_void) -> CFStringRef>,
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     static kCFRunLoopCommonModes: CFStringRef;
     fn CFRunLoopGetMain() -> CFRunLoopRef;
@@ -84,18 +170,18 @@ unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
 }
 
-// ---------------------------------------------------------------------------
-// Objective-C runtime bindings for CrAppProtocol / CefAppProtocol patching
-// ---------------------------------------------------------------------------
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct ObjcProtocol {
     _opaque: [u8; 0],
 }
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct ObjcMethod {
     _opaque: [u8; 0],
 }
 
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn objc_getClass(name: *const c_char) -> *mut AnyClass;
     fn objc_getProtocol(name: *const c_char) -> *const ObjcProtocol;
@@ -169,8 +255,9 @@ pub struct CefPaths {
     pub helper_executable: Option<PathBuf>,
 }
 
-/// Resolve CEF framework, bundle, and helper paths for either a packaged `Solar.app`
-/// or a standalone dev binary pointed at `CEF_PATH`.
+/// Resolve CEF framework/DLL, bundle, and helper paths for packaged macOS `Solar.app`,
+/// packaged Windows installs (`libcef.dll` beside `solar.exe`), or dev binaries pointed at `CEF_PATH`.
+#[cfg(target_os = "macos")]
 pub fn resolve_cef_paths_for_exe(exe_path: &Path, env_cef_path: Option<&Path>) -> Option<CefPaths> {
     const FW_NAME: &str = "Chromium Embedded Framework.framework";
     const FW_BIN: &str = "Chromium Embedded Framework";
@@ -201,9 +288,7 @@ pub fn resolve_cef_paths_for_exe(exe_path: &Path, env_cef_path: Option<&Path>) -
 
     // Case 2: CEF_PATH environment variable (or default ~/.local/share/cef-158)
     let fallback_dir = dirs::home_dir().map(|h| h.join(".local/share/cef-158"));
-    let base = env_cef_path
-        .map(Path::to_path_buf)
-        .or(fallback_dir)?;
+    let base = env_cef_path.map(Path::to_path_buf).or(fallback_dir)?;
     let fw_dir = base.join(FW_NAME);
     let fw_bin = fw_dir.join(FW_BIN);
     if fw_bin.exists() {
@@ -217,12 +302,64 @@ pub fn resolve_cef_paths_for_exe(exe_path: &Path, env_cef_path: Option<&Path>) -
     None
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub fn resolve_cef_paths_for_windows_exe(
+    exe_path: &Path,
+    env_cef_path: Option<&Path>,
+) -> Option<CefPaths> {
+    // Case 1: packaged install or cargo target dir where libcef.dll sits next to solar.exe
+    if let Some(exe_dir) = exe_path.parent() {
+        let dll = exe_dir.join("libcef.dll");
+        if dll.exists() {
+            let helper = exe_dir.join("solar-helper.exe");
+            return Some(CefPaths {
+                framework_dir: exe_dir.to_path_buf(),
+                framework_binary: dll,
+                main_bundle: None,
+                helper_executable: helper.exists().then_some(helper),
+            });
+        }
+    }
+
+    // Case 2: CEF_PATH environment variable (or default %LOCALAPPDATA%\cef-158)
+    let fallback_dir = dirs::data_local_dir().map(|d| d.join("cef-158"));
+    let base = env_cef_path.map(Path::to_path_buf).or(fallback_dir)?;
+    for candidate_dir in [base.clone(), base.join("Release")] {
+        let dll = candidate_dir.join("libcef.dll");
+        if dll.exists() {
+            let helper = exe_path
+                .parent()
+                .map(|d| d.join("solar-helper.exe"))
+                .filter(|p| p.exists());
+            return Some(CefPaths {
+                framework_dir: candidate_dir,
+                framework_binary: dll,
+                main_bundle: None,
+                helper_executable: helper,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+pub fn resolve_cef_paths_for_exe(exe_path: &Path, env_cef_path: Option<&Path>) -> Option<CefPaths> {
+    resolve_cef_paths_for_windows_exe(exe_path, env_cef_path)
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+pub fn resolve_cef_paths_for_exe(_exe_path: &Path, _env_cef_path: Option<&Path>) -> Option<CefPaths> {
+    None
+}
+
+#[allow(dead_code)]
 pub fn resolve_cef_paths() -> Option<CefPaths> {
     let exe = std::env::current_exe().ok()?;
     let env_path = std::env::var_os("CEF_PATH").map(PathBuf::from);
     resolve_cef_paths_for_exe(&exe, env_path.as_deref())
 }
 
+#[allow(dead_code)]
 pub fn allocate_debug_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .ok()
@@ -230,6 +367,7 @@ pub fn allocate_debug_port() -> u16 {
         .unwrap_or(0)
 }
 
+#[allow(dead_code)]
 pub fn cef_profile_dir() -> PathBuf {
     let solar_root = dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -250,14 +388,20 @@ pub fn cef_profile_dir() -> PathBuf {
 }
 
 // ---------------------------------------------------------------------------
-// CEF framework loader (must remain alive for the entire process lifetime)
+// CEF framework / DLL loader (must remain alive for the entire process lifetime)
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 pub enum CefLibraryGuard {
+    #[cfg(target_os = "macos")]
     Bundle(#[allow(dead_code)] cef::library_loader::LibraryLoader),
+    #[cfg(target_os = "macos")]
     External,
+    #[cfg(target_os = "windows")]
+    WindowsLinked,
 }
 
+#[cfg(target_os = "macos")]
 impl Drop for CefLibraryGuard {
     fn drop(&mut self) {
         if matches!(self, Self::External) {
@@ -266,6 +410,7 @@ impl Drop for CefLibraryGuard {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn load_cef_framework() -> Option<CefLibraryGuard> {
     let exe = std::env::current_exe().ok()?;
     let paths = resolve_cef_paths()?;
@@ -295,28 +440,49 @@ pub fn load_cef_framework() -> Option<CefLibraryGuard> {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn load_cef_framework() -> Option<CefLibraryGuard> {
+    let paths = resolve_cef_paths()?;
+    let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
+    info!(dll = %paths.framework_binary.display(), "Verified CEF 158 Windows runtime");
+    Some(CefLibraryGuard::WindowsLinked)
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+#[allow(dead_code)]
+pub fn load_cef_framework() -> Option<CefLibraryGuard> {
+    None
+}
+
 // ---------------------------------------------------------------------------
-// CrAppProtocol / CrAppControlProtocol / CefAppProtocol on GPUIApplication
+// macOS CrAppProtocol / CrAppControlProtocol / CefAppProtocol on GPUIApplication
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 static HANDLING_SEND_EVENT: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
 static ORIG_SEND_EVENT_IMP: OnceLock<usize> = OnceLock::new();
 
+#[cfg(target_os = "macos")]
 struct HandlingSendEventGuard(bool);
+#[cfg(target_os = "macos")]
 impl Drop for HandlingSendEventGuard {
     fn drop(&mut self) {
         HANDLING_SEND_EVENT.store(self.0, Ordering::Release);
     }
 }
 
+#[cfg(target_os = "macos")]
 extern "C" fn app_is_handling_send_event(_this: *mut AnyObject, _cmd: Sel) -> Bool {
     Bool::new(HANDLING_SEND_EVENT.load(Ordering::Acquire))
 }
 
+#[cfg(target_os = "macos")]
 extern "C" fn app_set_handling_send_event(_this: *mut AnyObject, _cmd: Sel, handling: Bool) {
     HANDLING_SEND_EVENT.store(handling.as_bool(), Ordering::Release);
 }
 
+#[cfg(target_os = "macos")]
 extern "C-unwind" fn app_send_event(this: *mut AnyObject, cmd: Sel, event: *mut AnyObject) {
     let prev = HANDLING_SEND_EVENT.swap(true, Ordering::AcqRel);
     let _guard = HandlingSendEventGuard(prev);
@@ -329,6 +495,7 @@ extern "C-unwind" fn app_send_event(this: *mut AnyObject, cmd: Sel, event: *mut 
     }
 }
 
+#[cfg(target_os = "macos")]
 unsafe fn ensure_protocol(
     name: &CStr,
     parent: Option<*const ObjcProtocol>,
@@ -358,6 +525,7 @@ unsafe fn ensure_protocol(
 
 /// Patch `GPUIApplication` (registered by `gpui_platform_macos`) to conform to Chromium's
 /// `CrAppProtocol`, `CrAppControlProtocol`, and `CefAppProtocol`.
+#[cfg(target_os = "macos")]
 pub fn install_cr_app_protocol() -> bool {
     unsafe {
         let cls = objc_getClass(c"GPUIApplication".as_ptr());
@@ -415,28 +583,46 @@ pub fn install_cr_app_protocol() -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Global CEF message pump (CFRunLoopTimer in kCFRunLoopCommonModes)
-// and centralized main-thread Browser registry for zero-leak shutdown.
+// Thread-safe global Browser / permission registries & CEF message pump
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 static PUMP_TIMER: AtomicUsize = AtomicUsize::new(0);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 static CEF_INITIALIZED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
 static PUMP_PENDING: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "macos")]
 static PUMP_REENTERED: AtomicBool = AtomicBool::new(false);
 
 static NEXT_PERM_ID: AtomicU64 = AtomicU64::new(1);
 
-thread_local! {
-    static IN_PUMP_WORK: Cell<bool> = const { Cell::new(false) };
-    static BROWSERS_BY_TAB: RefCell<HashMap<TabId, Browser>> = RefCell::new(HashMap::new());
-    static PENDING_MEDIA_PERMS: RefCell<HashMap<u64, (u32, MediaAccessCallback)>> = RefCell::new(HashMap::new());
-    static PENDING_SITE_PERMS: RefCell<HashMap<u64, PermissionPromptCallback>> = RefCell::new(HashMap::new());
+fn browsers_map() -> &'static Mutex<HashMap<TabId, Browser>> {
+    static MAP: OnceLock<Mutex<HashMap<TabId, Browser>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn media_perms_map() -> &'static Mutex<HashMap<u64, (u32, MediaAccessCallback)>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, (u32, MediaAccessCallback)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn site_perms_map() -> &'static Mutex<HashMap<u64, PermissionPromptCallback>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, PermissionPromptCallback>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static IN_PUMP_WORK: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(target_os = "macos")]
 extern "C" fn pump_timer_callback(_timer: CFRunLoopTimerRef, _info: *mut c_void) {
     do_pump_work_guarded();
 }
 
+#[cfg(target_os = "macos")]
 pub fn do_pump_work_guarded() {
     if !CEF_INITIALIZED.load(Ordering::Acquire) {
         return;
@@ -461,15 +647,13 @@ pub fn do_pump_work_guarded() {
     }
 }
 
-/// Must be called on the main AppKit thread during `init_cef`.
+#[cfg(target_os = "macos")]
 fn ensure_pump_timer() -> CFRunLoopTimerRef {
     let existing = PUMP_TIMER.load(Ordering::Acquire) as CFRunLoopTimerRef;
     if !existing.is_null() {
         return existing;
     }
     unsafe {
-        // Use a 50ms repeating safety cadence so CrBrowserMain and DevTools HTTP
-        // can never stall even if a run-loop wakeup races with timer firing.
         let initial_fire = CFAbsoluteTimeGetCurrent() + 0.016;
         let timer = CFRunLoopTimerCreate(
             std::ptr::null(),
@@ -488,7 +672,7 @@ fn ensure_pump_timer() -> CFRunLoopTimerRef {
     }
 }
 
-/// Main-thread-only timer update to avoid cross-thread CoreFoundation races.
+#[cfg(target_os = "macos")]
 fn schedule_pump_work_main(delay_ms: i64) {
     let timer = PUMP_TIMER.load(Ordering::Acquire) as CFRunLoopTimerRef;
     if timer.is_null() {
@@ -502,7 +686,7 @@ fn schedule_pump_work_main(delay_ms: i64) {
     }
 }
 
-/// Thread-safe: CEF invokes `on_schedule_message_pump_work` from background threads.
+#[cfg(target_os = "macos")]
 fn schedule_pump_work(delay_ms: i64) {
     PUMP_PENDING.store(true, Ordering::Release);
     DispatchQueue::main().exec_async(move || {
@@ -514,6 +698,11 @@ fn schedule_pump_work(delay_ms: i64) {
     });
 }
 
+#[cfg(not(target_os = "macos"))]
+#[inline]
+fn schedule_pump_work(_delay_ms: i64) {}
+
+#[cfg(target_os = "macos")]
 fn teardown_pump_timer() {
     let timer = PUMP_TIMER.swap(0, Ordering::AcqRel) as CFRunLoopTimerRef;
     if !timer.is_null() {
@@ -522,6 +711,29 @@ fn teardown_pump_timer() {
             CFRelease(timer);
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+wrap_task! {
+    struct ClosureTask {
+        func: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Ok(mut guard) = self.func.lock()
+                && let Some(f) = guard.take()
+            {
+                f();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn post_to_cef_ui(f: impl FnOnce() + Send + 'static) -> bool {
+    let mut task = ClosureTask::new(Arc::new(Mutex::new(Some(Box::new(f)))));
+    cef::post_task(ThreadId::UI, Some(&mut task)) != 0
 }
 
 // ---------------------------------------------------------------------------
@@ -548,9 +760,11 @@ wrap_app! {
             command_line: Option<&mut CommandLine>,
         ) {
             if let Some(cmd) = command_line {
-                // Opt-in to macOS Keychain-encrypted OSCrypt cookies via SOLAR_SYSTEM_KEYCHAIN_COOKIES=1;
+                // Opt-in to OS Keychain-encrypted OSCrypt cookies via SOLAR_SYSTEM_KEYCHAIN_COOKIES=1;
                 // default preserves existing logged-in profiles without legacy Safe Storage prompts.
-                if std::env::var("SOLAR_SYSTEM_KEYCHAIN_COOKIES").ok().as_deref() != Some("1") {
+                if cfg!(target_os = "macos")
+                    && std::env::var("SOLAR_SYSTEM_KEYCHAIN_COOKIES").ok().as_deref() != Some("1")
+                {
                     cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
                 }
             }
@@ -562,6 +776,7 @@ wrap_app! {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
     let paths = resolve_cef_paths()
         .ok_or_else(|| "CEF 158 framework not found in bundle or CEF_PATH".to_owned())?;
@@ -630,16 +845,88 @@ pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn is_cef_initialized() -> bool {
-    CEF_INITIALIZED.load(Ordering::Acquire)
+#[cfg(target_os = "windows")]
+pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
+    let paths = resolve_cef_paths()
+        .ok_or_else(|| "CEF 158 Windows runtime (libcef.dll) not found beside exe or in CEF_PATH".to_owned())?;
+
+    let args = cef::args::Args::new();
+    let profile_str = profile_dir.to_string_lossy().to_string();
+    let resources_str = paths.framework_dir.to_string_lossy().to_string();
+    let locales_str = paths
+        .framework_dir
+        .join("locales")
+        .to_string_lossy()
+        .to_string();
+    let helper_str = paths
+        .helper_executable
+        .as_ref()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+
+    // Windows uses multi-threaded CEF UI loop + windowless OSR so GPUI's D3D11 swapchain
+    // composites rounded chrome corners and floating Liquid Glass popovers cleanly.
+    let mut settings = Settings {
+        size: std::mem::size_of::<cef::sys::cef_settings_t>(),
+        no_sandbox: 1,
+        multi_threaded_message_loop: 1,
+        external_message_pump: 0,
+        windowless_rendering_enabled: 1,
+        persist_session_cookies: 1,
+        remote_debugging_port: debug_port as i32,
+        root_cache_path: CefString::from(profile_str.as_str()),
+        cache_path: CefString::from(profile_str.as_str()),
+        resources_dir_path: CefString::from(resources_str.as_str()),
+        locales_dir_path: CefString::from(locales_str.as_str()),
+        log_severity: LogSeverity::WARNING,
+        ..Default::default()
+    };
+    if !helper_str.is_empty() {
+        settings.browser_subprocess_path = CefString::from(helper_str.as_str());
+    }
+
+    let mut app = SolarCefApp::new();
+    let ok = cef::initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(&mut app),
+        std::ptr::null_mut(),
+    );
+    if ok == 0 {
+        return Err("cef::initialize returned 0".into());
+    }
+
+    CEF_INITIALIZED.store(true, Ordering::Release);
+    info!(
+        debug_port,
+        profile = %profile_dir.display(),
+        resources = %resources_str,
+        helper = %helper_str,
+        "Initialized native embedded Chromium 158 (CEF OSR)"
+    );
+    Ok(())
 }
 
+pub fn is_cef_initialized() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        CEF_INITIALIZED.load(Ordering::Acquire)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn shutdown_cef() {
     if !CEF_INITIALIZED.load(Ordering::Acquire) {
         return;
     }
-    let browsers: Vec<Browser> =
-        BROWSERS_BY_TAB.with(|map| map.borrow().values().cloned().collect());
+    let browsers: Vec<Browser> = browsers_map()
+        .lock()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
     for b in &browsers {
         if let Some(host) = b.host() {
             host.close_browser(1);
@@ -648,15 +935,27 @@ pub fn shutdown_cef() {
     drop(browsers);
     let deadline = Instant::now() + Duration::from_millis(500);
     while Instant::now() < deadline {
-        if BROWSERS_BY_TAB.with(|map| map.borrow().is_empty()) {
+        if browsers_map().lock().is_ok_and(|m| m.is_empty()) {
             break;
         }
+        #[cfg(target_os = "macos")]
         do_pump_work_guarded();
         std::thread::sleep(Duration::from_millis(10));
     }
-    BROWSERS_BY_TAB.with(|map| map.borrow_mut().clear());
-    PENDING_MEDIA_PERMS.with(|map| map.borrow_mut().clear());
-    PENDING_SITE_PERMS.with(|map| map.borrow_mut().clear());
+    if let Ok(mut m) = browsers_map().lock() {
+        m.clear();
+    }
+    if let Ok(mut m) = media_perms_map().lock() {
+        m.clear();
+    }
+    if let Ok(mut m) = site_perms_map().lock() {
+        m.clear();
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(mut m) = osr_tabs_map().lock() {
+        m.clear();
+    }
+    #[cfg(target_os = "macos")]
     teardown_pump_timer();
     CEF_INITIALIZED.store(false, Ordering::Release);
     cef::shutdown();
@@ -664,12 +963,15 @@ pub fn shutdown_cef() {
 }
 
 // ---------------------------------------------------------------------------
-// SolarTabHostView (NSView subclass hosting CEF's native CALayer view)
+// macOS SolarTabHostView (NSView subclass hosting CEF's native CALayer view)
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "macos")]
 static ORIG_VIEW_LAYOUT_IMP: OnceLock<usize> = OnceLock::new();
+#[cfg(target_os = "macos")]
 static ORIG_VIEW_DID_ADD_SUBVIEW_IMP: OnceLock<usize> = OnceLock::new();
 
+#[cfg(target_os = "macos")]
 fn resize_subviews_to_bounds(view_ptr: *mut AnyObject) {
     if view_ptr.is_null() {
         return;
@@ -689,6 +991,7 @@ fn resize_subviews_to_bounds(view_ptr: *mut AnyObject) {
     }
 }
 
+#[cfg(target_os = "macos")]
 extern "C-unwind" fn host_view_layout(this: *mut AnyObject, cmd: Sel) {
     if let Some(&raw_imp) = ORIG_VIEW_LAYOUT_IMP.get()
         && raw_imp != 0
@@ -700,6 +1003,7 @@ extern "C-unwind" fn host_view_layout(this: *mut AnyObject, cmd: Sel) {
     resize_subviews_to_bounds(this);
 }
 
+#[cfg(target_os = "macos")]
 extern "C-unwind" fn host_view_did_add_subview(
     this: *mut AnyObject,
     cmd: Sel,
@@ -715,6 +1019,7 @@ extern "C-unwind" fn host_view_did_add_subview(
     resize_subviews_to_bounds(this);
 }
 
+#[cfg(target_os = "macos")]
 fn solar_tab_host_view_class() -> &'static AnyClass {
     static CLS: OnceLock<&'static AnyClass> = OnceLock::new();
     CLS.get_or_init(|| {
@@ -751,8 +1056,7 @@ fn solar_tab_host_view_class() -> &'static AnyClass {
 }
 
 /// Host view that clips CEF's native Metal `CALayer` to the viewport's inner corner radius.
-/// Leave `backgroundColor` clear so GPUI's `BlurredView` and post-NativeView SDF corner mask
-/// composite cleanly around the rounded curve with zero rectangular seams.
+#[cfg(target_os = "macos")]
 pub fn create_tab_host_view(corner_radius: f64, width: u32, height: u32) -> Retained<NSView> {
     let cls = solar_tab_host_view_class();
     let frame = NSRect::new(
@@ -776,11 +1080,13 @@ pub fn create_tab_host_view(corner_radius: f64, width: u32, height: u32) -> Reta
     view
 }
 
+#[cfg(target_os = "macos")]
 pub fn ns_view_as_non_null(view: &NSView) -> NonNull<c_void> {
     let ptr: *const NSView = view;
     unsafe { NonNull::new_unchecked(ptr as *mut c_void) }
 }
 
+#[cfg(target_os = "macos")]
 pub fn set_app_appearance(dark: bool) {
     unsafe {
         let name_str = if dark {
@@ -797,6 +1103,9 @@ pub fn set_app_appearance(dark: bool) {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+pub fn set_app_appearance(_dark: bool) {}
+
 pub fn tab_set_focus(tab_id: TabId, focus: bool) {
     with_tab_browser(tab_id, |browser| {
         if let Some(host) = browser.host() {
@@ -806,6 +1115,7 @@ pub fn tab_set_focus(tab_id: TabId, focus: bool) {
     });
 }
 
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 pub fn set_tab_view_corner_radius(view: &NSView, radius: f64) {
     unsafe {
@@ -817,7 +1127,235 @@ pub fn set_tab_view_corner_radius(view: &NSView, radius: f64) {
 }
 
 // ---------------------------------------------------------------------------
-// CEF Client Handlers (LifeSpan, Display, Load, Find, Download)
+// Windows OSR RenderHandler state & pixel/input bridge
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+#[derive(Clone)]
+struct OsrTabState {
+    metrics: Arc<Mutex<(u32, u32, f32)>>,
+    latest_frame: Arc<Mutex<Option<ViewportFrame>>>,
+    seq: Arc<AtomicU64>,
+}
+
+#[cfg(target_os = "windows")]
+fn osr_tabs_map() -> &'static Mutex<HashMap<TabId, OsrTabState>> {
+    static MAP: OnceLock<Mutex<HashMap<TabId, OsrTabState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(target_os = "windows")]
+wrap_render_handler! {
+    struct SolarRenderHandler {
+        state: OsrTabState,
+    }
+
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            let Some(rect) = rect else {
+                return;
+            };
+            let (w, h, _) = self
+                .state
+                .metrics
+                .lock()
+                .map(|m| *m)
+                .unwrap_or((1020, 820, 1.0));
+            rect.x = 0;
+            rect.y = 0;
+            rect.width = w.max(320) as i32;
+            rect.height = h.max(240) as i32;
+        }
+
+        fn screen_info(
+            &self,
+            _browser: Option<&mut Browser>,
+            screen_info: Option<&mut ScreenInfo>,
+        ) -> ::std::os::raw::c_int {
+            let Some(info) = screen_info else {
+                return 0;
+            };
+            let (w, h, scale) = self
+                .state
+                .metrics
+                .lock()
+                .map(|m| *m)
+                .unwrap_or((1020, 820, 1.0));
+            let rect = Rect {
+                x: 0,
+                y: 0,
+                width: w.max(320) as i32,
+                height: h.max(240) as i32,
+            };
+            info.size = std::mem::size_of::<cef::sys::cef_screen_info_t>();
+            info.device_scale_factor = scale.clamp(1.0, 3.0);
+            info.depth = 32;
+            info.depth_per_component = 8;
+            info.is_monochrome = 0;
+            info.rect = rect.clone();
+            info.available_rect = rect;
+            1
+        }
+
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            type_: PaintElementType,
+            _dirty_rects: Option<&[Rect]>,
+            buffer: *const u8,
+            width: ::std::os::raw::c_int,
+            height: ::std::os::raw::c_int,
+        ) {
+            if type_ != PaintElementType::VIEW || buffer.is_null() || width <= 0 || height <= 0 {
+                return;
+            }
+            let w = width as u32;
+            let h = height as u32;
+            let byte_len = match (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) {
+                Some(n) => n,
+                None => return,
+            };
+            let bgra = unsafe { std::slice::from_raw_parts(buffer, byte_len) }.to_vec();
+            let seq = self.state.seq.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Ok(mut slot) = self.state.latest_frame.lock() {
+                *slot = Some(ViewportFrame {
+                    width: w,
+                    height: h,
+                    bgra,
+                    seq,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn tab_resize_osr(tab_id: TabId, width: u32, height: u32, scale_factor: f32) {
+    let w = width.max(320);
+    let h = height.max(240);
+    let s = scale_factor.clamp(1.0, 3.0);
+    let changed = osr_tabs_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tab_id).cloned())
+        .is_some_and(|st| {
+            let mut m = st.metrics.lock().unwrap();
+            let prev = *m;
+            if prev.0 != w || prev.1 != h || (prev.2 - s).abs() > 0.01 {
+                *m = (w, h, s);
+                true
+            } else {
+                false
+            }
+        });
+    if changed {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                host.notify_screen_info_changed();
+                host.was_resized();
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn take_tab_osr_frame(tab_id: TabId) -> Option<ViewportFrame> {
+    let state = osr_tabs_map().lock().ok()?.get(&tab_id)?.clone();
+    let mut slot = state.latest_frame.lock().ok()?;
+    slot.take()
+}
+
+#[cfg(target_os = "windows")]
+pub fn tab_send_mouse_click(
+    tab_id: TabId,
+    x: i32,
+    y: i32,
+    button: MouseButtonType,
+    mouse_up: bool,
+    click_count: i32,
+    modifiers: u32,
+) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            let ev = MouseEvent { x, y, modifiers };
+            host.send_mouse_click_event(
+                Some(&ev),
+                button,
+                if mouse_up { 1 } else { 0 },
+                click_count.max(1),
+            );
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+pub fn tab_send_mouse_move(tab_id: TabId, x: i32, y: i32, modifiers: u32) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            let ev = MouseEvent { x, y, modifiers };
+            host.send_mouse_move_event(Some(&ev), 0);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+pub fn tab_send_mouse_wheel(
+    tab_id: TabId,
+    x: i32,
+    y: i32,
+    delta_x: i32,
+    delta_y: i32,
+    modifiers: u32,
+) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            let ev = MouseEvent { x, y, modifiers };
+            host.send_mouse_wheel_event(Some(&ev), delta_x, delta_y);
+        }
+    });
+}
+
+#[cfg(target_os = "windows")]
+pub fn tab_send_key_event(
+    tab_id: TabId,
+    windows_key_code: i32,
+    char_utf16: Option<u16>,
+    modifiers: u32,
+) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            let down = KeyEvent {
+                type_: KeyEventType::RAWKEYDOWN,
+                modifiers,
+                windows_key_code,
+                ..KeyEvent::default()
+            };
+            host.send_key_event(Some(&down));
+            if let Some(ch) = char_utf16 {
+                let ch_ev = KeyEvent {
+                    type_: KeyEventType::CHAR,
+                    modifiers,
+                    windows_key_code: ch as i32,
+                    character: ch,
+                    unmodified_character: ch,
+                    ..KeyEvent::default()
+                };
+                host.send_key_event(Some(&ch_ev));
+            }
+            let up = KeyEvent {
+                type_: KeyEventType::KEYUP,
+                modifiers,
+                windows_key_code,
+                ..KeyEvent::default()
+            };
+            host.send_key_event(Some(&up));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// CEF Client Handlers (LifeSpan, Display, Load, Find, Download, Permission,
+// ContextMenu, Request, optional OSR RenderHandler)
 // ---------------------------------------------------------------------------
 
 fn cef_str_opt(s: Option<&CefString>) -> String {
@@ -828,6 +1366,7 @@ fn cef_userfree_to_string(s: CefStringUserfree) -> String {
     CefString::from(&s).to_string()
 }
 
+#[cfg(target_os = "macos")]
 fn detach_browser_ns_view(browser: &Browser) {
     if let Some(host) = browser.host() {
         let wh = host.window_handle();
@@ -839,6 +1378,10 @@ fn detach_browser_ns_view(browser: &Browser) {
         }
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+#[inline]
+fn detach_browser_ns_view(_browser: &Browser) {}
 
 wrap_life_span_handler! {
     struct SolarLifeSpanHandler {
@@ -877,9 +1420,9 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             if let Some(b) = browser {
                 let b_clone = b.clone();
-                BROWSERS_BY_TAB.with(|map| {
-                    map.borrow_mut().insert(self.tab_id, b_clone);
-                });
+                if let Ok(mut map) = browsers_map().lock() {
+                    map.insert(self.tab_id, b_clone);
+                }
                 let _ = self.tx.send(CefUiEvent::BrowserCreated(self.tab_id));
             }
         }
@@ -892,9 +1435,13 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            BROWSERS_BY_TAB.with(|map| {
-                map.borrow_mut().remove(&self.tab_id);
-            });
+            if let Ok(mut map) = browsers_map().lock() {
+                map.remove(&self.tab_id);
+            }
+            #[cfg(target_os = "windows")]
+            if let Ok(mut map) = osr_tabs_map().lock() {
+                map.remove(&self.tab_id);
+            }
             let _ = self.tx.send(CefUiEvent::BrowserClosed(self.tab_id));
         }
     }
@@ -1003,9 +1550,9 @@ wrap_permission_handler! {
                 return 0;
             };
             let id = NEXT_PERM_ID.fetch_add(1, Ordering::Relaxed);
-            PENDING_MEDIA_PERMS.with(|map| {
-                map.borrow_mut().insert(id, (requested_permissions, cb.clone()));
-            });
+            if let Ok(mut map) = media_perms_map().lock() {
+                map.insert(id, (requested_permissions, cb.clone()));
+            }
             let _ = self.tx.send(CefUiEvent::PermissionRequested {
                 id,
                 origin: cef_str_opt(requesting_origin),
@@ -1026,9 +1573,9 @@ wrap_permission_handler! {
             let Some(cb) = callback else {
                 return 0;
             };
-            PENDING_SITE_PERMS.with(|map| {
-                map.borrow_mut().insert(prompt_id, cb.clone());
-            });
+            if let Ok(mut map) = site_perms_map().lock() {
+                map.insert(prompt_id, cb.clone());
+            }
             let _ = self.tx.send(CefUiEvent::PermissionRequested {
                 id: prompt_id,
                 origin: cef_str_opt(requesting_origin),
@@ -1044,9 +1591,9 @@ wrap_permission_handler! {
             prompt_id: u64,
             _result: PermissionRequestResult,
         ) {
-            PENDING_SITE_PERMS.with(|map| {
-                map.borrow_mut().remove(&prompt_id);
-            });
+            if let Ok(mut map) = site_perms_map().lock() {
+                map.remove(&prompt_id);
+            }
             let _ = self.tx.send(CefUiEvent::PermissionDismissed(prompt_id));
         }
     }
@@ -1233,7 +1780,7 @@ wrap_download_handler! {
             callback: Option<&mut BeforeDownloadCallback>,
         ) -> ::std::os::raw::c_int {
             let name = cef_str_opt(suggested_name);
-            let dl_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+            let dl_dir = dirs::download_dir().unwrap_or_else(std::env::temp_dir);
             let dest = unique_download_destination(&dl_dir, &name);
             let final_filename = dest
                 .file_name()
@@ -1305,7 +1852,7 @@ wrap_request_handler! {
                     || lower.starts_with("sms:")
                     || lower.starts_with("facetime:")
                 {
-                    let _ = std::process::Command::new("open").arg(&url).spawn();
+                    open_external_target(&url);
                     return 1;
                 }
             }
@@ -1376,6 +1923,7 @@ wrap_client! {
         permission: PermissionHandler,
         context_menu: ContextMenuHandler,
         request: RequestHandler,
+        render: Option<RenderHandler>,
     }
 
     impl Client {
@@ -1403,9 +1951,13 @@ wrap_client! {
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(self.request.clone())
         }
+        fn render_handler(&self) -> Option<RenderHandler> {
+            self.render.clone()
+        }
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn create_native_browser(
     tab_id: TabId,
     url: &str,
@@ -1438,9 +1990,8 @@ pub fn create_native_browser(
         SolarPermissionHandler::new(tx.clone()),
         SolarContextMenuHandler::new(tab_id, tx.clone()),
         SolarRequestHandler::new(tab_id, tx),
+        None,
     );
-    // Keep Chromium's default white canvas so unstyled web pages render black-on-white cleanly;
-    // GPUI's post-NativeView SDF corner mask handles the rounded chrome spandrels.
     let browser_settings = BrowserSettings::default();
     let target_url = CefString::from(url);
 
@@ -1453,9 +2004,9 @@ pub fn create_native_browser(
         None,
     );
     if let Some(b) = browser {
-        BROWSERS_BY_TAB.with(|map| {
-            map.borrow_mut().insert(tab_id, b);
-        });
+        if let Ok(mut map) = browsers_map().lock() {
+            map.insert(tab_id, b);
+        }
         schedule_pump_work(0);
         true
     } else {
@@ -1463,8 +2014,73 @@ pub fn create_native_browser(
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn create_osr_browser(
+    tab_id: TabId,
+    url: &str,
+    parent_hwnd: *mut c_void,
+    width: u32,
+    height: u32,
+    scale_factor: f32,
+    tx: mpsc::UnboundedSender<CefUiEvent>,
+    engine: BrowserEngine,
+) -> bool {
+    if !is_cef_initialized() {
+        return false;
+    }
+    let state = OsrTabState {
+        metrics: Arc::new(Mutex::new((
+            width.max(320),
+            height.max(240),
+            scale_factor.clamp(1.0, 3.0),
+        ))),
+        latest_frame: Arc::new(Mutex::new(None)),
+        seq: Arc::new(AtomicU64::new(0)),
+    };
+    if let Ok(mut map) = osr_tabs_map().lock() {
+        map.insert(tab_id, state.clone());
+    }
+
+    let hwnd = cef::sys::HWND(parent_hwnd.cast());
+    let mut window_info = WindowInfo::default().set_as_windowless(hwnd);
+    window_info.runtime_style = RuntimeStyle::ALLOY;
+
+    let mut client = SolarCefClient::new(
+        SolarLifeSpanHandler::new(tab_id, tx.clone()),
+        SolarDisplayHandler::new(tab_id, tx.clone()),
+        SolarLoadHandler::new(tab_id, tx.clone()),
+        SolarFindHandler::new(tab_id, tx.clone()),
+        SolarDownloadHandler::new(engine),
+        SolarPermissionHandler::new(tx.clone()),
+        SolarContextMenuHandler::new(tab_id, tx.clone()),
+        SolarRequestHandler::new(tab_id, tx),
+        Some(SolarRenderHandler::new(state)),
+    );
+    let browser_settings = BrowserSettings {
+        windowless_frame_rate: 60,
+        background_color: 0xFFFF_FFFF, // Opaque white default canvas for unstyled pages
+        ..BrowserSettings::default()
+    };
+    let target_url = CefString::from(url);
+
+    let ok = cef::browser_host_create_browser(
+        Some(&window_info),
+        Some(&mut client),
+        Some(&target_url),
+        Some(&browser_settings),
+        None,
+        None,
+    ) != 0;
+    if !ok
+        && let Ok(mut map) = osr_tabs_map().lock()
+    {
+        map.remove(&tab_id);
+    }
+    ok
+}
+
 fn with_tab_browser<R>(tab_id: TabId, f: impl FnOnce(&Browser) -> R) -> Option<R> {
-    let browser = BROWSERS_BY_TAB.with(|map| map.borrow().get(&tab_id).cloned())?;
+    let browser = browsers_map().lock().ok()?.get(&tab_id).cloned()?;
     Some(f(&browser))
 }
 
@@ -1534,8 +2150,21 @@ pub fn tab_zoom_reset(tab_id: TabId) {
 }
 
 pub fn respond_permission_prompt(id: u64, is_media: bool, allow: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        post_to_cef_ui(move || {
+            respond_permission_prompt_inner(id, is_media, allow);
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        respond_permission_prompt_inner(id, is_media, allow);
+    }
+}
+
+fn respond_permission_prompt_inner(id: u64, is_media: bool, allow: bool) {
     if is_media {
-        let entry = PENDING_MEDIA_PERMS.with(|map| map.borrow_mut().remove(&id));
+        let entry = media_perms_map().lock().ok().and_then(|mut m| m.remove(&id));
         if let Some((bits, cb)) = entry {
             if allow {
                 cb.cont(bits);
@@ -1545,7 +2174,7 @@ pub fn respond_permission_prompt(id: u64, is_media: bool, allow: bool) {
             schedule_pump_work(0);
         }
     } else {
-        let entry = PENDING_SITE_PERMS.with(|map| map.borrow_mut().remove(&id));
+        let entry = site_perms_map().lock().ok().and_then(|mut m| m.remove(&id));
         if let Some(cb) = entry {
             cb.cont(if allow {
                 PermissionRequestResult::ACCEPT
@@ -1561,23 +2190,43 @@ pub fn clear_browsing_cookies() -> bool {
     if !is_cef_initialized() {
         return false;
     }
-    if let Some(mgr) = cef::cookie_manager_get_global_manager(None) {
-        let ok = mgr.delete_cookies(None, None, None) != 0;
-        let _ = mgr.flush_store(None);
-        schedule_pump_work(0);
-        ok
-    } else {
-        false
+    #[cfg(target_os = "windows")]
+    {
+        post_to_cef_ui(|| {
+            if let Some(mgr) = cef::cookie_manager_get_global_manager(None) {
+                let _ = mgr.delete_cookies(None, None, None);
+                let _ = mgr.flush_store(None);
+            }
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(mgr) = cef::cookie_manager_get_global_manager(None) {
+            let ok = mgr.delete_cookies(None, None, None) != 0;
+            let _ = mgr.flush_store(None);
+            schedule_pump_work(0);
+            ok
+        } else {
+            false
+        }
     }
 }
 
 pub fn tab_close(tab_id: TabId) {
-    if let Some(browser) = BROWSERS_BY_TAB.with(|map| map.borrow().get(&tab_id).cloned())
+    let browser = browsers_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tab_id).cloned());
+    if let Some(browser) = browser
         && let Some(host) = browser.host()
     {
         detach_browser_ns_view(&browser);
         host.close_browser(1);
         schedule_pump_work(0);
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(mut map) = osr_tabs_map().lock() {
+        map.remove(&tab_id);
     }
 }
 
@@ -1619,6 +2268,7 @@ pub fn tab_show_dev_tools(tab_id: TabId) {
     });
 }
 
+#[cfg(target_os = "macos")]
 #[allow(dead_code)]
 pub fn make_app_appearance_name(dark: bool) -> Retained<NSString> {
     if dark {
@@ -1632,6 +2282,7 @@ pub fn make_app_appearance_name(dark: bool) -> Retained<NSString> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn resolve_cef_paths_detects_env_framework() {
         let tmp = std::env::temp_dir().join("solar-cef-path-test");
@@ -1649,6 +2300,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn resolve_cef_paths_prefers_app_bundle() {
         let tmp = std::env::temp_dir().join("solar-cef-bundle-test");
@@ -1668,6 +2320,36 @@ mod tests {
         let resolved = resolve_cef_paths_for_exe(&exe, None).unwrap();
         assert_eq!(resolved.main_bundle.as_deref(), Some(app.as_path()));
         assert_eq!(resolved.helper_executable.as_deref(), Some(helper.as_path()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_cef_paths_windows_finds_sibling_and_env_dll() {
+        let tmp = std::env::temp_dir().join(format!("solar-cef-win-test-{}", uuid::Uuid::new_v4()));
+        let dist = tmp.join("Solar");
+        let exe = dist.join("solar.exe");
+        let dll = dist.join("libcef.dll");
+        let helper = dist.join("solar-helper.exe");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(&exe, b"exe").unwrap();
+        std::fs::write(&dll, b"dll").unwrap();
+        std::fs::write(&helper, b"helper").unwrap();
+
+        let resolved = resolve_cef_paths_for_windows_exe(&exe, None).unwrap();
+        assert_eq!(resolved.framework_binary, dll);
+        assert_eq!(resolved.helper_executable.as_deref(), Some(helper.as_path()));
+
+        let env_dir = tmp.join("cef-env");
+        let env_release = env_dir.join("Release");
+        let env_dll = env_release.join("libcef.dll");
+        std::fs::create_dir_all(&env_release).unwrap();
+        std::fs::write(&env_dll, b"dll").unwrap();
+
+        let dev_exe = tmp.join("target/debug/solar.exe");
+        let resolved_env = resolve_cef_paths_for_windows_exe(&dev_exe, Some(&env_dir)).unwrap();
+        assert_eq!(resolved_env.framework_binary, env_dll);
+        assert_eq!(resolved_env.framework_dir, env_release);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

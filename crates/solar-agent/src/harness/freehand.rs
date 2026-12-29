@@ -132,12 +132,19 @@ impl FreehandHarness {
         let solar_mcp_bin = resolve_solar_mcp_binary()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let base_prompt = if cfg!(target_os = "windows") {
+            format!(
+                "{FREEHAND_SYSTEM_PROMPT}\n\nNote: On Windows, the `bash` tool executes commands via PowerShell (`pwsh`/`powershell.exe -NoProfile -NonInteractive -Command`). Use PowerShell syntax or invoke `$env:SOLAR_MCP_BIN`."
+            )
+        } else {
+            FREEHAND_SYSTEM_PROMPT.to_owned()
+        };
         let system_prompt = if config.use_feedback_optimization
             && let Some(pref) = FeedbackStore::load_default().build_preference_guidance(4)
         {
-            format!("{FREEHAND_SYSTEM_PROMPT}\n\n{pref}")
+            format!("{base_prompt}\n\n{pref}")
         } else {
-            FREEHAND_SYSTEM_PROMPT.to_owned()
+            base_prompt
         };
 
         let mut emitted_final = false;
@@ -323,9 +330,22 @@ async fn execute_freehand_bash(
 
     let mut cmd = match sandbox {
         FreehandSandboxMode::LocalWorkspace => {
-            let mut c = Command::new("/bin/bash");
-            c.arg("-lc").arg(command).current_dir(session_dir);
-            c
+            #[cfg(windows)]
+            {
+                let shell = crate::types::resolve_cli_binary("pwsh")
+                    .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+                let mut c = Command::new(shell);
+                c.args(["-NoProfile", "-NonInteractive", "-Command", command])
+                    .current_dir(session_dir)
+                    .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                let mut c = Command::new("/bin/bash");
+                c.arg("-lc").arg(command).current_dir(session_dir);
+                c
+            }
         }
         FreehandSandboxMode::DockerContainer { image } => {
             let mut c = Command::new("docker");
@@ -342,6 +362,8 @@ async fn execute_freehand_bash(
                 "-lc",
                 command,
             ]);
+            #[cfg(windows)]
+            c.creation_flags(0x0800_0000);
             c
         }
     };
@@ -405,7 +427,19 @@ fn kill_process_group(pid: Option<u32>) {
             let _ = kill(-(id as i32), 9);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(id) = pid
+        && id > 0
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &id.to_string()])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 }
 

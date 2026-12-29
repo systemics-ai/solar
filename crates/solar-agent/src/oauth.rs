@@ -511,13 +511,11 @@ fn fallback_models_for_provider(provider: ProviderKind) -> Vec<DiscoveredModel> 
 async fn discover_agy_cli_models() -> Result<Vec<DiscoveredModel>, String> {
     let agy_bin = resolve_cli_binary("agy")
         .ok_or_else(|| "Antigravity CLI (`agy`) not found.".to_owned())?;
-    let out = tokio::time::timeout(
-        Duration::from_secs(12),
-        tokio::process::Command::new(&agy_bin)
-            .arg("models")
-            .env("PATH", enriched_shell_path())
-            .output(),
-    )
+    let mut cmd = tokio::process::Command::new(&agy_bin);
+    cmd.arg("models").env("PATH", enriched_shell_path());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
     .await
     .map_err(|_| "Timed out discovering Antigravity models.".to_owned())?
     .map_err(|e| format!("Failed to run `agy models`: {e}"))?;
@@ -861,13 +859,11 @@ async fn start_gemini_antigravity_oauth_bridge() -> Result<OAuthLaunch, String> 
     let agy_bin = resolve_cli_binary("agy")
         .ok_or_else(|| "Antigravity CLI (`agy`) not installed".to_owned())?;
 
-    let models_out = tokio::time::timeout(
-        Duration::from_secs(12),
-        tokio::process::Command::new(&agy_bin)
-            .arg("models")
-            .env("PATH", enriched_shell_path())
-            .output(),
-    )
+    let mut cmd = tokio::process::Command::new(&agy_bin);
+    cmd.arg("models").env("PATH", enriched_shell_path());
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    let models_out = tokio::time::timeout(Duration::from_secs(12), cmd.output())
     .await
     .map_err(|_| "Timed out checking Antigravity OAuth session".to_owned())?
     .map_err(|e| format!("Failed to check Antigravity OAuth: {e}"))?;
@@ -902,14 +898,32 @@ async fn start_gemini_antigravity_oauth_bridge() -> Result<OAuthLaunch, String> 
 async fn start_kimi_device_oauth() -> Result<OAuthLaunch, String> {
     let http = reqwest::Client::new();
     let device_id = format!("solar-{}", Uuid::new_v4().simple());
+    let device_name = if cfg!(target_os = "windows") {
+        "Solar-Windows"
+    } else if cfg!(target_os = "macos") {
+        "Solar-macOS"
+    } else {
+        "Solar-Linux"
+    };
+    let device_model = format!(
+        "{}-{}",
+        if cfg!(target_os = "windows") {
+            "Windows"
+        } else if cfg!(target_os = "macos") {
+            "macOS"
+        } else {
+            std::env::consts::OS
+        },
+        std::env::consts::ARCH
+    );
     let resp = http
         .post("https://auth.kimi.com/api/oauth/device_authorization")
         .header("Accept", "application/json")
         .header("User-Agent", "KimiCLI/1.3.0")
         .header("X-Msh-Platform", KIMI_OAUTH_PLATFORM)
         .header("X-Msh-Version", KIMI_OAUTH_VERSION)
-        .header("X-Msh-Device-Name", "Solar-macOS")
-        .header("X-Msh-Device-Model", "macOS-arm64")
+        .header("X-Msh-Device-Name", device_name)
+        .header("X-Msh-Device-Model", &device_model)
         .header("X-Msh-Device-Id", &device_id)
         .form(&[("client_id", KIMI_OAUTH_CLIENT_ID)])
         .send()

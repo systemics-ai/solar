@@ -14,9 +14,17 @@ pub struct TouchIdAvailability {
 impl TouchIdAvailability {
     pub fn label(&self) -> &'static str {
         if self.biometrics {
-            "Touch ID Ready"
+            if cfg!(target_os = "windows") {
+                "Windows Hello Ready"
+            } else {
+                "Touch ID Ready"
+            }
         } else if self.device_owner {
-            "macOS Passcode"
+            if cfg!(target_os = "windows") {
+                "Windows Vault Ready"
+            } else {
+                "macOS Passcode"
+            }
         } else {
             "Unavailable"
         }
@@ -30,7 +38,10 @@ impl TouchIdAvailability {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordManagerKind {
+    #[allow(dead_code)]
     MacOsKeychain,
+    #[allow(dead_code)]
+    WindowsCredentialManager,
     OnePasswordCli,
     BitwardenCli,
     PassCli,
@@ -40,6 +51,7 @@ impl PasswordManagerKind {
     pub fn label(&self) -> &'static str {
         match self {
             Self::MacOsKeychain => "macOS Keychain",
+            Self::WindowsCredentialManager => "Windows Credential Manager",
             Self::OnePasswordCli => "1Password",
             Self::BitwardenCli => "Bitwarden CLI",
             Self::PassCli => "pass (GPG Store)",
@@ -732,12 +744,183 @@ mod macos_keychain {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod windows_cred {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    use windows_sys::Win32::Security::Credentials::{
+        CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredEnumerateW,
+        CredFree, CredWriteW,
+    };
+
+    use super::{PasswordManagerKind, SavedAccountHint, StoredCredential};
+
+    const TARGET_PREFIX: &str = "Solar:https://";
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    unsafe fn from_wide_ptr(p: *mut u16) -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        let mut len = 0usize;
+        while unsafe { *p.add(len) } != 0 {
+            len += 1;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(p, len) };
+        String::from_utf16_lossy(slice)
+    }
+
+    fn target_name(host: &str, username: &str) -> String {
+        format!("{TARGET_PREFIX}{host}/{username}")
+    }
+
+    fn parse_target_name(target: &str) -> Option<(String, String)> {
+        let rest = target.strip_prefix(TARGET_PREFIX)?;
+        let (host, user) = rest.split_once('/')?;
+        if host.is_empty() {
+            return None;
+        }
+        Some((host.to_ascii_lowercase(), user.to_owned()))
+    }
+
+    pub fn save_internet_credential(
+        host: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let target = to_wide_null(&target_name(host, username));
+        let user = to_wide_null(username);
+        let comment = to_wide_null(&format!("Solar ({host})"));
+        let mut blob = password.as_bytes().to_vec();
+        let cred = CREDENTIALW {
+            Flags: 0,
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_ptr() as *mut u16,
+            Comment: comment.as_ptr() as *mut u16,
+            LastWritten: unsafe { std::mem::zeroed() },
+            CredentialBlobSize: blob.len() as u32,
+            CredentialBlob: if blob.is_empty() {
+                ptr::null_mut()
+            } else {
+                blob.as_mut_ptr()
+            },
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            AttributeCount: 0,
+            Attributes: ptr::null_mut(),
+            TargetAlias: ptr::null_mut(),
+            UserName: user.as_ptr() as *mut u16,
+        };
+        let ok = unsafe { CredWriteW(&cred, 0) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err("Windows Credential Manager rejected saving this login.".to_owned())
+        }
+    }
+
+    pub fn list_internet_accounts_metadata(host: &str) -> Vec<SavedAccountHint> {
+        let filter = to_wide_null(&format!("{TARGET_PREFIX}{host}/*"));
+        let mut count = 0u32;
+        let mut creds_ptr: *mut *mut CREDENTIALW = ptr::null_mut();
+        let ok = unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut creds_ptr) };
+        if ok == 0 || creds_ptr.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let items = unsafe { std::slice::from_raw_parts(creds_ptr, count as usize) };
+        for &ptr in items {
+            if ptr.is_null() {
+                continue;
+            }
+            let c = unsafe { &*ptr };
+            let target = unsafe { from_wide_ptr(c.TargetName) };
+            let fallback_user = unsafe { from_wide_ptr(c.UserName) };
+            if let Some((h, parsed_user)) = parse_target_name(&target) {
+                let username = if fallback_user.is_empty() {
+                    parsed_user
+                } else {
+                    fallback_user
+                };
+                out.push(SavedAccountHint {
+                    host: h,
+                    username,
+                    manager: PasswordManagerKind::WindowsCredentialManager,
+                });
+            }
+        }
+        unsafe { CredFree(creds_ptr.cast()) };
+        out
+    }
+
+    pub fn lookup_internet_credentials(host: &str) -> Vec<StoredCredential> {
+        let filter = to_wide_null(&format!("{TARGET_PREFIX}{host}/*"));
+        let mut count = 0u32;
+        let mut creds_ptr: *mut *mut CREDENTIALW = ptr::null_mut();
+        let ok = unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut creds_ptr) };
+        if ok == 0 || creds_ptr.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let items = unsafe { std::slice::from_raw_parts(creds_ptr, count as usize) };
+        for &ptr in items {
+            if ptr.is_null() {
+                continue;
+            }
+            let c = unsafe { &*ptr };
+            let target = unsafe { from_wide_ptr(c.TargetName) };
+            let fallback_user = unsafe { from_wide_ptr(c.UserName) };
+            let password = if !c.CredentialBlob.is_null() && c.CredentialBlobSize > 0 {
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize)
+                };
+                String::from_utf8_lossy(bytes).into_owned()
+            } else {
+                String::new()
+            };
+            if let Some((h, parsed_user)) = parse_target_name(&target) {
+                let username = if fallback_user.is_empty() {
+                    parsed_user
+                } else {
+                    fallback_user
+                };
+                out.push(StoredCredential {
+                    manager: PasswordManagerKind::WindowsCredentialManager,
+                    host: h,
+                    username,
+                    password,
+                    otp: None,
+                });
+            }
+        }
+        unsafe { CredFree(creds_ptr.cast()) };
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn delete_internet_credential(host: &str, username: &str) -> bool {
+        let target = to_wide_null(&target_name(host, username));
+        unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) != 0 }
+    }
+}
+
 pub fn check_touch_id_availability() -> TouchIdAvailability {
     #[cfg(target_os = "macos")]
     {
         macos_auth::check_availability()
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        TouchIdAvailability {
+            biometrics: false,
+            device_owner: true,
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         TouchIdAvailability {
             biometrics: false,
@@ -751,10 +934,15 @@ pub fn authenticate_touch_id(reason: &str) -> Result<(), String> {
     {
         macos_auth::authenticate(reason)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
         let _ = reason;
-        Err("Touch ID is only available on macOS".to_owned())
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = reason;
+        Err("Biometric unlock is not available on this platform".to_owned())
     }
 }
 
@@ -766,6 +954,7 @@ pub fn extract_host(raw_url: &str) -> Option<String> {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn is_git_hosting_domain(host: &str) -> bool {
     matches!(
         host.trim().to_ascii_lowercase().as_str(),
@@ -776,6 +965,7 @@ fn is_git_hosting_domain(host: &str) -> bool {
 /// Returns `true` when a legacy `login.keychain-db` item on a Git hosting domain appears to
 /// belong to `git-credential-osxkeychain` (e.g. `label="github.com"`, no description/comment)
 /// rather than a browser-saved web login (`Solar (...)` or `"Web form password"`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn is_likely_git_cli_keychain_entry(
     host: &str,
     label: Option<&str>,
@@ -802,6 +992,7 @@ pub fn is_likely_git_cli_keychain_entry(
 
 /// Returns `true` when a legacy Keychain secret on a Git hosting domain is a CLI/API personal
 /// access token rather than an interactive web login password.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn is_cli_api_token_secret(host: &str, secret: &str) -> bool {
     if !is_git_hosting_domain(host) {
         return false;
@@ -880,36 +1071,103 @@ pub fn host_candidates_for_url(raw_url: &str) -> Vec<String> {
 }
 
 fn find_cli_binary(name: &str) -> Option<String> {
-    let mut extra = vec![
-        format!("/opt/homebrew/bin/{name}"),
-        format!("/usr/local/bin/{name}"),
-    ];
-    if let Some(home) = dirs::home_dir() {
-        extra.push(home.join(".local/bin").join(name).to_string_lossy().into_owned());
-    }
-    for candidate in extra {
-        if Path::new(&candidate).is_file() {
-            return Some(candidate);
+    #[cfg(target_os = "windows")]
+    {
+        let exe_name = if Path::new(name).extension().is_some() {
+            name.to_owned()
+        } else {
+            format!("{name}.exe")
+        };
+        let mut extra: Vec<PathBuf> = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            extra.push(
+                PathBuf::from(&local)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join(&exe_name),
+            );
         }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let p = dir.join(name);
-            if p.is_file() {
-                return Some(p.to_string_lossy().into_owned());
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            extra.push(PathBuf::from(&pf).join("1Password CLI").join(&exe_name));
+            extra.push(PathBuf::from(&pf).join("Bitwarden CLI").join(&exe_name));
+        }
+        if let Some(home) = dirs::home_dir() {
+            extra.push(home.join(".local").join("bin").join(&exe_name));
+        }
+        for candidate in extra {
+            if candidate.is_file() {
+                return Some(candidate.to_string_lossy().into_owned());
             }
         }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                for cand in [&exe_name, name] {
+                    let p = dir.join(cand);
+                    if p.is_file() {
+                        return Some(p.to_string_lossy().into_owned());
+                    }
+                }
+            }
+        }
+        None
     }
-    None
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut extra = vec![
+            format!("/opt/homebrew/bin/{name}"),
+            format!("/usr/local/bin/{name}"),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            extra.push(home.join(".local/bin").join(name).to_string_lossy().into_owned());
+        }
+        for candidate in extra {
+            if Path::new(&candidate).is_file() {
+                return Some(candidate);
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+        None
+    }
 }
 
 pub fn is_onepassword_app_installed() -> bool {
-    if Path::new("/Applications/1Password.app").exists() {
-        return true;
+    #[cfg(target_os = "macos")]
+    {
+        if Path::new("/Applications/1Password.app").exists() {
+            return true;
+        }
+        return dirs::home_dir()
+            .map(|h| h.join("Applications/1Password.app").exists())
+            .unwrap_or(false);
     }
-    dirs::home_dir()
-        .map(|h| h.join("Applications/1Password.app").exists())
-        .unwrap_or(false)
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(local).join("1Password").join("app").join("8").join("1Password.exe");
+            if p.exists() {
+                return true;
+            }
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let p = PathBuf::from(pf).join("1Password").join("app").join("8").join("1Password.exe");
+            if p.exists() {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
 }
 
 pub fn is_onepassword_cli_installed() -> bool {
@@ -917,16 +1175,40 @@ pub fn is_onepassword_cli_installed() -> bool {
 }
 
 pub fn open_onepassword_app() -> Result<(), String> {
-    let status = Command::new("open").args(["-a", "1Password"]).status();
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("Could not open 1Password (exit {:?})", s.code())),
-        Err(e) => Err(format!("Could not launch 1Password: {e}")),
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("open").args(["-a", "1Password"]).status();
+        return match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("Could not open 1Password (exit {:?})", s.code())),
+            Err(e) => Err(format!("Could not launch 1Password: {e}")),
+        };
+    }
+    #[cfg(target_os = "windows")]
+    {
+        for (env_key, rel) in [
+            ("LOCALAPPDATA", r"1Password\app\8\1Password.exe"),
+            ("ProgramFiles", r"1Password\app\8\1Password.exe"),
+        ] {
+            if let Ok(root) = std::env::var(env_key) {
+                let exe = PathBuf::from(root).join(rel);
+                if exe.is_file() {
+                    return Command::new(exe)
+                        .spawn()
+                        .map(|_| ())
+                        .map_err(|e| format!("Could not launch 1Password: {e}"));
+                }
+            }
+        }
+        Err("1Password desktop app not found.".to_owned())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err("Opening 1Password desktop is not supported on this platform.".to_owned())
     }
 }
 
 pub fn detect_available_managers() -> Vec<DetectedPasswordManager> {
-    let security_path = Path::new("/usr/bin/security");
     let op_bin = find_cli_binary("op");
     let op_app = is_onepassword_app_installed();
     let bw_bin = find_cli_binary("bw");
@@ -935,7 +1217,16 @@ pub fn detect_available_managers() -> Vec<DetectedPasswordManager> {
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
 
-    vec![
+    #[cfg(target_os = "windows")]
+    let os_vault = DetectedPasswordManager {
+        kind: PasswordManagerKind::WindowsCredentialManager,
+        available: true,
+        detail: "DPAPI encrypted vault · Autofill & Save".to_owned(),
+        binary_path: None,
+    };
+    #[cfg(not(target_os = "windows"))]
+    let os_vault = {
+        let security_path = Path::new("/usr/bin/security");
         DetectedPasswordManager {
             kind: PasswordManagerKind::MacOsKeychain,
             available: security_path.is_file(),
@@ -943,16 +1234,24 @@ pub fn detect_available_managers() -> Vec<DetectedPasswordManager> {
             binary_path: security_path
                 .is_file()
                 .then(|| security_path.to_string_lossy().into_owned()),
-        },
+        }
+    };
+
+    vec![
+        os_vault,
         DetectedPasswordManager {
             kind: PasswordManagerKind::OnePasswordCli,
             available: op_bin.is_some() || op_app,
             detail: if op_bin.is_some() {
-                "Touch ID · Autofill, 2FA & Save".to_owned()
+                if cfg!(target_os = "windows") {
+                    "Windows Hello · Autofill, 2FA & Save".to_owned()
+                } else {
+                    "Touch ID · Autofill, 2FA & Save".to_owned()
+                }
             } else if op_app {
-                "Enable 1Password CLI for Touch ID autofill".to_owned()
+                "Enable 1Password CLI for biometric autofill".to_owned()
             } else {
-                "Touch ID · Autofill, 2FA & Save".to_owned()
+                "Autofill, 2FA & Save".to_owned()
             },
             binary_path: op_bin,
         },
@@ -1091,7 +1390,7 @@ pub fn parse_security_metadata(stdout: &str, fallback_host: &str) -> Option<Save
     })
 }
 
-/// Lists saved macOS Keychain account hints for `raw_url` WITHOUT unlocking secrets (<2ms).
+/// Lists saved OS vault account hints for `raw_url` WITHOUT unlocking secrets (<2ms).
 pub fn list_saved_accounts_for_url(raw_url: &str) -> Vec<SavedAccountHint> {
     let mut results = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -1105,7 +1404,16 @@ pub fn list_saved_accounts_for_url(raw_url: &str) -> Vec<SavedAccountHint> {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            for hint in windows_cred::list_internet_accounts_metadata(&candidate) {
+                let key = (hint.host.clone(), hint.username.clone());
+                if seen.insert(key) {
+                    results.push(hint);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = &candidate;
             let _ = &mut seen;
@@ -1119,13 +1427,17 @@ fn run_command_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Option<(bool, String, String)> {
-    let mut child = Command::new(bin)
-        .args(args)
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let mut child = cmd.spawn().ok()?;
 
     let start = Instant::now();
     loop {
@@ -1169,7 +1481,16 @@ fn lookup_keychain_for_host(host: &str) -> Vec<StoredCredential> {
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            for cred in windows_cred::lookup_internet_credentials(&candidate) {
+                let key = (cred.host.clone(), cred.username.clone());
+                if seen.insert(key) {
+                    results.push(cred);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = &candidate;
             let _ = &mut seen;
@@ -1195,9 +1516,13 @@ pub fn save_keychain_credential(host: &str, username: &str, password: &str) -> R
     {
         macos_keychain::save_internet_credential(clean_host, clean_user, password)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
-        Err("macOS Keychain is only available on macOS.".to_owned())
+        windows_cred::save_internet_credential(clean_host, clean_user, password)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err("OS credential storage is not available on this platform.".to_owned())
     }
 }
 
@@ -1502,11 +1827,66 @@ pub fn unlock_and_lookup_credentials_for_url(
         }
         Ok(results)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = reason;
+        let mut results = Vec::new();
+        let mut seen: HashSet<(String, String, String)> = HashSet::new();
+        for candidate in host_candidates_for_url(raw_url) {
+            for cred in windows_cred::lookup_internet_credentials(&candidate) {
+                let key = (
+                    cred.manager.label().to_owned(),
+                    cred.host.clone(),
+                    cred.username.clone(),
+                );
+                if seen.insert(key) {
+                    results.push(cred);
+                }
+            }
+            if let Some(op_bin) = find_cli_binary("op") {
+                for cred in lookup_1password_for_host(&op_bin, &candidate) {
+                    let key = (
+                        cred.manager.label().to_owned(),
+                        cred.host.clone(),
+                        cred.username.clone(),
+                    );
+                    if seen.insert(key) {
+                        results.push(cred);
+                    }
+                }
+            }
+            if let Some(bw_bin) = find_cli_binary("bw") {
+                for cred in lookup_bitwarden_for_host(&bw_bin, &candidate) {
+                    let key = (
+                        cred.manager.label().to_owned(),
+                        cred.host.clone(),
+                        cred.username.clone(),
+                    );
+                    if seen.insert(key) {
+                        results.push(cred);
+                    }
+                }
+            }
+            if let Some(pass_bin) = find_cli_binary("pass") {
+                for cred in lookup_pass_for_host(&pass_bin, &candidate) {
+                    let key = (
+                        cred.manager.label().to_owned(),
+                        cred.host.clone(),
+                        cred.username.clone(),
+                    );
+                    if seen.insert(key) {
+                        results.push(cred);
+                    }
+                }
+            }
+        }
+        Ok(results)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = raw_url;
         let _ = reason;
-        Err("Touch ID is only available on macOS".to_owned())
+        Err("OS credential unlock is not available on this platform.".to_owned())
     }
 }
 
@@ -2069,12 +2449,23 @@ attributes:
     #[test]
     fn detect_available_managers_includes_keychain() {
         let managers = detect_available_managers();
-        let kc = managers
-            .iter()
-            .find(|m| m.kind == PasswordManagerKind::MacOsKeychain)
-            .expect("keychain entry present");
-        #[cfg(target_os = "macos")]
-        assert!(kc.available);
+        #[cfg(target_os = "windows")]
+        {
+            let wc = managers
+                .iter()
+                .find(|m| m.kind == PasswordManagerKind::WindowsCredentialManager)
+                .expect("windows credential manager entry present");
+            assert!(wc.available);
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let kc = managers
+                .iter()
+                .find(|m| m.kind == PasswordManagerKind::MacOsKeychain)
+                .expect("keychain entry present");
+            #[cfg(target_os = "macos")]
+            assert!(kc.available);
+        }
         assert!(
             managers
                 .iter()

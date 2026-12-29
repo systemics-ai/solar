@@ -5054,6 +5054,7 @@ dependencies = [
  "core-foundation",
  "dirs",
  "dispatch2",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "image",
@@ -5061,6 +5062,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "smallvec",
@@ -5072,6 +5074,7 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

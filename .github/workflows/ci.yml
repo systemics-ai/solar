@@ -36,4 +36,119 @@ jobs:
         run: bash scripts/fetch_cef.sh
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:CEF_PATH;$env:PATH"
+          cargo test --workspace
+
+  windows-build-and-installer:
+    name: Windows Build, Test & NSIS Installer
+    runs-on: windows-latest
+    env:
+      CEF_PATH: ${{ github.workspace }}\.cache\cef-158
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt, clippy
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.CEF_PATH }}
+          key: cef-158-windows-x64
+
+      - name: Ensure NSIS and Ninja are available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+          if (-not (Get-Command ninja.exe -ErrorAction SilentlyContinue)) {
+            $VsNinja = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio" -Recurse -Filter "ninja.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($VsNinja) {
+              Add-Content -Path $env:GITHUB_PATH -Value $VsNinja.DirectoryName
+            } else {
+              choco install ninja -y --no-progress
+            }
+          }
+
+      - name: Fetch CEF 158 (Windows x64)
+        shell: pwsh
+        run: pwsh scripts/fetch_cef.ps1
+
+      - name: Run workspace tests
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:CEF_PATH;$env:PATH"
+          cargo test --workspace
+
+      - name: Package Windows release & NSIS installer
+        shell: pwsh
+        run: pwsh scripts/package_windows.ps1 release
+
+      - name: Smoke-test solar-mcp.exe and silent NSIS install/uninstall
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $Mcp = "target\solar-windows\Solar\solar-mcp.exe"
+          $Req = @(
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci-check","version":"0.1"}}}',
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
+          ) -join "`n"
+          $Out = $Req | & $Mcp serve
+          $ToolCount = 0
+          foreach ($Line in ($Out -split "`r?`n")) {
+            if (-not $Line.Trim()) { continue }
+            $Msg = $Line | ConvertFrom-Json
+            if ($Msg.id -eq 2) { $ToolCount = @($Msg.result.tools).Count; break }
+          }
+          Write-Host "solar-mcp.exe tools/list count = $ToolCount"
+          if ($ToolCount -ne 17) { throw "Expected 17 MCP tools, got $ToolCount" }
+
+          $Setup = Get-ChildItem "target\solar-windows\Solar-*-setup.exe" | Select-Object -First 1
+          $Dest = "C:\SolarInstallTest"
+          if (Test-Path $Dest) { Remove-Item -Recurse -Force $Dest }
+          $Proc = Start-Process -FilePath $Setup.FullName -ArgumentList "/S /D=$Dest" -Wait -PassThru
+          if ($Proc.ExitCode -ne 0) { throw "Silent install failed with exit code $($Proc.ExitCode)" }
+          foreach ($Rel in @("solar.exe", "solar-helper.exe", "solar-mcp.exe", "libcef.dll", "icudtl.dat", "locales\en-US.pak", "Uninstall.exe")) {
+            $P = Join-Path $Dest $Rel
+            if (-not (Test-Path $P)) { throw "Installed file missing: $P" }
+          }
+          $Un = Start-Process -FilePath (Join-Path $Dest "Uninstall.exe") -ArgumentList "/S _?=$Dest" -Wait -PassThru
+          if ($Un.ExitCode -ne 0) { throw "Silent uninstall failed with exit code $($Un.ExitCode)" }
+          if (Test-Path (Join-Path $Dest "solar.exe")) { throw "Uninstall left solar.exe behind" }
+          Remove-Item -Recurse -Force $Dest -ErrorAction SilentlyContinue
+
+      - name: Export compiled D3D11 HLSL shaders for cross-compilation
+        shell: pwsh
+        run: |
+          $ShaderOut = "target\d3d11-shaders"
+          New-Item -ItemType Directory -Force -Path $ShaderOut | Out-Null
+          Get-ChildItem "target\release\build\gpui_renderer_d3d11-*\out\*.cso" | ForEach-Object {
+            Copy-Item -Force $_.FullName (Join-Path $ShaderOut $_.Name)
+          }
+          Get-ChildItem $ShaderOut
+
+      - name: Upload Windows installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: solar-windows-x64
+          path: |
+            target/solar-windows/Solar-*-setup.exe
+            target/solar-windows/Solar-*-portable.zip
+            target/solar-windows/SHA256SUMS-windows.txt
+
+      - name: Upload precompiled D3D11 HLSL shaders (.cso)
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpui-d3d11-shaders-x64
+          path: target/d3d11-shaders/*.cso

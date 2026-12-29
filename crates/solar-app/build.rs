@@ -1,4 +1,12 @@
 fn main() {
-    // Nothing to compile; the file exists so the crate can ship bundle resources
-    // (Info.plist, AppIcon.icns) alongside its sources without extra wiring.
+    println!("cargo::rerun-if-changed=Resources/solar.rc");
+    println!("cargo::rerun-if-changed=Resources/AppIcon.ico");
+
+    // Embed app icon and VERSIONINFO on Windows targets only.
+    // Do NOT add an RT_MANIFEST resource — gpui already embeds 1 RT_MANIFEST.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        embed_resource::compile("Resources/solar.rc", embed_resource::NONE)
+            .manifest_optional()
+            .unwrap();
+    }
 }

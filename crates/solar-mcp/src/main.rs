@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -101,7 +102,12 @@ impl SolarBridge {
         }
 
         Err(anyhow!(
-            "Solar Browser is not running (no live CDP endpoint found in SOLAR_CDP_URL, ~/Library/Application Support/Solar/runtime.json, or active Solar Chrome host). Launch Solar.app first."
+            "Solar Browser is not running (no live CDP endpoint found in SOLAR_CDP_URL, {}, or active Solar Chrome host). Launch Solar first.",
+            if cfg!(target_os = "windows") {
+                r"%LOCALAPPDATA%\Solar\runtime.json"
+            } else {
+                "~/Library/Application Support/Solar/runtime.json"
+            }
         ))
     }
 
@@ -1019,11 +1025,13 @@ impl SolarBridge {
                     self.snapshot(step_tid.as_deref(), max_el).await
                 }
                 "screenshot" => {
+                    let default_shot = std::env::temp_dir().join("solar-ui-test.png");
                     let out_path = step
                         .get("path")
                         .and_then(Value::as_str)
-                        .unwrap_or("/tmp/solar-ui-test.png");
-                    let (png, ms) = self.screenshot(Some(out_path), step_tid.as_deref()).await?;
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| default_shot.to_string_lossy().into_owned());
+                    let (png, ms) = self.screenshot(Some(&out_path), step_tid.as_deref()).await?;
                     Ok(json!({ "path": out_path, "bytes": png.len(), "elapsed_ms": ms }))
                 }
                 other => Err(anyhow!("Unknown step action: {other}")),
@@ -1218,15 +1226,18 @@ fn parse_cli_flags(args: &[String]) -> Result<CliFlags> {
 }
 
 fn detect_solar_debug_port_from_ps() -> Option<u16> {
-    let out = Command::new("ps").args(["-axo", "command="]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if line.contains("Solar/Profiles") && line.contains("--remote-debugging-port=") {
-            for tok in line.split_whitespace() {
-                if let Some(port_str) = tok.strip_prefix("--remote-debugging-port=")
-                    && let Ok(port) = port_str.parse::<u16>()
-                {
-                    return Some(port);
+    #[cfg(unix)]
+    {
+        let out = Command::new("ps").args(["-axo", "command="]).output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            if line.contains("Solar/Profiles") && line.contains("--remote-debugging-port=") {
+                for tok in line.split_whitespace() {
+                    if let Some(port_str) = tok.strip_prefix("--remote-debugging-port=")
+                        && let Ok(port) = port_str.parse::<u16>()
+                    {
+                        return Some(port);
+                    }
                 }
             }
         }
@@ -1857,11 +1868,13 @@ async fn run_ui_test_suite(path: &str) -> Result<()> {
                 bridge.close_tab(tid).await
             }
             "screenshot" => {
+                let default_shot = std::env::temp_dir().join("solar-ui-test.png");
                 let out_path = step
                     .get("path")
                     .and_then(Value::as_str)
-                    .unwrap_or("/tmp/solar-ui-test.png");
-                let (png, ms) = bridge.screenshot(Some(out_path), None).await?;
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| default_shot.to_string_lossy().into_owned());
+                let (png, ms) = bridge.screenshot(Some(&out_path), None).await?;
                 Ok(json!({ "path": out_path, "bytes": png.len(), "elapsed_ms": ms }))
             }
             other => Err(anyhow!("Unknown test action: {other}")),
@@ -2027,13 +2040,14 @@ async fn main() -> Result<()> {
         }
         Some("screenshot") => {
             let flags = parse_cli_flags(&args[2..])?;
+            let default_shot = std::env::temp_dir().join("solar-screenshot.png");
             let out_path = flags
                 .positionals
                 .first()
-                .map(String::as_str)
-                .unwrap_or("/tmp/solar-screenshot.png");
+                .cloned()
+                .unwrap_or_else(|| default_shot.to_string_lossy().into_owned());
             let mut b = SolarBridge::connect().await?;
-            let (png, ms) = b.screenshot(Some(out_path), flags.target.as_deref()).await?;
+            let (png, ms) = b.screenshot(Some(&out_path), flags.target.as_deref()).await?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({

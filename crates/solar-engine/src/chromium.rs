@@ -56,24 +56,43 @@ pub fn discover_chromium_binary() -> Option<PathBuf> {
         }
     }
 
-    let candidates = [
-        // macOS
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/Applications/Arc.app/Contents/MacOS/Arc",
-        // Linux
-        "/usr/bin/google-chrome",
-        "/usr/bin/chromium",
-        "/usr/bin/chromium-browser",
-    ];
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
+            if let Ok(root) = std::env::var(env_key) {
+                let base = PathBuf::from(root);
+                candidates.push(base.join(r"Google\Chrome\Application\chrome.exe"));
+                candidates.push(base.join(r"Google\Chrome SxS\Application\chrome.exe"));
+                candidates.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
+                candidates.push(base.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"));
+                candidates.push(base.join(r"Chromium\Application\chrome.exe"));
+            }
+        }
+        return candidates.into_iter().find(|path| path.exists());
+    }
 
-    candidates
-        .iter()
-        .map(PathBuf::from)
-        .find(|path| path.exists())
+    #[cfg(not(target_os = "windows"))]
+    {
+        let candidates = [
+            // macOS
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Arc.app/Contents/MacOS/Arc",
+            // Linux
+            "/usr/bin/google-chrome",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+        ];
+
+        candidates
+            .iter()
+            .map(PathBuf::from)
+            .find(|path| path.exists())
+    }
 }
 
 pub fn profile_directory(profile_name: &str) -> PathBuf {
@@ -90,59 +109,74 @@ pub fn profile_directory(profile_name: &str) -> PathBuf {
 /// If an orphaned Solar Chromium process is still holding the lock (e.g. after a hard crash),
 /// terminate only that Solar-owned process before clearing the lock files.
 fn clear_stale_profile_lock(profile_dir: &Path) {
-    let lock_path = profile_dir.join("SingletonLock");
-    let Ok(target) = std::fs::read_link(&lock_path) else {
-        return;
-    };
-    let target_str = target.to_string_lossy();
-    let pid = target_str
-        .rsplit('-')
-        .next()
-        .and_then(|s| s.parse::<u32>().ok());
+    #[cfg(unix)]
+    {
+        let lock_path = profile_dir.join("SingletonLock");
+        let Ok(target) = std::fs::read_link(&lock_path) else {
+            return;
+        };
+        let target_str = target.to_string_lossy();
+        let pid = target_str
+            .rsplit('-')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok());
 
-    if let Some(pid) = pid {
-        let profile_marker = profile_dir.to_string_lossy().to_string();
-        if let Ok(output) = Command::new("ps")
-            .args(["-p", &pid.to_string(), "-o", "command="])
-            .output()
-        {
-            let cmdline = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !cmdline.is_empty() {
-                if cmdline.contains(&profile_marker) {
-                    warn!(
-                        pid,
-                        profile = %profile_dir.display(),
-                        "Terminating orphaned Solar Chromium host holding profile lock"
-                    );
-                    let _ = Command::new("kill")
-                        .args(["-TERM", &pid.to_string()])
-                        .status();
-                    std::thread::sleep(Duration::from_millis(250));
-                    let still_alive = Command::new("kill")
-                        .args(["-0", &pid.to_string()])
-                        .status()
-                        .map(|s| s.success())
-                        .unwrap_or(false);
-                    if still_alive {
+        if let Some(pid) = pid {
+            let profile_marker = profile_dir.to_string_lossy().to_string();
+            if let Ok(output) = Command::new("ps")
+                .args(["-p", &pid.to_string(), "-o", "command="])
+                .output()
+            {
+                let cmdline = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if !cmdline.is_empty() {
+                    if cmdline.contains(&profile_marker) {
+                        warn!(
+                            pid,
+                            profile = %profile_dir.display(),
+                            "Terminating orphaned Solar Chromium host holding profile lock"
+                        );
                         let _ = Command::new("kill")
-                            .args(["-KILL", &pid.to_string()])
+                            .args(["-TERM", &pid.to_string()])
                             .status();
-                        std::thread::sleep(Duration::from_millis(120));
+                        std::thread::sleep(Duration::from_millis(250));
+                        let still_alive = Command::new("kill")
+                            .args(["-0", &pid.to_string()])
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        if still_alive {
+                            let _ = Command::new("kill")
+                                .args(["-KILL", &pid.to_string()])
+                                .status();
+                            std::thread::sleep(Duration::from_millis(120));
+                        }
+                    } else {
+                        // PID was recycled by another unrelated process; treat lock as stale.
+                        info!(
+                            pid,
+                            "SingletonLock PID belongs to unrelated process; clearing stale lock"
+                        );
                     }
-                } else {
-                    // PID was recycled by another unrelated process; treat lock as stale.
-                    info!(
-                        pid,
-                        "SingletonLock PID belongs to unrelated process; clearing stale lock"
-                    );
                 }
             }
         }
+
+        for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+            let _ = std::fs::remove_file(profile_dir.join(name));
+        }
     }
 
-    for name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
-        let _ = std::fs::remove_file(profile_dir.join(name));
+    #[cfg(windows)]
+    {
+        // On Windows, a live Chromium process holds an exclusive share lock on `lockfile`,
+        // so `remove_file` safely returns Err(PermissionDenied) without disturbing it.
+        for name in ["lockfile", "SingletonLock", "SingletonSocket", "SingletonCookie"] {
+            let _ = std::fs::remove_file(profile_dir.join(name));
+        }
     }
+
+    #[cfg(not(any(unix, windows)))]
+    let _ = profile_dir;
 }
 
 fn find_free_port() -> Result<u16, EngineError> {
@@ -203,6 +237,11 @@ impl ChromiumHost {
 
         if config.headless {
             cmd.arg("--headless=new");
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
         }
 
         cmd.arg("about:blank");
