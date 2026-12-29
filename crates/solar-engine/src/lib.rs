@@ -8,8 +8,9 @@ pub use chromium::{ChromiumConfig, ChromiumHost, EngineError, discover_chromium_
 pub use frame::ViewportFrame;
 pub use solar_cdp::{KeyEventType, MouseButtonKind, MouseEventType};
 pub use tabs::{
-    InteractiveElement, PageContext, PageLink, TabId, TabInfo, TabLifecycle,
-    normalize_omnibox_input,
+    InteractiveElement, PageContext, PageLink, TabColor, TabGroup, TabGroupId, TabId, TabInfo,
+    TabLifecycle, auto_name_and_color_for_tabs, normalize_omnibox_input,
+    normalize_tab_strip_order, tabs_to_close_left, tabs_to_close_others, tabs_to_close_right,
 };
 
 #[cfg(test)]
@@ -104,6 +105,9 @@ mod tests {
             session_id: None,
             last_active_at: chrono::Utc::now(),
             pinned: false,
+            muted: false,
+            color: None,
+            group_id: None,
         };
         let tid = tab.id;
         engine.sync_native_tabs(vec![tab], Some(tid)).await;

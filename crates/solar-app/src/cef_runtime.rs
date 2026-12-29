@@ -2121,6 +2121,15 @@ pub fn tab_reload_ignore_cache(tab_id: TabId) {
     });
 }
 
+pub fn tab_set_muted(tab_id: TabId, muted: bool) {
+    with_tab_browser(tab_id, |browser| {
+        if let Some(host) = browser.host() {
+            host.set_audio_muted(i32::from(muted));
+            schedule_pump_work(0);
+        }
+    });
+}
+
 pub fn tab_print(tab_id: TabId) {
     with_tab_browser(tab_id, |browser| {
         if let Some(host) = browser.host() {
