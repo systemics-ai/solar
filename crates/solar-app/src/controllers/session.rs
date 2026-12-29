@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::fs::{OpenOptions, create_dir_all};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use solar_engine::{TabColor, TabGroup, TabGroupId, TabId, TabInfo};
 
 const MAX_SAVED_TABS: usize = 30;
 const MAX_HISTORY_ENTRIES: usize = 500;
@@ -13,12 +15,22 @@ const MAX_RECENTLY_CLOSED: usize = 25;
 pub struct SavedTabEntry {
     pub url: String,
     pub title: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub color: Option<TabColor>,
+    #[serde(default)]
+    pub group_id: Option<TabGroupId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedSession {
     pub tabs: Vec<SavedTabEntry>,
     pub active_index: usize,
+    #[serde(default)]
+    pub groups: Vec<TabGroup>,
 }
 
 impl SavedSession {
@@ -40,11 +52,15 @@ impl SavedSession {
                 if s.active_index >= s.tabs.len() {
                     s.active_index = 0;
                 }
+                let referenced: HashSet<TabGroupId> =
+                    s.tabs.iter().filter_map(|t| t.group_id).collect();
+                s.groups.retain(|g| referenced.contains(&g.id));
                 s
             })
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn from_tabs(tabs: &[(String, String)], active_index: usize) -> Self {
         let mut filtered: Vec<SavedTabEntry> = tabs
             .iter()
@@ -53,18 +69,71 @@ impl SavedSession {
             .map(|(url, title)| SavedTabEntry {
                 url: url.clone(),
                 title: title.clone(),
+                pinned: false,
+                muted: false,
+                color: None,
+                group_id: None,
             })
             .collect();
         if filtered.is_empty() {
             filtered.push(SavedTabEntry {
                 url: "solar://newtab".into(),
                 title: "Start Page".into(),
+                pinned: false,
+                muted: false,
+                color: None,
+                group_id: None,
             });
         }
         let clamped_active = active_index.min(filtered.len().saturating_sub(1));
         Self {
             tabs: filtered,
             active_index: clamped_active,
+            groups: Vec::new(),
+        }
+    }
+
+    pub fn from_tab_infos(
+        tabs: &[TabInfo],
+        groups: &[TabGroup],
+        active_tab: Option<TabId>,
+    ) -> Self {
+        let mut filtered = Vec::new();
+        let mut active_index = 0usize;
+        for tab in tabs.iter().filter(|t| is_persistable_tab_url(&t.url)).take(MAX_SAVED_TABS) {
+            if Some(tab.id) == active_tab {
+                active_index = filtered.len();
+            }
+            filtered.push(SavedTabEntry {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                pinned: tab.pinned,
+                muted: tab.muted,
+                color: tab.color,
+                group_id: if tab.pinned { None } else { tab.group_id },
+            });
+        }
+        if filtered.is_empty() {
+            filtered.push(SavedTabEntry {
+                url: "solar://newtab".into(),
+                title: "Start Page".into(),
+                pinned: false,
+                muted: false,
+                color: None,
+                group_id: None,
+            });
+            active_index = 0;
+        }
+        let referenced: HashSet<TabGroupId> = filtered.iter().filter_map(|t| t.group_id).collect();
+        let kept_groups = groups
+            .iter()
+            .filter(|g| referenced.contains(&g.id))
+            .cloned()
+            .collect();
+        Self {
+            tabs: filtered,
+            active_index,
+            groups: kept_groups,
         }
     }
 
@@ -282,5 +351,80 @@ mod tests {
         hist.clear_all();
         assert!(hist.entries.is_empty());
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn session_roundtrip_preserves_tab_groups_colors_and_pins() {
+        let tmp = std::env::temp_dir().join(format!("solar-session-grp-{}.json", uuid::Uuid::new_v4()));
+        let g_keep = TabGroup {
+            id: TabGroupId::new(),
+            name: "Dev".into(),
+            color: TabColor::Blue,
+            collapsed: true,
+        };
+        let g_unused = TabGroup {
+            id: TabGroupId::new(),
+            name: "Unused".into(),
+            color: TabColor::Red,
+            collapsed: false,
+        };
+        let t_pin = TabInfo {
+            id: TabId::new(),
+            title: "Docs".into(),
+            url: "https://docs.rs".into(),
+            is_loading: false,
+            lifecycle: solar_engine::TabLifecycle::Background,
+            target_id: None,
+            session_id: None,
+            last_active_at: Utc::now(),
+            pinned: true,
+            muted: true,
+            color: Some(TabColor::Cyan),
+            group_id: Some(g_keep.id),
+        };
+        let t_skip = TabInfo {
+            id: TabId::new(),
+            title: "Data".into(),
+            url: "data:text/html,hi".into(),
+            is_loading: false,
+            lifecycle: solar_engine::TabLifecycle::Background,
+            target_id: None,
+            session_id: None,
+            last_active_at: Utc::now(),
+            pinned: false,
+            muted: false,
+            color: None,
+            group_id: Some(g_unused.id),
+        };
+        let t_grp = TabInfo {
+            id: TabId::new(),
+            title: "GitHub".into(),
+            url: "https://github.com".into(),
+            is_loading: false,
+            lifecycle: solar_engine::TabLifecycle::Active,
+            target_id: None,
+            session_id: None,
+            last_active_at: Utc::now(),
+            pinned: false,
+            muted: false,
+            color: Some(TabColor::Purple),
+            group_id: Some(g_keep.id),
+        };
+        let saved = SavedSession::from_tab_infos(
+            &[t_pin, t_skip, t_grp.clone()],
+            &[g_keep.clone(), g_unused],
+            Some(t_grp.id),
+        );
+        assert_eq!(saved.tabs.len(), 2);
+        assert_eq!(saved.active_index, 1);
+        assert!(saved.tabs[0].pinned && saved.tabs[0].muted && saved.tabs[0].group_id.is_none());
+        assert_eq!(saved.tabs[0].color, Some(TabColor::Cyan));
+        assert_eq!(saved.tabs[1].group_id, Some(g_keep.id));
+        assert_eq!(saved.groups, vec![g_keep]);
+        saved.save_to(&tmp);
+
+        let loaded = SavedSession::load_from(&tmp);
+        assert_eq!(loaded, saved);
+        let _ = std::fs::remove_file(&tmp);
     }
 }

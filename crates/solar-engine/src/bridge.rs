@@ -123,6 +123,9 @@ impl BrowserEngine {
             session_id: None,
             last_active_at: Utc::now(),
             pinned: false,
+            muted: false,
+            color: None,
+            group_id: None,
         };
         let active_id = first_tab.id;
         let (frame_tx, _) = watch::channel(None);
@@ -841,6 +844,9 @@ impl BrowserEngine {
             session_id: None,
             last_active_at: Utc::now(),
             pinned: false,
+            muted: false,
+            color: None,
+            group_id: None,
         };
         let tab_id = tab.id;
 
@@ -905,6 +911,9 @@ impl BrowserEngine {
                     session_id: None,
                     last_active_at: Utc::now(),
                     pinned: false,
+                    muted: false,
+                    color: None,
+                    group_id: None,
                 };
                 let fid = fallback.id;
                 guard.tabs.push(fallback);

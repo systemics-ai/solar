@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, Hsla, KeyDownEvent,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, RenderImage, ScrollEvent,
-    ScrollHandle, Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, actions, div, img, point, prelude::*, px, size, svg,
+    App, Bounds, ClipboardItem, Context, DragMoveEvent, Entity, FocusHandle, Focusable, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    RenderImage, ScrollEvent, ScrollHandle, Task, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, div, img, point, prelude::*,
+    px, rgb, rgba, size, svg,
 };
 #[cfg(target_os = "macos")]
 use gpui::{BorderStyle, ContentMask, Corners, Edges, NativeView, PaintQuad, canvas};
@@ -24,7 +25,9 @@ use solar_agent::{
 };
 use solar_engine::{
     BrowserEngine, ChromiumConfig, EngineStatus, MouseButtonKind, MouseEventType, NativeCommand,
-    TabId, TabInfo, TabLifecycle, normalize_omnibox_input,
+    TabColor, TabGroup, TabGroupId, TabId, TabInfo, TabLifecycle, auto_name_and_color_for_tabs,
+    normalize_omnibox_input, normalize_tab_strip_order, tabs_to_close_left, tabs_to_close_others,
+    tabs_to_close_right,
 };
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
@@ -188,6 +191,64 @@ struct NativeTabView {
     last_size: (u32, u32, u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabMenuTarget {
+    Tab(TabId),
+    Group(TabGroupId),
+}
+
+#[derive(Debug, Clone)]
+struct TabContextMenuState {
+    target: TabMenuTarget,
+    anchor: Point<Pixels>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabDropHint {
+    InsertBefore(TabId),
+    GroupWith(TabId),
+    InsertAfter(TabId),
+    JoinGroup(TabGroupId),
+}
+
+#[derive(Debug, Clone)]
+struct DraggedTab {
+    tab_id: TabId,
+    title: String,
+    swatch_rgb: Option<u32>,
+    theme_mode: ThemeMode,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = SolarTheme::for_mode(self.theme_mode);
+        let label: String = self.title.chars().take(24).collect();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(px(26.0))
+            .max_w(px(200.0))
+            .px(px(10.0))
+            .gap(px(6.0))
+            .rounded(theme.radius_pill())
+            .bg(theme.overlay_glass)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow(theme.glass_popover_shadow())
+            .when_some(self.swatch_rgb, |el, color_rgb| {
+                el.child(div().size(px(7.0)).rounded_full().bg(rgb(color_rgb)))
+            })
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(11.5))
+                    .text_color(theme.text_primary)
+                    .child(label),
+            )
+    }
+}
+
 pub struct SolarBrowser {
     runtime: Arc<Runtime>,
     engine: BrowserEngine,
@@ -206,9 +267,13 @@ pub struct SolarBrowser {
     endpoint_key_input: Entity<SolarTextInput>,
     password_user_input: Entity<SolarTextInput>,
     password_secret_input: Entity<SolarTextInput>,
+    group_name_input: Entity<SolarTextInput>,
     theme_mode: ThemeMode,
     theme_pinned: bool,
     tabs: Vec<TabInfo>,
+    tab_groups: Vec<TabGroup>,
+    tab_context_menu: Option<TabContextMenuState>,
+    tab_drop_hint: Option<TabDropHint>,
     active_tab: Option<TabId>,
     native_mode: bool,
     native_tabs: HashMap<TabId, NativeTabView>,
@@ -434,6 +499,17 @@ impl SolarBrowser {
             )
             .with_masked(true)
         });
+        let group_name_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Group name…",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(12.0),
+                cx,
+            )
+        });
 
         cx.observe_window_appearance(window, |this, window, cx| {
             if !this.theme_pinned {
@@ -514,6 +590,26 @@ impl SolarBrowser {
         cx.subscribe(&password_user_input, |this, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Cancelled) {
                 this.close_passwords_panel(cx);
+            }
+        })
+        .detach();
+
+        cx.subscribe(&group_name_input, |this, _, event: &TextInputEvent, cx| match event {
+            TextInputEvent::Changed(name) => {
+                if let Some(TabContextMenuState {
+                    target: TabMenuTarget::Group(gid),
+                    ..
+                }) = this.tab_context_menu
+                    && let Some(group) = this.tab_groups.iter_mut().find(|g| g.id == gid)
+                {
+                    group.name = name.clone();
+                    this.persist_session();
+                    cx.notify();
+                }
+            }
+            TextInputEvent::Submitted(_) | TextInputEvent::Cancelled => {
+                this.tab_context_menu = None;
+                cx.notify();
             }
         })
         .detach();
@@ -950,6 +1046,9 @@ impl SolarBrowser {
                 session_id: None,
                 last_active_at: Utc::now(),
                 pinned: false,
+                muted: false,
+                color: None,
+                group_id: None,
             };
             let id = fresh.id;
             (vec![fresh], Some(id))
@@ -976,9 +1075,13 @@ impl SolarBrowser {
             endpoint_key_input,
             password_user_input,
             password_secret_input,
+            group_name_input,
             theme_mode: initial_mode,
             theme_pinned: forced_theme.is_some(),
             tabs: initial_tabs,
+            tab_groups: Vec::new(),
+            tab_context_menu: None,
+            tab_drop_hint: None,
             active_tab: initial_active,
             native_mode,
             native_tabs: HashMap::new(),
@@ -1103,10 +1206,15 @@ impl SolarBrowser {
                 target_id: None,
                 session_id: None,
                 last_active_at: Utc::now(),
-                pinned: false,
+                pinned: entry.pinned,
+                muted: entry.muted,
+                color: entry.color,
+                group_id: if entry.pinned { None } else { entry.group_id },
             });
         }
         self.tabs = restored_tabs;
+        self.tab_groups = session.groups;
+        self.normalize_tabs();
         self.active_tab = active_id;
         let display = self
             .current_active_tab()
@@ -1129,16 +1237,7 @@ impl SolarBrowser {
         if self.is_secondary_window {
             return;
         }
-        let entries: Vec<(String, String)> = self
-            .tabs
-            .iter()
-            .map(|t| (t.url.clone(), t.title.clone()))
-            .collect();
-        let active_idx = self
-            .active_tab
-            .and_then(|aid| self.tabs.iter().position(|t| t.id == aid))
-            .unwrap_or(0);
-        SavedSession::from_tabs(&entries, active_idx).save_default();
+        SavedSession::from_tab_infos(&self.tabs, &self.tab_groups, self.active_tab).save_default();
     }
 
     fn theme(&self) -> SolarTheme {
@@ -1529,6 +1628,9 @@ impl SolarBrowser {
                     session_id: None,
                     last_active_at: Utc::now(),
                     pinned: false,
+                    muted: false,
+                    color: None,
+                    group_id: None,
                 });
                 if activate {
                     self.active_tab = Some(tab_id);
@@ -2049,6 +2151,9 @@ impl SolarBrowser {
                 session_id: None,
                 last_active_at: Utc::now(),
                 pinned: false,
+                muted: false,
+                color: None,
+                group_id: None,
             });
             self.active_tab = Some(tab_id);
             let omnibox_text = if dest == "solar://newtab" {
@@ -2096,6 +2201,9 @@ impl SolarBrowser {
                         session_id: None,
                         last_active_at: Utc::now(),
                         pinned: false,
+                        muted: false,
+                        color: None,
+                        group_id: None,
                     };
                     self.active_tab = Some(fallback.id);
                     self.tabs.push(fallback);
@@ -2132,16 +2240,24 @@ impl SolarBrowser {
 
     fn switch_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
         self.inline_autofill = None;
+        self.tab_context_menu = None;
         if self.native_mode {
             let mut target_url = None;
+            let mut target_group = None;
             for t in &mut self.tabs {
                 if t.id == tab_id {
                     t.lifecycle = TabLifecycle::Active;
                     t.last_active_at = Utc::now();
                     target_url = Some(t.url.clone());
+                    target_group = t.group_id;
                 } else if t.lifecycle == TabLifecycle::Active {
                     t.lifecycle = TabLifecycle::Background;
                 }
+            }
+            if let Some(gid) = target_group
+                && let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid)
+            {
+                g.collapsed = false;
             }
             self.active_tab = Some(tab_id);
             if let Some(url) = target_url {
@@ -2254,6 +2370,7 @@ impl SolarBrowser {
             &self.endpoint_key_input,
             &self.password_user_input,
             &self.password_secret_input,
+            &self.group_name_input,
         ] {
             input.update(cx, |i, cx| {
                 i.set_colors(
@@ -2370,11 +2487,47 @@ impl SolarBrowser {
 
     /// Detach the active tab into its own window with an isolated `BrowserEngine` handle.
     fn detach_active_tab(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.current_active_tab().cloned() else {
+        if let Some(tab_id) = self.active_tab {
+            self.detach_tab(tab_id, cx);
+        }
+    }
+
+    fn detach_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id).cloned() else {
             return;
         };
         let url = tab.url.clone();
-        let tab_id = tab.id;
+        self.spawn_detached_window(vec![(url, tab.title.clone())], cx);
+        if self.tabs.len() > 1 {
+            self.close_tab(tab_id, cx);
+        }
+    }
+
+    fn detach_group(&mut self, group_id: TabGroupId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let members: Vec<(TabId, String, String)> = self
+            .tabs
+            .iter()
+            .filter(|t| t.group_id == Some(group_id))
+            .map(|t| (t.id, t.url.clone(), t.title.clone()))
+            .collect();
+        if members.is_empty() {
+            return;
+        }
+        let urls: Vec<(String, String)> = members
+            .iter()
+            .map(|(_, url, title)| (url.clone(), title.clone()))
+            .collect();
+        self.spawn_detached_window(urls, cx);
+        let ids: Vec<TabId> = members.into_iter().map(|(id, _, _)| id).collect();
+        self.close_tabs_batch(ids, None, cx);
+    }
+
+    fn spawn_detached_window(&mut self, pages: Vec<(String, String)>, cx: &mut Context<Self>) {
+        if pages.is_empty() {
+            return;
+        }
         let rt = Arc::clone(&self.runtime);
         let detached_engine = if self.native_mode {
             let status = self.engine_status.clone();
@@ -2414,8 +2567,14 @@ impl SolarBrowser {
                         window,
                         cx,
                     );
-                    if url != "solar://newtab" {
-                        browser.open_initial_url(url, window, cx);
+                    for (idx, (url, _)) in pages.into_iter().enumerate() {
+                        if idx == 0 {
+                            if url != "solar://newtab" {
+                                browser.open_initial_url(url, window, cx);
+                            }
+                        } else {
+                            browser.open_new_tab(&url, cx);
+                        }
                     }
                     browser.focus_handle(cx).focus(window, cx);
                     browser
@@ -2423,9 +2582,606 @@ impl SolarBrowser {
             },
         )
         .detach_and_log_err(cx);
-        if self.tabs.len() > 1 {
-            self.close_tab(tab_id, cx);
+    }
+
+    fn normalize_tabs(&mut self) {
+        normalize_tab_strip_order(&mut self.tabs, &mut self.tab_groups);
+    }
+
+    fn open_tab_context_menu(
+        &mut self,
+        tab_id: TabId,
+        anchor: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_context_menu = Some(TabContextMenuState {
+            target: TabMenuTarget::Tab(tab_id),
+            anchor,
+        });
+        cx.notify();
+    }
+
+    fn open_group_context_menu(
+        &mut self,
+        group_id: TabGroupId,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_name = self
+            .tab_groups
+            .iter()
+            .find(|g| g.id == group_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        self.group_name_input
+            .update(cx, |input, cx| input.set_text(current_name, cx));
+        self.group_name_input.read(cx).focus_handle(cx).focus(window, cx);
+        self.tab_context_menu = Some(TabContextMenuState {
+            target: TabMenuTarget::Group(group_id),
+            anchor,
+        });
+        cx.notify();
+    }
+
+    fn open_new_tab_next_to(
+        &mut self,
+        anchor_tab_id: TabId,
+        inherit_group: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_context_menu = None;
+        let Some(idx) = self.tabs.iter().position(|t| t.id == anchor_tab_id) else {
+            self.open_new_tab("solar://newtab", cx);
+            return;
+        };
+        let group_id = if inherit_group && !self.tabs[idx].pinned {
+            self.tabs[idx].group_id
+        } else {
+            None
+        };
+        if let Some(gid) = group_id
+            && let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid)
+        {
+            g.collapsed = false;
         }
+        let tab_id = TabId::new();
+        for t in &mut self.tabs {
+            if t.lifecycle == TabLifecycle::Active {
+                t.lifecycle = TabLifecycle::Background;
+            }
+        }
+        let insert_idx = (idx + 1).min(self.tabs.len());
+        self.tabs.insert(
+            insert_idx,
+            TabInfo {
+                id: tab_id,
+                title: "Start Page".into(),
+                url: "solar://newtab".into(),
+                is_loading: false,
+                lifecycle: TabLifecycle::Active,
+                target_id: None,
+                session_id: None,
+                last_active_at: Utc::now(),
+                pinned: false,
+                muted: false,
+                color: None,
+                group_id,
+            },
+        );
+        self.active_tab = Some(tab_id);
+        self.omnibox
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.normalize_tabs();
+        self.sync_native_tabs_to_engine();
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn open_new_tab_in_group(&mut self, group_id: TabGroupId, cx: &mut Context<Self>) {
+        if let Some(last_id) = self
+            .tabs
+            .iter()
+            .rev()
+            .find(|t| t.group_id == Some(group_id))
+            .map(|t| t.id)
+        {
+            self.open_new_tab_next_to(last_id, true, cx);
+        } else {
+            self.open_new_tab("solar://newtab", cx);
+        }
+    }
+
+    fn duplicate_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let src = self.tabs[idx].clone();
+        let new_id = TabId::new();
+        for t in &mut self.tabs {
+            if t.lifecycle == TabLifecycle::Active {
+                t.lifecycle = TabLifecycle::Background;
+            }
+        }
+        let dest = src.url.clone();
+        let new_tab = TabInfo {
+            id: new_id,
+            title: src.title.clone(),
+            url: dest.clone(),
+            is_loading: self.native_mode && dest != "solar://newtab",
+            lifecycle: TabLifecycle::Active,
+            target_id: None,
+            session_id: None,
+            last_active_at: Utc::now(),
+            pinned: false,
+            muted: false,
+            color: src.color,
+            group_id: if src.pinned { None } else { src.group_id },
+        };
+        if self.native_mode {
+            self.tabs.insert((idx + 1).min(self.tabs.len()), new_tab);
+            self.active_tab = Some(new_id);
+            let omnibox_text = if dest == "solar://newtab" {
+                String::new()
+            } else {
+                dest.clone()
+            };
+            self.omnibox
+                .update(cx, |input, cx| input.set_text(omnibox_text, cx));
+            if dest != "solar://newtab" {
+                self.pending_native_navs.push((new_id, dest));
+            }
+            self.normalize_tabs();
+            self.sync_native_tabs_to_engine();
+            self.persist_session();
+            cx.notify();
+            return;
+        }
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move {
+            let _ = engine.open_tab(&dest, true).await;
+        });
+        cx.notify();
+    }
+
+    fn reload_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if self.native_mode {
+            if self.native_tabs.contains_key(&tab_id) {
+                cef_runtime::tab_reload(tab_id);
+            } else if let Some(url) = self
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| t.url.clone())
+                && url != "solar://newtab"
+            {
+                self.pending_native_navs.push((tab_id, url));
+            }
+        } else {
+            self.reload();
+        }
+        cx.notify();
+    }
+
+    fn toggle_pin_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.pinned = !tab.pinned;
+            if tab.pinned {
+                tab.group_id = None;
+            }
+        }
+        self.normalize_tabs();
+        self.sync_native_tabs_to_engine();
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn toggle_mute_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.muted = !tab.muted;
+            let muted = tab.muted;
+            if self.native_mode && self.native_tabs.contains_key(&tab_id) {
+                cef_runtime::tab_set_muted(tab_id, muted);
+            }
+        }
+        self.sync_native_tabs_to_engine();
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn hibernate_single_tab(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if Some(tab_id) == self.active_tab {
+            return;
+        }
+        if self.native_mode
+            && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id)
+            && self.native_tabs.remove(&tab_id).is_some()
+        {
+            cef_runtime::tab_close(tab_id);
+            tab.lifecycle = TabLifecycle::Hibernated;
+            self.sync_native_tabs_to_engine();
+            cx.notify();
+        }
+    }
+
+    fn set_tab_color(&mut self, tab_id: TabId, color: Option<TabColor>, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.color = color;
+        }
+        self.sync_native_tabs_to_engine();
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn create_group_for_tab(
+        &mut self,
+        tab_id: TabId,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_ref) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let (name, color) = auto_name_and_color_for_tabs(&[tab_ref], self.tab_groups.len());
+        let gid = TabGroupId::new();
+        self.tab_groups.push(TabGroup {
+            id: gid,
+            name,
+            color,
+            collapsed: false,
+        });
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.pinned = false;
+            tab.group_id = Some(gid);
+        }
+        self.normalize_tabs();
+        self.sync_native_tabs_to_engine();
+        self.persist_session();
+        self.open_group_context_menu(gid, anchor, window, cx);
+    }
+
+    fn add_tab_to_group(&mut self, tab_id: TabId, group_id: TabGroupId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if !self.tab_groups.iter().any(|g| g.id == group_id) {
+            return;
+        }
+        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == group_id) {
+            g.collapsed = false;
+        }
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            let mut tab = self.tabs.remove(idx);
+            tab.pinned = false;
+            tab.group_id = Some(group_id);
+            let insert_at = self
+                .tabs
+                .iter()
+                .rposition(|t| t.group_id == Some(group_id))
+                .map(|p| p + 1)
+                .unwrap_or_else(|| self.tabs.len());
+            self.tabs.insert(insert_at.min(self.tabs.len()), tab);
+        }
+        self.normalize_tabs();
+        self.sync_native_tabs_to_engine();
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn remove_tab_from_group(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        if let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) {
+            let Some(gid) = self.tabs[idx].group_id else {
+                return;
+            };
+            let mut tab = self.tabs.remove(idx);
+            tab.group_id = None;
+            let insert_at = self
+                .tabs
+                .iter()
+                .rposition(|t| t.group_id == Some(gid))
+                .map(|p| p + 1)
+                .unwrap_or_else(|| idx.min(self.tabs.len()));
+            self.tabs.insert(insert_at.min(self.tabs.len()), tab);
+        }
+        self.normalize_tabs();
+        self.sync_native_tabs_to_engine();
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn toggle_group_collapsed(&mut self, group_id: TabGroupId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        let mut now_collapsed = false;
+        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == group_id) {
+            g.collapsed = !g.collapsed;
+            now_collapsed = g.collapsed;
+        }
+        if now_collapsed
+            && let Some(aid) = self.active_tab
+            && self
+                .tabs
+                .iter()
+                .any(|t| t.id == aid && t.group_id == Some(group_id))
+        {
+            let collapsed_set: HashSet<TabGroupId> = self
+                .tab_groups
+                .iter()
+                .filter(|g| g.collapsed)
+                .map(|g| g.id)
+                .collect();
+            if let Some(alt_id) = self
+                .tabs
+                .iter()
+                .find(|t| {
+                    t.group_id
+                        .is_none_or(|gid| !collapsed_set.contains(&gid))
+                })
+                .map(|t| t.id)
+            {
+                self.switch_tab(alt_id, cx);
+                return;
+            }
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn set_group_color(&mut self, group_id: TabGroupId, color: TabColor, cx: &mut Context<Self>) {
+        if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == group_id) {
+            g.color = color;
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn ungroup(&mut self, group_id: TabGroupId, cx: &mut Context<Self>) {
+        self.tab_context_menu = None;
+        for tab in &mut self.tabs {
+            if tab.group_id == Some(group_id) {
+                tab.group_id = None;
+            }
+        }
+        self.tab_groups.retain(|g| g.id != group_id);
+        self.normalize_tabs();
+        self.sync_native_tabs_to_engine();
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn close_tabs_batch(
+        &mut self,
+        ids_to_close: Vec<TabId>,
+        preferred_keep: Option<TabId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_context_menu = None;
+        if ids_to_close.is_empty() {
+            return;
+        }
+        let close_set: HashSet<TabId> = ids_to_close.into_iter().collect();
+        self.inline_autofill = None;
+        if self.native_mode {
+            let mut kept_tabs = Vec::with_capacity(self.tabs.len());
+            for tab in self.tabs.drain(..) {
+                if close_set.contains(&tab.id) {
+                    if self.native_tabs.remove(&tab.id).is_some() {
+                        cef_runtime::tab_close(tab.id);
+                    }
+                    self.tab_nav_caps.remove(&tab.id);
+                    self.history.push_closed_tab(&tab.url);
+                } else {
+                    kept_tabs.push(tab);
+                }
+            }
+            self.tabs = kept_tabs;
+            if self.tabs.is_empty() {
+                let fallback = TabInfo {
+                    id: TabId::new(),
+                    title: "Start Page".into(),
+                    url: "solar://newtab".into(),
+                    is_loading: false,
+                    lifecycle: TabLifecycle::Active,
+                    target_id: None,
+                    session_id: None,
+                    last_active_at: Utc::now(),
+                    pinned: false,
+                    muted: false,
+                    color: None,
+                    group_id: None,
+                };
+                self.active_tab = Some(fallback.id);
+                self.tabs.push(fallback);
+            } else if self
+                .active_tab
+                .is_none_or(|aid| close_set.contains(&aid) || !self.tabs.iter().any(|t| t.id == aid))
+            {
+                let next_id = preferred_keep
+                    .filter(|id| self.tabs.iter().any(|t| t.id == *id))
+                    .unwrap_or_else(|| self.tabs[self.tabs.len() - 1].id);
+                self.normalize_tabs();
+                self.switch_tab(next_id, cx);
+                return;
+            }
+            self.normalize_tabs();
+            let display = self
+                .current_active_tab()
+                .map(|t| {
+                    if t.url == "solar://newtab" {
+                        String::new()
+                    } else {
+                        t.url.clone()
+                    }
+                })
+                .unwrap_or_default();
+            self.omnibox
+                .update(cx, |input, cx| input.set_text(display, cx));
+            self.sync_native_tabs_to_engine();
+            self.persist_session();
+            cx.notify();
+            return;
+        }
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move {
+            for id in close_set {
+                let _ = engine.close_tab(id).await;
+            }
+        });
+        cx.notify();
+    }
+
+    fn close_other_tabs(&mut self, keep_id: TabId, cx: &mut Context<Self>) {
+        let ids = tabs_to_close_others(&self.tabs, keep_id);
+        self.close_tabs_batch(ids, Some(keep_id), cx);
+    }
+
+    fn close_tabs_to_right(&mut self, anchor_id: TabId, cx: &mut Context<Self>) {
+        let ids = tabs_to_close_right(&self.tabs, anchor_id);
+        self.close_tabs_batch(ids, Some(anchor_id), cx);
+    }
+
+    fn close_tabs_to_left(&mut self, anchor_id: TabId, cx: &mut Context<Self>) {
+        let ids = tabs_to_close_left(&self.tabs, anchor_id);
+        self.close_tabs_batch(ids, Some(anchor_id), cx);
+    }
+
+    fn close_group(&mut self, group_id: TabGroupId, cx: &mut Context<Self>) {
+        let ids: Vec<TabId> = self
+            .tabs
+            .iter()
+            .filter(|t| t.group_id == Some(group_id))
+            .map(|t| t.id)
+            .collect();
+        self.close_tabs_batch(ids, None, cx);
+    }
+
+    fn handle_tab_drop(&mut self, dragged_id: TabId, target_id: TabId, cx: &mut Context<Self>) {
+        let hint = self
+            .tab_drop_hint
+            .take()
+            .unwrap_or(TabDropHint::GroupWith(target_id));
+        if dragged_id == target_id {
+            cx.notify();
+            return;
+        }
+        match hint {
+            TabDropHint::GroupWith(tid) if tid == target_id => {
+                let (Some(d_idx), Some(t_idx)) = (
+                    self.tabs.iter().position(|t| t.id == dragged_id),
+                    self.tabs.iter().position(|t| t.id == target_id),
+                ) else {
+                    return;
+                };
+                let target_group = self.tabs[t_idx].group_id;
+                let dragged_group = self.tabs[d_idx].group_id;
+                let gid = if let Some(existing) = target_group {
+                    existing
+                } else if let Some(existing) = dragged_group {
+                    self.tabs[t_idx].pinned = false;
+                    self.tabs[t_idx].group_id = Some(existing);
+                    existing
+                } else {
+                    let (name, color) = auto_name_and_color_for_tabs(
+                        &[&self.tabs[t_idx], &self.tabs[d_idx]],
+                        self.tab_groups.len(),
+                    );
+                    let new_gid = TabGroupId::new();
+                    self.tab_groups.push(TabGroup {
+                        id: new_gid,
+                        name,
+                        color,
+                        collapsed: false,
+                    });
+                    self.tabs[t_idx].pinned = false;
+                    self.tabs[t_idx].group_id = Some(new_gid);
+                    new_gid
+                };
+                if let Some(g) = self.tab_groups.iter_mut().find(|g| g.id == gid) {
+                    g.collapsed = false;
+                }
+                let mut dragged = self.tabs.remove(d_idx);
+                dragged.pinned = false;
+                dragged.group_id = Some(gid);
+                let new_t_idx = self
+                    .tabs
+                    .iter()
+                    .position(|t| t.id == target_id)
+                    .unwrap_or(self.tabs.len().saturating_sub(1));
+                self.tabs
+                    .insert((new_t_idx + 1).min(self.tabs.len()), dragged);
+            }
+            TabDropHint::InsertBefore(tid) | TabDropHint::InsertAfter(tid) => {
+                let insert_after = matches!(hint, TabDropHint::InsertAfter(_));
+                let Some(d_idx) = self.tabs.iter().position(|t| t.id == dragged_id) else {
+                    return;
+                };
+                let mut dragged = self.tabs.remove(d_idx);
+                let Some(t_idx) = self.tabs.iter().position(|t| t.id == tid) else {
+                    self.tabs.push(dragged);
+                    return;
+                };
+                let target_pinned = self.tabs[t_idx].pinned;
+                let target_group = self.tabs[t_idx].group_id;
+                if target_pinned {
+                    if !dragged.pinned {
+                        let first_unpinned = self
+                            .tabs
+                            .iter()
+                            .position(|t| !t.pinned)
+                            .unwrap_or(self.tabs.len());
+                        dragged.group_id = None;
+                        self.tabs.insert(first_unpinned, dragged);
+                        self.normalize_tabs();
+                        self.sync_native_tabs_to_engine();
+                        self.persist_session();
+                        cx.notify();
+                        return;
+                    }
+                } else {
+                    dragged.pinned = false;
+                    let neighbor_idx = if insert_after {
+                        t_idx.checked_add(1)
+                    } else {
+                        t_idx.checked_sub(1)
+                    };
+                    let inside_same_group = target_group.is_some()
+                        && (dragged.group_id == target_group
+                            || neighbor_idx
+                                .and_then(|ni| self.tabs.get(ni))
+                                .is_some_and(|n| n.group_id == target_group));
+                    if inside_same_group {
+                        dragged.group_id = target_group;
+                    } else if dragged.group_id != target_group {
+                        dragged.group_id = None;
+                    }
+                }
+                let pos = if insert_after { t_idx + 1 } else { t_idx };
+                self.tabs.insert(pos.min(self.tabs.len()), dragged);
+            }
+            TabDropHint::JoinGroup(gid) => {
+                self.add_tab_to_group(dragged_id, gid, cx);
+                return;
+            }
+            _ => {}
+        }
+        self.normalize_tabs();
+        self.sync_native_tabs_to_engine();
+        self.persist_session();
+        cx.notify();
+    }
+
+    fn handle_tab_drop_on_group(
+        &mut self,
+        dragged_id: TabId,
+        group_id: TabGroupId,
+        cx: &mut Context<Self>,
+    ) {
+        self.tab_drop_hint = None;
+        self.add_tab_to_group(dragged_id, group_id, cx);
     }
 
     fn start_agent_run(&mut self, prompt: String, cx: &mut Context<Self>) {
@@ -4206,9 +4962,21 @@ impl SolarBrowser {
     }
 
     /// Unified translucent Liquid Glass tab bar sitting over macOS vibrancy.
+    /// Supports Chrome-style collapsible Tab Groups, per-tab/per-group colors, right-click menus,
+    /// middle-click close, drag-to-reorder (edges), and drag-onto-tab automatic grouping (center).
     fn render_tab_bar(&self, theme: SolarTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.tabs.clone();
         let active_tab = self.active_tab;
+        let dark = self.theme_mode == ThemeMode::Dark;
+        let drop_hint = self.tab_drop_hint;
+        let group_map: HashMap<TabGroupId, TabGroup> =
+            self.tab_groups.iter().cloned().map(|g| (g.id, g)).collect();
+        let mut group_counts: HashMap<TabGroupId, usize> = HashMap::new();
+        for t in &tabs {
+            if let Some(gid) = t.group_id {
+                *group_counts.entry(gid).or_insert(0) += 1;
+            }
+        }
         let bg_count = tabs
             .iter()
             .filter(|t| {
@@ -4216,6 +4984,361 @@ impl SolarBrowser {
                     && (t.target_id.is_some() || self.native_tabs.contains_key(&t.id))
             })
             .count();
+
+        let mut strip_items: Vec<gpui::AnyElement> = Vec::with_capacity(tabs.len() + group_map.len());
+        let mut rendered_group_headers: HashSet<TabGroupId> = HashSet::new();
+
+        for tab in tabs {
+            let is_active = Some(tab.id) == active_tab;
+            let tab_id = tab.id;
+            let tab_group = tab.group_id.and_then(|gid| group_map.get(&gid).cloned());
+
+            if let Some(ref grp) = tab_group
+                && rendered_group_headers.insert(grp.id)
+            {
+                let gid = grp.id;
+                let count = group_counts.get(&gid).copied().unwrap_or(1);
+                let dot_color = rgb(grp.color.swatch_rgb(dark));
+                let chip_bg = rgba(if drop_hint == Some(TabDropHint::JoinGroup(gid)) {
+                    grp.color.active_tint_rgba(dark)
+                } else {
+                    grp.color.tint_rgba(dark)
+                });
+                let chip_border: Hsla = rgba(grp.color.border_rgba(dark)).into();
+                let chip_label = if grp.name.trim().is_empty() {
+                    if grp.collapsed {
+                        format!("Group · {count}")
+                    } else {
+                        "Group".to_owned()
+                    }
+                } else if grp.collapsed {
+                    format!("{} · {count}", grp.name.trim())
+                } else {
+                    grp.name.trim().to_owned()
+                };
+
+                let header = div()
+                    .id(("tab-group-chip", gid.0.as_u128() as usize))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_shrink_0()
+                    .h(px(24.0))
+                    .max_w(px(148.0))
+                    .px(px(8.0))
+                    .gap(px(5.0))
+                    .rounded(theme.radius_sm())
+                    .bg(chip_bg)
+                    .border_1()
+                    .border_color(if drop_hint == Some(TabDropHint::JoinGroup(gid)) {
+                        theme.accent
+                    } else {
+                        chip_border
+                    })
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_group_collapsed(gid, cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_group_context_menu(gid, ev.position, window, cx);
+                        }),
+                    )
+                    .on_drag_move(cx.listener(
+                        move |this, ev: &DragMoveEvent<DraggedTab>, _, cx| {
+                            if !ev.bounds.contains(&ev.event.position) {
+                                return;
+                            }
+                            let next = Some(TabDropHint::JoinGroup(gid));
+                            if this.tab_drop_hint != next {
+                                this.tab_drop_hint = next;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
+                        this.handle_tab_drop_on_group(dragged.tab_id, gid, cx);
+                    }))
+                    .child(div().size(px(7.0)).flex_shrink_0().rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_primary)
+                            .child(chip_label),
+                    );
+                strip_items.push(header.into_any_element());
+            }
+
+            if tab_group.as_ref().is_some_and(|g| g.collapsed) && !is_active {
+                continue;
+            }
+
+            let effective_color = tab.color.or_else(|| tab_group.as_ref().map(|g| g.color));
+            let label: String = tab.title.chars().take(24).collect();
+            let drag_payload = DraggedTab {
+                tab_id,
+                title: tab.title.clone(),
+                swatch_rgb: effective_color.map(|c| c.swatch_rgb(dark)),
+                theme_mode: self.theme_mode,
+            };
+            let is_drop_before = drop_hint == Some(TabDropHint::InsertBefore(tab_id));
+            let is_drop_after = drop_hint == Some(TabDropHint::InsertAfter(tab_id));
+            let is_drop_group = drop_hint == Some(TabDropHint::GroupWith(tab_id));
+
+            let mut pill = div()
+                .id(("tab", tab.id.0.as_u128() as usize))
+                .relative()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(28.0))
+                .rounded(theme.radius_pill())
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.switch_tab(tab_id, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.close_tab(tab_id, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.open_tab_context_menu(tab_id, ev.position, cx);
+                    }),
+                )
+                .on_drag(drag_payload, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                .on_drag_move(cx.listener(
+                    move |this, ev: &DragMoveEvent<DraggedTab>, _, cx| {
+                        if !ev.bounds.contains(&ev.event.position) {
+                            return;
+                        }
+                        if ev.drag(cx).tab_id == tab_id {
+                            if this.tab_drop_hint.is_some() {
+                                this.tab_drop_hint = None;
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        let width: f32 = ev.bounds.size.width.into();
+                        let rel_x: f32 = (ev.event.position.x - ev.bounds.origin.x).into();
+                        let frac = if width > 1.0 {
+                            (rel_x / width).clamp(0.0, 1.0)
+                        } else {
+                            0.5
+                        };
+                        let next = Some(if frac < 0.25 {
+                            TabDropHint::InsertBefore(tab_id)
+                        } else if frac > 0.75 {
+                            TabDropHint::InsertAfter(tab_id)
+                        } else {
+                            TabDropHint::GroupWith(tab_id)
+                        });
+                        if this.tab_drop_hint != next {
+                            this.tab_drop_hint = next;
+                            cx.notify();
+                        }
+                    },
+                ))
+                .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| {
+                    this.handle_tab_drop(dragged.tab_id, tab_id, cx);
+                }));
+
+            pill = if tab.pinned {
+                pill.min_w(px(36.0))
+                    .max_w(px(44.0))
+                    .px(px(8.0))
+                    .justify_center()
+                    .gap(px(4.0))
+            } else {
+                pill.min_w(px(72.0))
+                    .max_w(px(210.0))
+                    .pl(px(10.0))
+                    .pr(px(6.0))
+                    .gap(px(5.0))
+            };
+
+            if is_drop_group {
+                pill = pill
+                    .bg(theme.accent_soft)
+                    .border_1()
+                    .border_color(theme.accent)
+                    .shadow(theme.glass_pill_shadow());
+            } else if let Some(color) = tab.color {
+                pill = pill
+                    .bg(rgba(if is_active {
+                        color.active_tint_rgba(dark)
+                    } else {
+                        color.tint_rgba(dark)
+                    }))
+                    .border_1()
+                    .border_color(rgba(color.border_rgba(dark)));
+                if is_active {
+                    pill = pill.shadow(theme.glass_pill_shadow());
+                }
+            } else if let Some(ref grp) = tab_group {
+                pill = if is_active {
+                    pill.bg(rgba(grp.color.active_tint_rgba(dark)))
+                        .border_1()
+                        .border_color(rgba(grp.color.border_rgba(dark)))
+                        .shadow(theme.glass_pill_shadow())
+                } else {
+                    pill.bg(rgba(grp.color.tint_rgba(dark)))
+                        .border_b_2()
+                        .border_color(rgba(grp.color.border_rgba(dark)))
+                        .hover(|s| s.bg(theme.hover_bg))
+                };
+            } else {
+                pill = if is_active {
+                    pill.bg(theme.glass_pill_bg())
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .shadow(theme.glass_pill_shadow())
+                } else {
+                    pill.hover(|s| s.bg(theme.hover_bg))
+                };
+            }
+
+            if is_drop_before {
+                pill = pill.child(
+                    div()
+                        .absolute()
+                        .left(px(-3.0))
+                        .top(px(4.0))
+                        .bottom(px(4.0))
+                        .w(px(2.5))
+                        .rounded_full()
+                        .bg(theme.accent),
+                );
+            }
+            if is_drop_after {
+                pill = pill.child(
+                    div()
+                        .absolute()
+                        .right(px(-3.0))
+                        .top(px(4.0))
+                        .bottom(px(4.0))
+                        .w(px(2.5))
+                        .rounded_full()
+                        .bg(theme.accent),
+                );
+            }
+            if is_drop_group {
+                pill = pill.child(
+                    div()
+                        .absolute()
+                        .right(px(6.0))
+                        .top(px(-8.0))
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded_full()
+                        .bg(theme.accent)
+                        .text_size(px(8.5))
+                        .text_color(theme.accent_ink)
+                        .child("Group"),
+                );
+            }
+
+            if tab.pinned {
+                let mono: String = tab
+                    .title
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .map(|c| c.to_uppercase().to_string())
+                    .unwrap_or_else(|| "•".into());
+                pill = pill
+                    .when_some(effective_color, |el, color| {
+                        el.child(
+                            div()
+                                .size(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(color.swatch_rgb(dark))),
+                        )
+                    })
+                    .when(effective_color.is_none(), |el| {
+                        el.child(icon_element(ICON_PIN, theme.accent, 11.0))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(if is_active {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(mono),
+                    );
+            } else {
+                pill = pill
+                    .when(tab.is_loading, |el| {
+                        el.child(div().size(px(5.0)).flex_shrink_0().rounded_full().bg(theme.accent))
+                    })
+                    .when(!tab.is_loading && tab.color.is_some(), |el| {
+                        let c = tab.color.unwrap();
+                        el.child(
+                            div()
+                                .size(px(6.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(rgb(c.swatch_rgb(dark))),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(12.0))
+                            .text_color(if is_active {
+                                theme.text_primary
+                            } else {
+                                theme.text_secondary
+                            })
+                            .child(label),
+                    )
+                    .when(tab.muted, |el| {
+                        el.child(
+                            div()
+                                .id(("unmute-tab", tab.id.0.as_u128() as usize))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(18.0))
+                                .rounded(theme.radius_pill())
+                                .hover(|s| s.bg(theme.hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_mute_tab(tab_id, cx);
+                                }))
+                                .child(icon_element(ICON_VOLUME_OFF, theme.text_muted, 11.0)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("close-tab", tab.id.0.as_u128() as usize))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.0))
+                            .rounded(theme.radius_pill())
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(tab_id, cx);
+                            }))
+                            .child(icon_element(ICON_CLOSE, theme.text_muted, 10.5)),
+                    );
+            }
+
+            strip_items.push(pill.into_any_element());
+        }
 
         div()
             .flex()
@@ -4239,71 +5362,7 @@ impl SolarBrowser {
                     .flex_1()
                     .gap(px(4.0))
                     .overflow_hidden()
-                    .children(tabs.into_iter().map(|tab| {
-                        let is_active = Some(tab.id) == active_tab;
-                        let tab_id = tab.id;
-                        let label: String = tab.title.chars().take(24).collect();
-
-                        let mut pill = div()
-                            .id(("tab", tab.id.0.as_u128() as usize))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .h(px(28.0))
-                            .min_w(px(72.0))
-                            .max_w(px(210.0))
-                            .pl(px(11.0))
-                            .pr(px(6.0))
-                            .gap(px(6.0))
-                            .rounded(theme.radius_pill())
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.switch_tab(tab_id, cx);
-                            }));
-
-                        pill = if is_active {
-                            pill.bg(theme.glass_pill_bg())
-                                .border_1()
-                                .border_color(theme.border_strong)
-                                .shadow(theme.glass_pill_shadow())
-                        } else {
-                            pill.hover(|s| s.bg(theme.hover_bg))
-                        };
-
-                        pill = pill
-                            .when(tab.is_loading, |el| {
-                                el.child(div().size(px(5.0)).rounded_full().bg(theme.accent))
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(12.0))
-                                    .text_color(if is_active {
-                                        theme.text_primary
-                                    } else {
-                                        theme.text_secondary
-                                    })
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .id(("close-tab", tab.id.0.as_u128() as usize))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(18.0))
-                                    .rounded(theme.radius_pill())
-                                    .hover(|s| s.bg(theme.hover_bg))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.close_tab(tab_id, cx);
-                                    }))
-                                    .child(icon_element(ICON_CLOSE, theme.text_muted, 10.5)),
-                            );
-
-                        pill
-                    }))
+                    .children(strip_items)
                     .child(icon_btn(
                         "new-tab-btn",
                         ICON_PLUS,
@@ -4684,6 +5743,478 @@ impl SolarBrowser {
                     .child(icon_element(ICON_STAR, theme.text_muted, 11.0))
                     .child(bm.title)
             }))
+    }
+
+    fn render_tab_context_menu(
+        &self,
+        theme: SolarTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(menu) = self.tab_context_menu.clone() else {
+            return div().into_any_element();
+        };
+        let dark = self.theme_mode == ThemeMode::Dark;
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let menu_w = 252.0f32;
+        let ax: f32 = menu.anchor.x.into();
+        let ay: f32 = menu.anchor.y.into();
+        let est_h = match menu.target {
+            TabMenuTarget::Tab(_) => 440.0f32,
+            TabMenuTarget::Group(_) => 230.0f32,
+        };
+        let left = ax.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
+        let top = (ay + 4.0).clamp(40.0, (vp_h - est_h - 8.0).max(40.0));
+
+        let mut card = div()
+            .id("tab-context-menu")
+            .occlude()
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(menu_w))
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .rounded(theme.radius_lg())
+            .bg(theme.overlay_glass)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow(theme.glass_popover_shadow())
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation());
+
+        match menu.target {
+            TabMenuTarget::Tab(tab_id) => {
+                let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id).cloned() else {
+                    return div().into_any_element();
+                };
+                let can_close_others = !tabs_to_close_others(&self.tabs, tab_id).is_empty();
+                let can_close_right = !tabs_to_close_right(&self.tabs, tab_id).is_empty();
+                let can_close_left = !tabs_to_close_left(&self.tabs, tab_id).is_empty();
+                let can_hibernate = self.native_mode
+                    && Some(tab_id) != self.active_tab
+                    && self.native_tabs.contains_key(&tab_id);
+                let other_groups: Vec<TabGroup> = self
+                    .tab_groups
+                    .iter()
+                    .filter(|g| Some(g.id) != tab.group_id)
+                    .cloned()
+                    .collect();
+                let anchor_pos = menu.anchor;
+
+                card = card
+                    .child(tab_menu_item(
+                        "tm-new-right",
+                        ICON_PLUS,
+                        "New Tab to the Right",
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_new_tab_next_to(tab_id, true, cx);
+                        }),
+                    ))
+                    .child(tab_menu_sep(theme))
+                    .child(tab_menu_item(
+                        "tm-new-group",
+                        ICON_FOLDER_PLUS,
+                        "Add Tab to New Group",
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, window, cx| {
+                            this.create_group_for_tab(tab_id, anchor_pos, window, cx);
+                        }),
+                    ));
+
+                for (idx, grp) in other_groups.into_iter().enumerate() {
+                    let gid = grp.id;
+                    let gname = if grp.name.trim().is_empty() {
+                        "Unnamed Group".to_owned()
+                    } else {
+                        grp.name.trim().to_owned()
+                    };
+                    card = card.child(
+                        div()
+                            .id(("tm-add-grp", idx))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .h(px(28.0))
+                            .mx(px(6.0))
+                            .px(px(8.0))
+                            .gap(px(8.0))
+                            .rounded(theme.radius_sm())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.add_tab_to_group(tab_id, gid, cx);
+                            }))
+                            .child(
+                                div()
+                                    .size(px(8.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(grp.color.swatch_rgb(dark))),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(format!("Add to \"{gname}\"")),
+                            ),
+                    );
+                }
+
+                if let Some(gid) = tab.group_id {
+                    card = card
+                        .child(tab_menu_item(
+                            "tm-edit-grp",
+                            ICON_SLIDERS,
+                            "Edit Group Name & Color…",
+                            true,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_group_context_menu(gid, anchor_pos, window, cx);
+                            }),
+                        ))
+                        .child(tab_menu_item(
+                            "tm-rm-grp",
+                            ICON_CLOSE,
+                            "Remove from Group",
+                            true,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.remove_tab_from_group(tab_id, cx);
+                            }),
+                        ));
+                }
+
+                // Inline 9-color Tab Color swatch picker (+ Clear)
+                card = card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Tab Color"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .children(TabColor::ALL.iter().copied().enumerate().map(
+                                        |(idx, color)| {
+                                            let selected = tab.color == Some(color);
+                                            div()
+                                                .id(("tm-color-swatch", idx))
+                                                .size(px(16.0))
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(rgb(color.swatch_rgb(dark)))
+                                                .when(selected, |el| {
+                                                    el.border_2().border_color(theme.text_primary)
+                                                })
+                                                .when(!selected, |el| {
+                                                    el.border_1()
+                                                        .border_color(theme.border_strong)
+                                                        .hover(|s| s.border_color(theme.text_primary))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_tab_color(tab_id, Some(color), cx);
+                                                }))
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .id("tm-color-clear")
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .size(px(16.0))
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(theme.input_bg)
+                                            .border_1()
+                                            .border_color(if tab.color.is_none() {
+                                                theme.text_primary
+                                            } else {
+                                                theme.border_strong
+                                            })
+                                            .hover(|s| s.bg(theme.hover_bg))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_tab_color(tab_id, None, cx);
+                                            }))
+                                            .child(icon_element(ICON_CLOSE, theme.text_muted, 8.5)),
+                                    ),
+                            ),
+                    )
+                    .child(tab_menu_sep(theme))
+                    .child(tab_menu_item(
+                        "tm-reload",
+                        ICON_RELOAD,
+                        "Reload",
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.reload_tab(tab_id, cx);
+                        }),
+                    ))
+                    .child(tab_menu_item(
+                        "tm-dup",
+                        ICON_COPY,
+                        "Duplicate",
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.duplicate_tab(tab_id, cx);
+                        }),
+                    ))
+                    .child(tab_menu_item(
+                        "tm-pin",
+                        ICON_PIN,
+                        if tab.pinned { "Unpin Tab" } else { "Pin Tab" },
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_pin_tab(tab_id, cx);
+                        }),
+                    ))
+                    .child(tab_menu_item(
+                        "tm-mute",
+                        if tab.muted { ICON_VOLUME } else { ICON_VOLUME_OFF },
+                        if tab.muted { "Unmute Tab" } else { "Mute Tab" },
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.toggle_mute_tab(tab_id, cx);
+                        }),
+                    ))
+                    .when(can_hibernate, |el| {
+                        el.child(tab_menu_item(
+                            "tm-hibernate",
+                            ICON_HIBERNATE,
+                            "Hibernate Tab",
+                            true,
+                            false,
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.hibernate_single_tab(tab_id, cx);
+                            }),
+                        ))
+                    })
+                    .child(tab_menu_item(
+                        "tm-detach",
+                        ICON_DETACH,
+                        "Move Tab to New Window",
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.detach_tab(tab_id, cx);
+                        }),
+                    ))
+                    .child(tab_menu_sep(theme))
+                    .child(tab_menu_item(
+                        "tm-close",
+                        ICON_CLOSE,
+                        "Close",
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.tab_context_menu = None;
+                            this.close_tab(tab_id, cx);
+                        }),
+                    ))
+                    .child(tab_menu_item(
+                        "tm-close-others",
+                        ICON_CLOSE,
+                        "Close Other Tabs",
+                        can_close_others,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            if can_close_others {
+                                this.close_other_tabs(tab_id, cx);
+                            }
+                        }),
+                    ))
+                    .child(tab_menu_item(
+                        "tm-close-right",
+                        ICON_CLOSE,
+                        "Close Tabs to the Right",
+                        can_close_right,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            if can_close_right {
+                                this.close_tabs_to_right(tab_id, cx);
+                            }
+                        }),
+                    ))
+                    .child(tab_menu_item(
+                        "tm-close-left",
+                        ICON_CLOSE,
+                        "Close Tabs to the Left",
+                        can_close_left,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            if can_close_left {
+                                this.close_tabs_to_left(tab_id, cx);
+                            }
+                        }),
+                    ));
+            }
+            TabMenuTarget::Group(group_id) => {
+                let Some(grp) = self.tab_groups.iter().find(|g| g.id == group_id).cloned() else {
+                    return div().into_any_element();
+                };
+                card = card
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .pt(px(4.0))
+                            .pb(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .h(px(30.0))
+                                    .px(px(9.0))
+                                    .gap(px(6.0))
+                                    .rounded(theme.radius_sm())
+                                    .bg(theme.input_bg)
+                                    .border_1()
+                                    .border_color(rgba(grp.color.border_rgba(dark)))
+                                    .child(
+                                        div()
+                                            .size(px(8.0))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(grp.color.swatch_rgb(dark))),
+                                    )
+                                    .child(div().flex_1().child(self.group_name_input.clone())),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .children(TabColor::ALL.iter().copied().enumerate().map(|(idx, color)| {
+                                let selected = grp.color == color;
+                                div()
+                                    .id(("gm-color-swatch", idx))
+                                    .size(px(18.0))
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(rgb(color.swatch_rgb(dark)))
+                                    .when(selected, |el| {
+                                        el.border_2().border_color(theme.text_primary)
+                                    })
+                                    .when(!selected, |el| {
+                                        el.border_1()
+                                            .border_color(theme.border_strong)
+                                            .hover(|s| s.border_color(theme.text_primary))
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_group_color(group_id, color, cx);
+                                    }))
+                            })),
+                    )
+                    .child(tab_menu_sep(theme))
+                    .child(tab_menu_item(
+                        "gm-new-tab",
+                        ICON_PLUS,
+                        "New Tab in Group",
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_new_tab_in_group(group_id, cx);
+                        }),
+                    ))
+                    .child(tab_menu_item(
+                        "gm-ungroup",
+                        ICON_REUSE,
+                        "Ungroup",
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.ungroup(group_id, cx);
+                        }),
+                    ))
+                    .child(tab_menu_item(
+                        "gm-detach",
+                        ICON_DETACH,
+                        "Move Group to New Window",
+                        true,
+                        false,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.detach_group(group_id, cx);
+                        }),
+                    ))
+                    .child(tab_menu_item(
+                        "gm-close",
+                        ICON_CLOSE,
+                        "Close Group",
+                        true,
+                        true,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.close_group(group_id, cx);
+                        }),
+                    ));
+            }
+        }
+
+        div()
+            .id("tab-menu-backdrop")
+            .occlude()
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.tab_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(card)
+            .into_any_element()
     }
 
     fn render_find_bar(&self, theme: SolarTheme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -10299,6 +11830,86 @@ const ICON_THUMB_DOWN: &[&str] = &[
 const ICON_COPY: &[&str] = &["M5.5 5.5h7v7.5h-7z", "M3.5 10.5V3.5h7"];
 const ICON_CHECK: &[&str] = &["M3.5 8.5l3 3 6-6.5"];
 const ICON_REUSE: &[&str] = &["M3.5 7.5h7a2.5 2.5 0 0 1 0 5H9", "M6 5L3.5 7.5 6 10"];
+const ICON_PIN: &[&str] = &[
+    "M5.5 2.8h5l-.8 4.4 2 2.2H4.3l2-2.2z",
+    "M8 9.4v4.2",
+];
+const ICON_VOLUME: &[&str] = &[
+    "M3 6.2h2.4l3.2-2.7v9L5.4 9.8H3z",
+    "M10.8 5.8a3.2 3.2 0 0 1 0 4.4",
+    "M12.4 4.1a5.4 5.4 0 0 1 0 7.8",
+];
+const ICON_VOLUME_OFF: &[&str] = &[
+    "M3 6.2h2.4l3.2-2.7v9L5.4 9.8H3z",
+    "M10.8 6l3.2 4M14 6l-3.2 4",
+];
+const ICON_FOLDER_PLUS: &[&str] = &[
+    "M2.6 4.4h4l1.3 1.5h5.5v6.5H2.6z",
+    "M8 7.6v3.2M6.4 9.2h3.2",
+];
+
+fn tab_menu_sep(theme: SolarTheme) -> impl IntoElement {
+    div()
+        .h(px(1.0))
+        .mx(px(10.0))
+        .my(px(4.0))
+        .bg(theme.border_subtle)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tab_menu_item(
+    id: &'static str,
+    icon: &'static [&'static str],
+    label: &'static str,
+    enabled: bool,
+    danger: bool,
+    theme: SolarTheme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let text_color = if !enabled {
+        theme.text_muted
+    } else if danger {
+        theme.danger
+    } else {
+        theme.text_primary
+    };
+    let icon_color = if !enabled {
+        theme.text_muted
+    } else if danger {
+        theme.danger
+    } else {
+        theme.text_secondary
+    };
+    div()
+        .id(id)
+        .flex()
+        .flex_row()
+        .items_center()
+        .h(px(28.0))
+        .mx(px(6.0))
+        .px(px(8.0))
+        .gap(px(8.0))
+        .rounded(theme.radius_sm())
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(move |s| {
+                    s.bg(if danger {
+                        theme.danger_soft
+                    } else {
+                        theme.hover_bg
+                    })
+                })
+                .on_click(on_click)
+        })
+        .child(icon_element(icon, icon_color, 13.0))
+        .child(
+            div()
+                .truncate()
+                .text_size(px(12.0))
+                .text_color(text_color)
+                .child(label),
+        )
+}
 
 /// Restores `chrome_glass` corner spandrels and the continuous 1px rounded hairline border
 /// over GPUI's rectangular `NativeView` cutout using exact Metal SDF geometry (zero pointer capture).
@@ -10572,12 +12183,16 @@ impl Focusable for SolarBrowser {
 
 impl Render for SolarBrowser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_active_drag() && self.tab_drop_hint.is_some() {
+            self.tab_drop_hint = None;
+        }
         let theme = self.theme();
         let show_sidebar = self.sidebar.open && !self.page_fullscreen;
         let show_bookmarks = self.bookmarks.bar_visible && !self.page_fullscreen;
         let show_chrome = !self.page_fullscreen;
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
@@ -10643,5 +12258,8 @@ impl Render for SolarBrowser {
                         el.child(self.render_agent_sidebar(theme, cx))
                     }),
             )
+            .when(self.tab_context_menu.is_some(), |el| {
+                el.child(self.render_tab_context_menu(theme, window, cx))
+            })
     }
 }
