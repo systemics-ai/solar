@@ -55,6 +55,12 @@ pub enum NativeCommand {
         prompt: String,
         harness: Option<String>,
     },
+    RunWorkflow(String),
+    RateLastAgent {
+        up: bool,
+        reason: Option<String>,
+        export_dpo: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +103,7 @@ pub struct BrowserEngine {
     inner: Arc<RwLock<EngineInner>>,
     frame_tx: Arc<watch::Sender<Option<Arc<ViewportFrame>>>>,
     download_tx: broadcast::Sender<DownloadEvent>,
+    agent_status: Arc<std::sync::Mutex<Value>>,
     frame_seq: Arc<AtomicU64>,
     published_frame_seq: Arc<AtomicU64>,
     settle_gen: Arc<AtomicU64>,
@@ -154,6 +161,7 @@ impl BrowserEngine {
             })),
             frame_tx: Arc::new(frame_tx),
             download_tx,
+            agent_status: Arc::new(std::sync::Mutex::new(serde_json::json!({ "running": false }))),
             frame_seq: Arc::new(AtomicU64::new(0)),
             published_frame_seq: Arc::new(AtomicU64::new(0)),
             settle_gen: Arc::new(AtomicU64::new(0)),
@@ -396,6 +404,19 @@ impl BrowserEngine {
 
     pub async fn control_token(&self) -> Option<String> {
         self.inner.read().await.status.control_token.clone()
+    }
+
+    pub fn sync_agent_status(&self, status: Value) {
+        if let Ok(mut guard) = self.agent_status.lock() {
+            *guard = status;
+        }
+    }
+
+    pub fn agent_status(&self) -> Value {
+        self.agent_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| serde_json::json!({ "running": false }))
     }
 
     /// Gracefully terminate the out-of-process Chromium host so profile locks are released.
@@ -2083,6 +2104,82 @@ async fn handle_control_connection(
         ("POST", "/find/close") => {
             engine.clear_find_in_page().await;
             write_json_response(&mut stream, "200 OK", &serde_json::json!({ "ok": true })).await;
+        }
+        ("GET", "/agent/status") => {
+            let payload = engine.agent_status();
+            write_json_response(&mut stream, "200 OK", &payload).await;
+        }
+        ("POST", "/agent/workflow") => {
+            let wf = parsed_body
+                .get("workflow")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if wf.is_empty() {
+                write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": "Missing required `workflow`" }),
+                )
+                .await;
+            } else {
+                let tx = engine.inner.read().await.native_cmd_tx.clone();
+                if let Some(tx) = tx {
+                    let _ = tx.send(NativeCommand::RunWorkflow(wf.to_owned()));
+                    write_json_response(&mut stream, "200 OK", &serde_json::json!({ "ok": true }))
+                        .await;
+                } else {
+                    write_json_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        &serde_json::json!({ "ok": false, "error": "Native UI command sink not registered" }),
+                    )
+                    .await;
+                }
+            }
+        }
+        ("POST", "/agent/rate") => {
+            let rating = parsed_body
+                .get("rating")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if rating != "up" && rating != "down" {
+                write_json_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    &serde_json::json!({ "ok": false, "error": "Expected `rating` to be \"up\" or \"down\"" }),
+                )
+                .await;
+            } else {
+                let reason = parsed_body
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let export_dpo = parsed_body
+                    .get("export_dpo")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let tx = engine.inner.read().await.native_cmd_tx.clone();
+                if let Some(tx) = tx {
+                    let _ = tx.send(NativeCommand::RateLastAgent {
+                        up: rating == "up",
+                        reason,
+                        export_dpo,
+                    });
+                    write_json_response(&mut stream, "200 OK", &serde_json::json!({ "ok": true }))
+                        .await;
+                } else {
+                    write_json_response(
+                        &mut stream,
+                        "503 Service Unavailable",
+                        &serde_json::json!({ "ok": false, "error": "Native UI command sink not registered" }),
+                    )
+                    .await;
+                }
+            }
         }
         ("POST", "/agent/run") => {
             let prompt = parsed_body

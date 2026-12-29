@@ -189,8 +189,44 @@ impl SolarBridge {
             return Ok((cur_tid.clone(), cur_sid.clone()));
         }
 
-        // Prefer the first non-about:blank page tab, else first page tab, else open a fresh tab
-        let chosen_id = if let Some(tab) = tabs
+        // Prefer Solar's currently active tab URL (via Control API or SOLAR_ACTIVE_URL),
+        // else the first non-about:blank page tab, else first page tab, else open a fresh tab.
+        let mut active_url: Option<String> = None;
+        if let Some(ctrl) = &self.control_http_url
+            && let Ok(http) = reqwest::Client::builder()
+                .timeout(Duration::from_millis(800))
+                .build()
+        {
+            let mut req = http.get(format!("{ctrl}/tabs"));
+            if let Some(tok) = self.control_token.as_deref().filter(|s| !s.is_empty()) {
+                req = req.bearer_auth(tok);
+            }
+            if let Ok(resp) = req.send().await
+                && resp.status().is_success()
+                && let Ok(val) = resp.json::<Value>().await
+                && let Some(aid) = val.get("active_tab").and_then(Value::as_str)
+                && let Some(arr) = val.get("tabs").and_then(Value::as_array)
+            {
+                active_url = arr
+                    .iter()
+                    .find(|t| t.get("id").and_then(Value::as_str) == Some(aid))
+                    .and_then(|t| t.get("url").and_then(Value::as_str))
+                    .map(str::to_owned);
+            }
+        }
+        if active_url.is_none() {
+            active_url = std::env::var("SOLAR_ACTIVE_URL")
+                .ok()
+                .filter(|s| !s.trim().is_empty());
+        }
+        let chosen_id = if let Some(ref aurl) = active_url
+            && aurl != "solar://newtab"
+            && let Some(tab) = tabs.iter().find(|t| {
+                t.url == *aurl || t.url.trim_end_matches('/') == aurl.trim_end_matches('/')
+            })
+        {
+            tab.id.clone()
+        } else if let Some(tab) = tabs
             .iter()
             .find(|t| !t.url.is_empty() && t.url != "about:blank")
             .or_else(|| tabs.first())
@@ -313,6 +349,7 @@ impl SolarBridge {
                             type: el.getAttribute('type') || undefined,
                             role: el.getAttribute('role') || undefined,
                             text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || '').trim().replace(/\s+/g, ' ').slice(0, 90),
+                            href: el.tagName === 'A' ? (el.href || undefined) : undefined,
                             value: (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') ? String(el.value || '').slice(0, 120) : undefined,
                             selector: cssPath(el),
                             x: Math.round(r.left + r.width / 2),
@@ -857,7 +894,7 @@ impl SolarBridge {
             let step_started = Instant::now();
 
             let res: Result<Value> = match action {
-                "open_tab" => {
+                "open_tab" | "open" => {
                     let url = step.get("url").and_then(Value::as_str).unwrap_or("about:blank");
                     let out = self.open_tab(url).await;
                     if let Ok(ref v) = out
@@ -867,7 +904,7 @@ impl SolarBridge {
                     }
                     out
                 }
-                "activate_tab" => {
+                "activate_tab" | "focus" => {
                     let tid = step
                         .get("target_id")
                         .and_then(Value::as_str)
@@ -878,7 +915,7 @@ impl SolarBridge {
                     }
                     out
                 }
-                "close_tab" => {
+                "close_tab" | "close" => {
                     let tid = step_tid
                         .as_deref()
                         .ok_or_else(|| anyhow!("close_tab requires target_id"))?;
@@ -920,7 +957,7 @@ impl SolarBridge {
                     )
                     .await
                 }
-                "press_key" => {
+                "press_key" | "key" => {
                     let key = step.get("key").and_then(Value::as_str).unwrap_or("Enter");
                     let mods = step.get("modifiers").and_then(Value::as_i64).unwrap_or(0) as i32;
                     self.press_key(key, mods, step_tid.as_deref()).await
@@ -948,7 +985,7 @@ impl SolarBridge {
                         .ok_or_else(|| anyhow!("select requires value"))?;
                     self.select_option(sel, val, step_tid.as_deref()).await
                 }
-                "wait_for" => {
+                "wait_for" | "wait" => {
                     self.wait_for(
                         step.get("selector").and_then(Value::as_str),
                         step.get("text").and_then(Value::as_str),
@@ -958,7 +995,7 @@ impl SolarBridge {
                     )
                     .await
                 }
-                "assert" => {
+                "assert" | "assert_ui" => {
                     let out = self.assert_ui(step, step_tid.as_deref()).await?;
                     if out.get("passed").and_then(Value::as_bool).unwrap_or(false) {
                         Ok(out)
@@ -1172,6 +1209,7 @@ fn parse_cli_flags(args: &[String]) -> Result<CliFlags> {
             "--submit" => flags.submit = true,
             "--snapshot" => flags.snapshot = true,
             "--continue-on-error" => flags.continue_on_error = true,
+            "--json" => {}
             other => flags.positionals.push(other.to_owned()),
         }
         i += 1;
@@ -1890,7 +1928,7 @@ async fn main() -> Result<()> {
         Some("snapshot") => {
             let flags = parse_cli_flags(&args[2..])?;
             let mut b = SolarBridge::connect().await?;
-            if let Some(url) = flags.positionals.first() {
+            if let Some(url) = flags.positionals.first().filter(|s| !s.starts_with('-')) {
                 b.navigate(url, flags.target.as_deref()).await?;
             }
             let max_el = flags.max.unwrap_or(60).min(200);
@@ -2199,6 +2237,7 @@ mod tests {
             "3",
             "--snapshot",
             "--continue-on-error",
+            "--json",
         ]
         .into_iter()
         .map(String::from)

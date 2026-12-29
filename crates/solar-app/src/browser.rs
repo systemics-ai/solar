@@ -869,6 +869,7 @@ impl SolarBrowser {
                     }
                     if tick == 1 {
                         this.discover_models_for_active_target(false, cx);
+                        this.sync_agent_status_to_engine();
                     }
                     if tick % 45 == 0 {
                         this.maybe_poll_login_form();
@@ -1312,6 +1313,98 @@ impl SolarBrowser {
                 self.chat_scroll.scroll_to_bottom();
             }
         }
+        self.sync_agent_status_to_engine();
+    }
+
+    fn sync_agent_status_to_engine(&self) {
+        if self.is_secondary_window {
+            return;
+        }
+        let th = self.sidebar.active();
+        let last_swarm_nodes: Vec<serde_json::Value> = th
+            .items
+            .iter()
+            .rev()
+            .find_map(|i| match i {
+                ThreadItem::SwarmBoard { nodes, .. } => Some(nodes),
+                _ => None,
+            })
+            .map(|nodes| {
+                nodes
+                    .iter()
+                    .map(|n| {
+                        serde_json::json!({
+                            "id": n.node_id,
+                            "role": n.role,
+                            "tier": n.tier.label(),
+                            "status": n.status.label(),
+                            "summary": n.summary,
+                            "elapsed_ms": n.elapsed_ms,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let last_prompt = th.items.iter().rev().find_map(|i| match i {
+            ThreadItem::User { text, .. } => Some(text.clone()),
+            _ => None,
+        });
+        let last_assistant = th.items.iter().rev().find_map(|i| match i {
+            ThreadItem::Assistant {
+                text,
+                rating,
+                feedback_reason,
+                elapsed_ms,
+                tool_trace,
+                ..
+            } => Some(serde_json::json!({
+                "text": text,
+                "rating": rating.map(|r| match r {
+                    FeedbackRating::Up => "up",
+                    FeedbackRating::Down => "down",
+                }),
+                "reason": feedback_reason,
+                "elapsed_ms": elapsed_ms,
+                "tool_trace": tool_trace,
+            })),
+            _ => None,
+        });
+        let last_error = th.items.iter().rev().find_map(|i| match i {
+            ThreadItem::Notice {
+                text,
+                is_error: true,
+            } => Some(text.clone()),
+            _ => None,
+        });
+        let fs = self.sidebar.feedback_store.stats();
+        let payload = serde_json::json!({
+            "id": th.id.to_string(),
+            "title": th.title,
+            "harness": th.config.harness.label(),
+            "provider": th.config.provider.label(),
+            "model": th.config.model,
+            "running": self.sidebar.running,
+            "thread_count": self.sidebar.threads.len(),
+            "active_thread": self.sidebar.active_thread,
+            "steps": th.meter.steps,
+            "input_tokens": th.meter.input_tokens,
+            "output_tokens": th.meter.output_tokens,
+            "elapsed_ms": th.meter.elapsed_ms,
+            "transcript_path": th.transcript_path,
+            "tool_trace": self.sidebar.active_run_tools,
+            "swarm_nodes": last_swarm_nodes,
+            "last_prompt": last_prompt,
+            "last_response": last_assistant.as_ref().and_then(|v| v.get("text")).cloned(),
+            "last_assistant": last_assistant,
+            "last_error": last_error,
+            "feedback_stats": {
+                "total_records": fs.up_count + fs.down_count,
+                "up_count": fs.up_count,
+                "down_count": fs.down_count,
+                "dpo_pair_count": fs.dpo_pair_count,
+            }
+        });
+        self.engine.sync_agent_status(payload);
     }
 
     fn sync_native_tabs_to_engine(&self) {
@@ -1428,23 +1521,60 @@ impl SolarBrowser {
             }
             NativeCommand::RunAgent { prompt, harness } => {
                 if let Some(h) = harness.as_deref() {
-                    let default_cli = HarnessKind::ExternalCli(ExternalCliKind::Antigravity);
-                    let target = match h.to_ascii_lowercase().as_str() {
+                    let lower = h.to_ascii_lowercase();
+                    let parts: Vec<&str> = lower.split(':').collect();
+                    let default_leaf = SwarmConfig::sanitize_non_swarm(
+                        self.sidebar.active().config.harness.clone(),
+                    );
+                    let parse_leaf = |seg: Option<&&str>| -> HarnessKind {
+                        match seg.copied().unwrap_or("") {
+                            "freehand" => HarnessKind::Freehand,
+                            "browser" | "browser_agent" => HarnessKind::BrowserAgent,
+                            "agy" | "antigravity" => {
+                                HarnessKind::ExternalCli(ExternalCliKind::Antigravity)
+                            }
+                            "codex" => HarnessKind::ExternalCli(ExternalCliKind::Codex),
+                            "gemini" | "gemini_cli" => {
+                                HarnessKind::ExternalCli(ExternalCliKind::GeminiCli)
+                            }
+                            _ => default_leaf.clone(),
+                        }
+                    };
+                    let target = match parts.first().copied().unwrap_or("") {
+                        "freehand" => Some(HarnessKind::Freehand),
+                        "browser" | "browser_agent" => Some(HarnessKind::BrowserAgent),
                         "antigravity" | "agy" => {
                             Some(HarnessKind::ExternalCli(ExternalCliKind::Antigravity))
                         }
-                        "swarm:product_comparison" => Some(HarnessKind::Swarm(
-                            SwarmConfig::for_profile(SwarmProfileKind::ProductComparison, default_cli),
-                        )),
-                        "swarm:research" => Some(HarnessKind::Swarm(
-                            SwarmConfig::for_profile(SwarmProfileKind::Research, default_cli),
-                        )),
-                        "swarm:solution_landscape" => Some(HarnessKind::Swarm(
-                            SwarmConfig::for_profile(SwarmProfileKind::SolutionLandscape, default_cli),
-                        )),
-                        "swarm:browser_ops" => Some(HarnessKind::Swarm(
-                            SwarmConfig::for_profile(SwarmProfileKind::BrowserOps, default_cli),
-                        )),
+                        "codex" => Some(HarnessKind::ExternalCli(ExternalCliKind::Codex)),
+                        "gemini" | "gemini_cli" => {
+                            Some(HarnessKind::ExternalCli(ExternalCliKind::GeminiCli))
+                        }
+                        "swarm" => {
+                            let leaf = parse_leaf(parts.get(2));
+                            match parts.get(1).copied().unwrap_or("") {
+                                "product_comparison" => Some(HarnessKind::Swarm(
+                                    SwarmConfig::for_profile(
+                                        SwarmProfileKind::ProductComparison,
+                                        leaf,
+                                    ),
+                                )),
+                                "research" => Some(HarnessKind::Swarm(SwarmConfig::for_profile(
+                                    SwarmProfileKind::Research,
+                                    leaf,
+                                ))),
+                                "solution_landscape" => Some(HarnessKind::Swarm(
+                                    SwarmConfig::for_profile(
+                                        SwarmProfileKind::SolutionLandscape,
+                                        leaf,
+                                    ),
+                                )),
+                                "browser_ops" => Some(HarnessKind::Swarm(
+                                    SwarmConfig::for_profile(SwarmProfileKind::BrowserOps, leaf),
+                                )),
+                                _ => None,
+                            }
+                        }
                         _ => None,
                     };
                     if let Some(new_harness) = target {
@@ -1455,6 +1585,58 @@ impl SolarBrowser {
                     self.stop_agent_run(cx);
                 }
                 self.start_agent_run(prompt, cx);
+            }
+            NativeCommand::RunWorkflow(key) => {
+                let norm = key.trim().to_ascii_lowercase();
+                let canonical = match norm.as_str() {
+                    "summarize" => "summarize-page",
+                    "freehand" => "freehand-extract",
+                    "dom" | "dom_links" => "ax-audit",
+                    "compare" | "compare_tabs" => "multi-tab",
+                    other => other,
+                };
+                if let Some(wf) = builtin_workflows().into_iter().find(|w| {
+                    w.id.eq_ignore_ascii_case(canonical)
+                        || w.title.eq_ignore_ascii_case(key.trim())
+                }) {
+                    if self.sidebar.running {
+                        self.stop_agent_run(cx);
+                    }
+                    if matches!(
+                        self.sidebar.active().config.harness,
+                        HarnessKind::ExternalCli(_) | HarnessKind::Swarm(_)
+                    ) {
+                        self.sidebar.spawn_thread(wf.recommended_harness.clone());
+                    }
+                    self.launch_workflow(&wf, cx);
+                }
+            }
+            NativeCommand::RateLastAgent {
+                up,
+                reason,
+                export_dpo,
+            } => {
+                let last_idx = self
+                    .sidebar
+                    .active()
+                    .items
+                    .iter()
+                    .rposition(|i| matches!(i, ThreadItem::Assistant { .. }));
+                if let Some(idx) = last_idx {
+                    self.rate_assistant_item(
+                        idx,
+                        if up {
+                            FeedbackRating::Up
+                        } else {
+                            FeedbackRating::Down
+                        },
+                        reason,
+                        cx,
+                    );
+                }
+                if export_dpo {
+                    self.export_dpo_dataset(cx);
+                }
             }
         }
     }
@@ -2171,6 +2353,7 @@ impl SolarBrowser {
         self.runtime.spawn(async move {
             let _ = run_agent(prompt, config, engine, tx, cancel_rx).await;
         });
+        self.sync_agent_status_to_engine();
         cx.notify();
     }
 
@@ -2180,6 +2363,7 @@ impl SolarBrowser {
         }
         self.sidebar.running = false;
         self.run_started_at = None;
+        self.sync_agent_status_to_engine();
         cx.notify();
     }
 
@@ -2318,6 +2502,7 @@ impl SolarBrowser {
             });
             self.chat_scroll.scroll_to_bottom();
         }
+        self.sync_agent_status_to_engine();
         cx.notify();
     }
 
@@ -2334,6 +2519,7 @@ impl SolarBrowser {
             text: note,
             is_error,
         });
+        self.sync_agent_status_to_engine();
         cx.notify();
     }
 
@@ -2349,6 +2535,7 @@ impl SolarBrowser {
         self.discover_models_for_active_target(false, cx);
         let handle = self.agent_input.read(cx).focus_handle(cx);
         window.focus(&handle, cx);
+        self.sync_agent_status_to_engine();
         cx.notify();
     }
 
@@ -3856,7 +4043,7 @@ impl SolarBrowser {
                             .flex_row()
                             .items_center()
                             .h(px(28.0))
-                            .min_w(px(100.0))
+                            .min_w(px(72.0))
                             .max_w(px(210.0))
                             .pl(px(11.0))
                             .pr(px(6.0))
@@ -3883,7 +4070,8 @@ impl SolarBrowser {
                             .child(
                                 div()
                                     .flex_1()
-                                    .overflow_hidden()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(12.0))
                                     .text_color(if is_active {
                                         theme.text_primary

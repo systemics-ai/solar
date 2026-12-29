@@ -135,9 +135,14 @@ impl ModelProvider for OpenAiCompatibleProvider {
                                 })
                             })
                             .collect();
+                        let content_val = if m.content.is_empty() {
+                            Value::Null
+                        } else {
+                            Value::String(m.content.clone())
+                        };
                         api_messages.push(json!({
                             "role": "assistant",
-                            "content": m.content,
+                            "content": content_val,
                             "tool_calls": calls
                         }));
                     }

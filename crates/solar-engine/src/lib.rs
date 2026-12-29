@@ -155,6 +155,23 @@ mod tests {
             .unwrap();
         assert_eq!(unauth.status().as_u16(), 401);
 
+        let unauth_agent = client
+            .get(format!("{ctrl}/agent/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_agent.status().as_u16(), 401);
+
+        let authed_agent = client
+            .get(format!("{ctrl}/agent/status"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed_agent.status().as_u16(), 200);
+        let agent_json: serde_json::Value = authed_agent.json().await.unwrap();
+        assert_eq!(agent_json["running"], false);
+
         // Browser cross-origin request must be rejected with 403 even with a valid token
         let csrf = client
             .post(format!("{ctrl}/tabs/open"))

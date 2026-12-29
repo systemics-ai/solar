@@ -131,6 +131,7 @@ impl StructuredBrowserHarness {
             BROWSER_AGENT_SYSTEM_PROMPT.to_owned()
         };
 
+        let mut emitted_final = false;
         for step in 1..=config.max_steps {
             if *cancel_rx.borrow() {
                 let _ = tx.send(AgentEvent::Status {
@@ -159,6 +160,7 @@ impl StructuredBrowserHarness {
             });
 
             if resp.tool_calls.is_empty() {
+                emitted_final = true;
                 let _ = tx.send(AgentEvent::AssistantMessage {
                     text: resp.text,
                     timestamp: Utc::now(),
@@ -190,9 +192,57 @@ impl StructuredBrowserHarness {
             }
         }
 
+        if !emitted_final && !*cancel_rx.borrow() {
+            messages.push(LlmMessage {
+                role: MessageRole::User,
+                content: "Step budget reached. Synthesize your findings now in clean Markdown without calling any tools.".into(),
+                tool_call_id: None,
+                tool_calls: vec![],
+            });
+            meter.elapsed_ms = started.elapsed().as_millis() as u64;
+            if let Ok(final_resp) = provider
+                .complete(&config.model, &system_prompt, &messages, &[])
+                .await
+            {
+                meter.record_usage(final_resp.input_tokens, final_resp.output_tokens);
+                meter.elapsed_ms = started.elapsed().as_millis() as u64;
+                let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));
+                if !final_resp.text.trim().is_empty() {
+                    let _ = tx.send(AgentEvent::AssistantMessage {
+                        text: final_resp.text,
+                        timestamp: Utc::now(),
+                    });
+                }
+            }
+        }
+
         meter.elapsed_ms = started.elapsed().as_millis() as u64;
         let _ = tx.send(AgentEvent::Finished { meter });
         Ok(())
+    }
+}
+
+async fn wait_for_page_ready(engine: &BrowserEngine, dest: &str) {
+    if dest == "solar://newtab" {
+        return;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(4000);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(val) = engine
+            .evaluate_js("({ href: location.href, ready: document.readyState })")
+            .await
+        {
+            let href = val.get("href").and_then(Value::as_str).unwrap_or("");
+            let ready = val.get("ready").and_then(Value::as_str).unwrap_or("");
+            if !href.is_empty()
+                && href != "about:blank"
+                && matches!(ready, "interactive" | "complete")
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     }
 }
 
@@ -201,7 +251,10 @@ async fn execute_browser_tool(engine: &BrowserEngine, name: &str, args: &Value) 
         "navigate" => {
             let url = args.get("url").and_then(Value::as_str).unwrap_or("");
             match engine.navigate_active(url).await {
-                Ok(dest) => (format!("Navigated active tab to {dest}"), true),
+                Ok(dest) => {
+                    wait_for_page_ready(engine, &dest).await;
+                    (format!("Navigated active tab to {dest}"), true)
+                }
                 Err(e) => (format!("Navigation error: {e}"), false),
             }
         }
@@ -256,7 +309,10 @@ async fn execute_browser_tool(engine: &BrowserEngine, name: &str, args: &Value) 
                 .and_then(Value::as_str)
                 .unwrap_or("solar://newtab");
             match engine.open_tab(url, true).await {
-                Ok(tab) => (format!("Opened tab {} at {}", tab.id, tab.url), true),
+                Ok(tab) => {
+                    wait_for_page_ready(engine, &tab.url).await;
+                    (format!("Opened tab {} at {}", tab.id, tab.url), true)
+                }
                 Err(e) => (format!("Open tab error: {e}"), false),
             }
         }

@@ -26,7 +26,7 @@ Workspace files available right now:
 - `transcript.jsonl`: your live conversation & step transcript. You may read, inspect, summarize, or compact it between steps if context grows large.
 - `browser_context.json`: structured snapshot of the user's active Solar browser tab (URL, title, visible text, links, interactive coordinates, and accessibility summary).
 - Environment variables: `SOLAR_CDP_URL` (live Chromium DevTools WebSocket), `SOLAR_CONTROL_URL`, `SOLAR_MCP_BIN` (path to fast native `solar-mcp` CLI), `SOLAR_ACTIVE_URL`, `SOLAR_SESSION_DIR`.
-- Fast browser CLI (`$SOLAR_MCP_BIN`, <10ms per call): `tabs`, `open <url>`, `navigate <url>`, `focus <id>`, `close <id>`, `snapshot`, `click`, `type`, `key`, `scroll`, `select`, `wait`, `eval`, `run '<json_steps>' [--snapshot]`. Prefer `run` to batch multi-step flows into one round-trip.
+- Fast browser CLI (`$SOLAR_MCP_BIN`, <10ms per call, always outputs JSON — no `--json` flag needed): `tabs`, `open <url>`, `navigate <url>`, `focus <id>`, `close <id>`, `snapshot`, `click`, `type`, `key`, `scroll`, `select`, `wait`, `eval`, `run '<json_steps>' [--snapshot]`. `snapshot` includes `href` on `<a>` links. Stateless CLI calls should pass `--target <id>` to pin a specific tab across commands (or use `run` to batch multi-step flows over one CDP session).
 
 Every tool result ends with a `[meter: ...]` status line showing elapsed wall-clock time, token consumption, estimated cost, and step count. Use it to pace your work efficiently.
 
@@ -140,6 +140,7 @@ impl FreehandHarness {
             FREEHAND_SYSTEM_PROMPT.to_owned()
         };
 
+        let mut emitted_final = false;
         for step in 1..=config.max_steps {
             if *cancel_rx.borrow() {
                 let _ = tx.send(AgentEvent::Status {
@@ -185,6 +186,7 @@ impl FreehandHarness {
             });
 
             if resp.tool_calls.is_empty() {
+                emitted_final = true;
                 let _ = tx.send(AgentEvent::AssistantMessage {
                     text: resp.text,
                     timestamp: Utc::now(),
@@ -247,6 +249,41 @@ impl FreehandHarness {
                     tool_call_id: Some(tc.id),
                     tool_calls: vec![],
                 });
+            }
+        }
+
+        if !emitted_final && !*cancel_rx.borrow() {
+            messages.push(LlmMessage {
+                role: MessageRole::User,
+                content: "Step budget reached. Synthesize your findings now in clean Markdown without calling any tools.".into(),
+                tool_call_id: None,
+                tool_calls: vec![],
+            });
+            meter.elapsed_ms = started.elapsed().as_millis() as u64;
+            if let Ok(final_resp) = provider
+                .complete(&config.model, &system_prompt, &messages, &[])
+                .await
+            {
+                meter.record_usage(final_resp.input_tokens, final_resp.output_tokens);
+                meter.elapsed_ms = started.elapsed().as_millis() as u64;
+                let _ = append_transcript_line(
+                    &transcript_path,
+                    &json!({
+                        "ts": Utc::now(),
+                        "role": "assistant",
+                        "step": config.max_steps + 1,
+                        "text": final_resp.text,
+                        "tool_calls": [],
+                        "meter": meter.format_meter_line()
+                    }),
+                );
+                let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));
+                if !final_resp.text.trim().is_empty() {
+                    let _ = tx.send(AgentEvent::AssistantMessage {
+                        text: final_resp.text,
+                        timestamp: Utc::now(),
+                    });
+                }
             }
         }
 
