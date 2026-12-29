@@ -5025,7 +5025,7 @@ dependencies = [
 
 [[package]]
 name = "solar-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5045,7 +5045,7 @@ dependencies = [
 
 [[package]]
 name = "solar-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -5079,7 +5079,7 @@ dependencies = [
 
 [[package]]
 name = "solar-cdp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "futures-util",
@@ -5094,14 +5094,14 @@ dependencies = [
 
 [[package]]
 name = "solar-cef-helper"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cef",
 ]
 
 [[package]]
 name = "solar-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5120,7 +5120,7 @@ dependencies = [
 
 [[package]]
 name = "solar-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
