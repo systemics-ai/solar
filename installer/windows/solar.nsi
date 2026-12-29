@@ -72,7 +72,7 @@ Section "Solar Browser" SecMain
   SectionIn RO
 
   SetOutPath "$INSTDIR"
-  File /r "${DIST_DIR}/*"
+  File /r "${DIST_DIR}\*"
 
   ; Create uninstaller
   WriteUninstaller "$INSTDIR\Uninstall.exe"

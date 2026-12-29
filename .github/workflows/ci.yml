@@ -133,9 +133,9 @@ jobs:
         run: |
           $ShaderOut = "target\d3d11-shaders"
           New-Item -ItemType Directory -Force -Path $ShaderOut | Out-Null
-          Get-ChildItem "target\release\build\gpui_renderer_d3d11-*\out\*.cso" | ForEach-Object {
-            Copy-Item -Force $_.FullName (Join-Path $ShaderOut $_.Name)
-          }
+          Get-ChildItem "target\release\build" -Recurse -Filter "*.cso" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match "gpui_renderer_d3d11" } |
+            ForEach-Object { Copy-Item -Force $_.FullName (Join-Path $ShaderOut $_.Name) }
           Get-ChildItem $ShaderOut
 
       - name: Upload Windows installer artifacts
