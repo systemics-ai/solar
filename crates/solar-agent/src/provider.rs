@@ -474,7 +474,13 @@ impl ModelProvider for BuiltInLocalProvider {
 
         // Freehand harness local demonstration: inspect browser_context.json and transcript.jsonl via single bash tool
         if has_bash {
-            let cmd = if user_prompt.to_lowercase().contains("link") {
+            let cmd = if cfg!(target_os = "windows") {
+                if user_prompt.to_lowercase().contains("link") {
+                    "if (Test-Path 'browser_context.json') { $d = Get-Content -Raw 'browser_context.json' | ConvertFrom-Json; Write-Output ('URL: ' + $d.url); $links = @($d.links); Write-Output ('Links: ' + $links.Count); $links | Select-Object -First 10 | ForEach-Object { Write-Output ('- ' + $_.text + ' ' + $_.href) } } else { Write-Output 'No browser_context.json' }"
+                } else {
+                    "Get-ChildItem | Select-Object Mode, Length, Name; if (Test-Path 'browser_context.json') { Write-Output '--- browser_context.json ---'; Get-Content -Raw 'browser_context.json' }; if (Test-Path 'transcript.jsonl') { Write-Output '--- transcript lines ---'; @(Get-Content 'transcript.jsonl').Count }"
+                }
+            } else if user_prompt.to_lowercase().contains("link") {
                 "python3 -c \"import json; d=json.load(open('browser_context.json')); print('URL:', d.get('url')); print('Links:', len(d.get('links',[]))); [print('-', l['text'][:50], l['href']) for l in d.get('links',[])[:10]]\""
             } else {
                 "ls -la && echo '--- browser_context.json ---' && head -c 900 browser_context.json && echo '' && echo '--- transcript lines ---' && wc -l transcript.jsonl"
@@ -574,6 +580,8 @@ async fn complete_via_oauth_cli(
     if cli_name == "agy" {
         cmd.arg("--disable-slash-commands");
     }
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
 
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(90),

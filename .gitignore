@@ -5,3 +5,7 @@
 
 # REA working directory (Polar payload, Ghidra tools, evidence)
 .rea/
+.cache/
+.xwin-cache/
+__pycache__/
+*.pyc

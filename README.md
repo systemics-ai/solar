@@ -89,7 +89,9 @@ solar-mcp test examples/ui-smoke-test.json
 
 ---
 
-## Installation (macOS Apple Silicon)
+## Installation
+
+### macOS (Apple Silicon)
 
 Download the latest signed macOS installer from [GitHub Releases](https://github.com/systemics-ai/solar/releases/latest):
 
@@ -99,9 +101,21 @@ Download the latest signed macOS installer from [GitHub Releases](https://github
 
 > **Requirement:** macOS 14.0+ on Apple Silicon (`arm64`). Chromium Embedded Framework 158 is bundled inside `Solar.app`.
 
+### Windows (x64)
+
+Windows builds produce a per-user NSIS installer and portable archive via the `windows-build-and-installer` GitHub Actions job (see [`docs/WINDOWS-PORT.md`](docs/WINDOWS-PORT.md) for the full porting evaluation and roadmap):
+
+- **`Solar-0.1.0-x64-setup.exe`** — NSIS Modern UI 2 installer (no admin prompt; registers `solar://`, Start Menu, Default Apps, and clean uninstaller)
+- **`Solar-0.1.0-x64-portable.zip`** — Standalone portable folder including `solar.exe`, `solar-helper.exe`, `solar-mcp.exe`, and CEF 158 DLLs
+- **`SHA256SUMS-windows.txt`** — Release verification checksums
+
+> **Requirement:** Windows 10 21H2+ or Windows 11 (`x64`) with Direct3D 11 (`FL 11_0`). On Windows, embedded CEF 158 runs in windowless OSR mode (`Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Shift+A`, `Ctrl+\` autofill via Windows Credential Manager / 1Password CLI). To register `solar-mcp.exe` and the `solar-browser` skill locally on Windows, run `pwsh install_agent_plugin.ps1` from the install folder.
+
 ---
 
 ## Building from Source
+
+### macOS
 
 Requires Rust nightly (`nightly-aarch64-apple-darwin`) and Xcode Command Line Tools on macOS:
 
@@ -119,6 +133,27 @@ CEF_PATH="$HOME/.local/share/cef-158" cargo test --workspace
 # Optional: SIGN_IDENTITY="Developer ID Application: ..." INSTALLER_IDENTITY="Developer ID Installer: ..." APPLE_NOTARY_PROFILE="..."
 bash scripts/package_macos.sh release
 ```
+
+### Windows
+
+Requires Rust nightly (`nightly-x86_64-pc-windows-msvc`), Visual Studio Build Tools with C++ & Windows SDK (`fxc.exe` for GPUI D3D11 HLSL shaders), CMake/Ninja, and [NSIS 3](https://nsis.sourceforge.io/) (`choco install nsis -y` or `winget install NSIS.NSIS`):
+
+```powershell
+git clone https://github.com/systemics-ai/solar.git
+cd solar
+
+# Fetch Windows CEF 158 runtime
+pwsh scripts/fetch_cef.ps1
+
+# Run workspace unit tests
+cargo test --workspace
+
+# Build release solar.exe, solar-helper.exe, solar-mcp.exe, portable ZIP & NSIS setup.exe
+# Optional signing: $env:WINDOWS_PFX_PATH="..."; $env:WINDOWS_PFX_PASSWORD="..." (or $env:WINDOWS_SIGN_THUMBPRINT="...")
+pwsh scripts/package_windows.ps1 release
+```
+
+From macOS/Linux, you can also type-check the Windows target with `bash scripts/check_windows_cross.sh` (using `cargo-xwin`). Note that release `solar.exe` builds require real `fxc.exe`-compiled `.cso` shaders (exported automatically by CI as `gpui-d3d11-shaders-x64` for `GPUI_SHADERS_DIR`).
 
 ---
 

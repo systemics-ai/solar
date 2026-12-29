@@ -243,6 +243,8 @@ impl ExternalCliHarness {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
@@ -409,7 +411,19 @@ fn kill_child_group(pid: Option<u32>) {
             let _ = kill(-(id as i32), 9);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(id) = pid
+        && id > 0
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &id.to_string()])
+            .creation_flags(0x0800_0000)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pid;
 }
 

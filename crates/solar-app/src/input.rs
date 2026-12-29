@@ -36,6 +36,7 @@ actions!(
 );
 
 pub fn register_input_keybindings(cx: &mut App) {
+    #[cfg(target_os = "macos")]
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("SolarTextInput")),
         KeyBinding::new("delete", Delete, Some("SolarTextInput")),
@@ -57,6 +58,31 @@ pub fn register_input_keybindings(cx: &mut App) {
         KeyBinding::new("cmd-v", Paste, Some("SolarTextInput")),
         KeyBinding::new("cmd-c", Copy, Some("SolarTextInput")),
         KeyBinding::new("cmd-x", Cut, Some("SolarTextInput")),
+        KeyBinding::new("enter", Submit, Some("SolarTextInput")),
+        KeyBinding::new("escape", Cancel, Some("SolarTextInput")),
+    ]);
+
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("backspace", Backspace, Some("SolarTextInput")),
+        KeyBinding::new("delete", Delete, Some("SolarTextInput")),
+        KeyBinding::new("ctrl-backspace", DeleteWordBackward, Some("SolarTextInput")),
+        KeyBinding::new("left", Left, Some("SolarTextInput")),
+        KeyBinding::new("right", Right, Some("SolarTextInput")),
+        KeyBinding::new("ctrl-left", WordLeft, Some("SolarTextInput")),
+        KeyBinding::new("ctrl-right", WordRight, Some("SolarTextInput")),
+        KeyBinding::new("shift-left", SelectLeft, Some("SolarTextInput")),
+        KeyBinding::new("shift-right", SelectRight, Some("SolarTextInput")),
+        KeyBinding::new("shift-ctrl-left", SelectToStart, Some("SolarTextInput")),
+        KeyBinding::new("shift-home", SelectToStart, Some("SolarTextInput")),
+        KeyBinding::new("shift-ctrl-right", SelectToEnd, Some("SolarTextInput")),
+        KeyBinding::new("shift-end", SelectToEnd, Some("SolarTextInput")),
+        KeyBinding::new("ctrl-a", SelectAll, Some("SolarTextInput")),
+        KeyBinding::new("home", Home, Some("SolarTextInput")),
+        KeyBinding::new("end", End, Some("SolarTextInput")),
+        KeyBinding::new("ctrl-v", Paste, Some("SolarTextInput")),
+        KeyBinding::new("ctrl-c", Copy, Some("SolarTextInput")),
+        KeyBinding::new("ctrl-x", Cut, Some("SolarTextInput")),
         KeyBinding::new("enter", Submit, Some("SolarTextInput")),
         KeyBinding::new("escape", Cancel, Some("SolarTextInput")),
     ]);

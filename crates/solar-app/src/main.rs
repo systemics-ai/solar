@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod browser;
 mod cef_runtime;
 mod controllers;
@@ -37,13 +42,15 @@ fn main() {
         .init();
 
     // Load Chromium Embedded Framework 158 and keep it alive for the entire process lifetime.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     let _cef_guard = {
         let guard = cef_runtime::load_cef_framework();
+        #[cfg(target_os = "macos")]
         if guard.is_some() {
             cef_runtime::install_cr_app_protocol();
-        } else {
-            warn!("CEF 158 framework unavailable; Solar will fall back to external CDP mode");
+        }
+        if guard.is_none() {
+            warn!("CEF 158 runtime unavailable; Solar will fall back to external CDP mode");
         }
         guard
     };
@@ -64,14 +71,14 @@ fn main() {
     let init_engine = engine.clone();
 
     application().run(move |cx: &mut App| {
-        // Initialize in-process headed Chromium 158 on the AppKit main thread.
-        #[cfg(target_os = "macos")]
+        // Initialize in-process Chromium 158 (headed CALayer on macOS, OSR on Windows).
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let debug_port = cef_runtime::allocate_debug_port();
             let profile_dir = cef_runtime::cef_profile_dir();
             match cef_runtime::init_cef(debug_port, &profile_dir) {
                 Ok(()) => {
-                    info!(debug_port, "Solar running on native headed Chromium 158 (CEF)");
+                    info!(debug_port, "Solar running on native embedded Chromium 158 (CEF)");
                     init_runtime.block_on(init_engine.attach_native_cef_host(
                         debug_port,
                         "Chromium/158 (CEF Native)".into(),
@@ -87,13 +94,13 @@ fn main() {
         cx.on_app_quit(move |_| {
             let rt = Arc::clone(&quit_runtime);
             let eng = quit_engine.clone();
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let is_native = cef_runtime::is_cef_initialized();
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let is_native = false;
             async move {
                 if is_native {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
                     cef_runtime::shutdown_cef();
                     rt.block_on(eng.shutdown_native());
                 } else {
@@ -148,8 +155,22 @@ fn main() {
             ]),
             Menu::new("Window").items(vec![
                 MenuItem::action("Downloads", ToggleDownloads),
-                MenuItem::action("Passwords & Touch ID", TogglePasswords),
-                MenuItem::action("Autofill with Touch ID", TouchIdAutofill),
+                MenuItem::action(
+                    if cfg!(target_os = "macos") {
+                        "Passwords & Touch ID"
+                    } else {
+                        "Passwords & Autofill"
+                    },
+                    TogglePasswords,
+                ),
+                MenuItem::action(
+                    if cfg!(target_os = "macos") {
+                        "Autofill with Touch ID"
+                    } else {
+                        "Unlock & Autofill"
+                    },
+                    TouchIdAutofill,
+                ),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
             ]),
@@ -167,8 +188,12 @@ fn main() {
                 window_background: WindowBackgroundAppearance::Blurred,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Solar".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(px(16.0), px(15.0))),
+                    appears_transparent: cfg!(target_os = "macos"),
+                    traffic_light_position: if cfg!(target_os = "macos") {
+                        Some(point(px(16.0), px(15.0)))
+                    } else {
+                        None
+                    },
                 }),
                 ..Default::default()
             },

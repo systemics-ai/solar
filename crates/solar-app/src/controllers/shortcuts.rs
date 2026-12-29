@@ -21,6 +21,7 @@ pub struct ShortcutSpec {
 pub struct ShortcutRegistry;
 
 impl ShortcutRegistry {
+    #[cfg(target_os = "macos")]
     #[allow(dead_code)]
     pub const SPECS: &'static [ShortcutSpec] = &[
         ShortcutSpec { keystroke: "cmd-l", label: "Focus Omnibox", category: "Navigation" },
@@ -53,7 +54,41 @@ impl ShortcutRegistry {
         ShortcutSpec { keystroke: "cmd-q", label: "Quit Solar", category: "App" },
     ];
 
+    #[cfg(not(target_os = "macos"))]
+    #[allow(dead_code)]
+    pub const SPECS: &'static [ShortcutSpec] = &[
+        ShortcutSpec { keystroke: "ctrl-l", label: "Focus Omnibox", category: "Navigation" },
+        ShortcutSpec { keystroke: "ctrl-r", label: "Reload Page", category: "Navigation" },
+        ShortcutSpec { keystroke: "ctrl-shift-r", label: "Hard Reload Page", category: "Navigation" },
+        ShortcutSpec { keystroke: "ctrl-p", label: "Print Page", category: "Page" },
+        ShortcutSpec { keystroke: "ctrl-=", label: "Zoom In", category: "View" },
+        ShortcutSpec { keystroke: "ctrl--", label: "Zoom Out", category: "View" },
+        ShortcutSpec { keystroke: "ctrl-0", label: "Actual Size", category: "View" },
+        ShortcutSpec { keystroke: "alt-left", label: "Back", category: "Navigation" },
+        ShortcutSpec { keystroke: "alt-right", label: "Forward", category: "Navigation" },
+        ShortcutSpec { keystroke: "ctrl-t", label: "New Tab", category: "Tabs" },
+        ShortcutSpec { keystroke: "ctrl-w", label: "Close Tab", category: "Tabs" },
+        ShortcutSpec { keystroke: "ctrl-shift-t", label: "Reopen Closed Tab", category: "History" },
+        ShortcutSpec { keystroke: "ctrl-shift-delete", label: "Clear Browsing Data", category: "History" },
+        ShortcutSpec { keystroke: "ctrl-tab", label: "Next Tab", category: "Tabs" },
+        ShortcutSpec { keystroke: "ctrl-shift-tab", label: "Previous Tab", category: "Tabs" },
+        ShortcutSpec { keystroke: "ctrl-shift-n", label: "Detach Tab to Window", category: "Tabs" },
+        ShortcutSpec { keystroke: "ctrl-f", label: "Find in Page", category: "Page" },
+        ShortcutSpec { keystroke: "ctrl-g", label: "Find Next", category: "Page" },
+        ShortcutSpec { keystroke: "ctrl-shift-g", label: "Find Previous", category: "Page" },
+        ShortcutSpec { keystroke: "ctrl-d", label: "Bookmark Page", category: "Chrome" },
+        ShortcutSpec { keystroke: "ctrl-shift-b", label: "Toggle Bookmarks Bar", category: "Chrome" },
+        ShortcutSpec { keystroke: "ctrl-j", label: "Toggle Downloads", category: "Chrome" },
+        ShortcutSpec { keystroke: "ctrl-shift-p", label: "Passwords & Autofill", category: "Chrome" },
+        ShortcutSpec { keystroke: "ctrl-\\", label: "Unlock & Autofill", category: "Chrome" },
+        ShortcutSpec { keystroke: "ctrl-shift-a", label: "Toggle Agent Sidebar", category: "Agent" },
+        ShortcutSpec { keystroke: "ctrl-shift-i", label: "Toggle DevTools", category: "Developer" },
+        ShortcutSpec { keystroke: "ctrl-alt-t", label: "Toggle Theme", category: "Appearance" },
+        ShortcutSpec { keystroke: "ctrl-q", label: "Quit Solar", category: "App" },
+    ];
+
     pub fn bind_all(cx: &mut App) {
+        #[cfg(target_os = "macos")]
         cx.bind_keys([
             KeyBinding::new("cmd-l", FocusOmnibox, None),
             KeyBinding::new("cmd-t", NewTab, None),
@@ -92,6 +127,53 @@ impl ShortcutRegistry {
             KeyBinding::new("cmd-alt-i", ToggleDevTools, None),
             KeyBinding::new("cmd-shift-t", ToggleTheme, None),
             KeyBinding::new("cmd-q", QuitApp, None),
+        ]);
+
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([
+            KeyBinding::new("ctrl-l", FocusOmnibox, None),
+            KeyBinding::new("ctrl-t", NewTab, None),
+            KeyBinding::new("ctrl-w", CloseTab, None),
+            KeyBinding::new("ctrl-shift-t", ReopenClosedTab, None),
+            KeyBinding::new("ctrl-shift-delete", ClearBrowsingData, None),
+            KeyBinding::new("ctrl-r", ReloadTab, None),
+            KeyBinding::new("f5", ReloadTab, None),
+            KeyBinding::new("ctrl-shift-r", HardReloadTab, None),
+            KeyBinding::new("ctrl-f5", HardReloadTab, None),
+            KeyBinding::new("ctrl-p", PrintPage, None),
+            KeyBinding::new("ctrl-=", ZoomIn, None),
+            KeyBinding::new("ctrl--", ZoomOut, None),
+            KeyBinding::new("ctrl-0", ZoomReset, None),
+            KeyBinding::new("alt-left", NavigateBack, None),
+            KeyBinding::new("alt-right", NavigateForward, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+            KeyBinding::new("ctrl-shift-n", DetachActiveTab, None),
+            KeyBinding::new("ctrl-1", SwitchTab1, None),
+            KeyBinding::new("ctrl-2", SwitchTab2, None),
+            KeyBinding::new("ctrl-3", SwitchTab3, None),
+            KeyBinding::new("ctrl-4", SwitchTab4, None),
+            KeyBinding::new("ctrl-5", SwitchTab5, None),
+            KeyBinding::new("ctrl-6", SwitchTab6, None),
+            KeyBinding::new("ctrl-7", SwitchTab7, None),
+            KeyBinding::new("ctrl-8", SwitchTab8, None),
+            KeyBinding::new("ctrl-9", SwitchTab9, None),
+            KeyBinding::new("ctrl-f", FindInPage, None),
+            KeyBinding::new("ctrl-g", FindNext, None),
+            KeyBinding::new("f3", FindNext, None),
+            KeyBinding::new("ctrl-shift-g", FindPrevious, None),
+            KeyBinding::new("shift-f3", FindPrevious, None),
+            KeyBinding::new("ctrl-d", BookmarkActiveTab, None),
+            KeyBinding::new("ctrl-shift-b", ToggleBookmarksBar, None),
+            KeyBinding::new("ctrl-j", ToggleDownloads, None),
+            KeyBinding::new("ctrl-shift-j", ToggleDownloads, None),
+            KeyBinding::new("ctrl-shift-p", TogglePasswords, None),
+            KeyBinding::new("ctrl-\\", TouchIdAutofill, None),
+            KeyBinding::new("ctrl-shift-a", ToggleSidebar, None),
+            KeyBinding::new("ctrl-shift-i", ToggleDevTools, None),
+            KeyBinding::new("f12", ToggleDevTools, None),
+            KeyBinding::new("ctrl-alt-t", ToggleTheme, None),
+            KeyBinding::new("ctrl-q", QuitApp, None),
         ]);
     }
 }

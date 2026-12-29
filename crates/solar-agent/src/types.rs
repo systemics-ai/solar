@@ -7,76 +7,150 @@ use uuid::Uuid;
 
 use crate::swarm::{SwarmConfig, SwarmNodeStatus, SwarmTier};
 
-/// Build a macOS/Unix `PATH` that includes standard developer & CLI locations
-/// (`/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `~/.bun/bin`, `~/.cargo/bin`, etc.)
-/// which GUI `.app` bundles launched via Finder/Spotlight do not inherit from login shells.
+/// Build a platform-appropriate `PATH` that includes standard developer & CLI locations
+/// (e.g. Homebrew/`~/.local/bin` on Unix, WinGet/`%APPDATA%\npm`/`~/.bun/bin` on Windows)
+/// which GUI apps launched outside login shells may not inherit.
 pub fn enriched_shell_path() -> String {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let home = dirs::home_dir();
 
-    if let Some(ref h) = home {
-        dirs.push(h.join(".local/bin"));
-        dirs.push(h.join(".bun/bin"));
-        dirs.push(h.join(".cargo/bin"));
-        dirs.push(h.join(".npm-global/bin"));
-        dirs.push(h.join(".volta/bin"));
-        dirs.push(h.join(".fnm/current/bin"));
-        // Include latest nvm node bin if present
-        let nvm_versions = h.join(".nvm/versions/node");
-        if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
-            let mut versions: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|e| e.path().join("bin")))
-                .filter(|p| p.is_dir())
-                .collect();
-            versions.sort();
-            if let Some(latest) = versions.pop() {
-                dirs.push(latest);
+    #[cfg(windows)]
+    {
+        if let Some(ref h) = home {
+            dirs.push(h.join(".local").join("bin"));
+            dirs.push(h.join(".bun").join("bin"));
+            dirs.push(h.join(".cargo").join("bin"));
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            dirs.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let local_p = PathBuf::from(local);
+            dirs.push(local_p.join("Microsoft").join("WinGet").join("Links"));
+            dirs.push(
+                local_p
+                    .join("Programs")
+                    .join("Microsoft VS Code")
+                    .join("bin"),
+            );
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            let pf_p = PathBuf::from(pf);
+            dirs.push(pf_p.join("nodejs"));
+            dirs.push(pf_p.join("Git").join("cmd"));
+            dirs.push(pf_p.join("Docker").join("Docker").join("resources").join("bin"));
+        }
+        if let Ok(current) = std::env::var("PATH") {
+            for part in std::env::split_paths(&current) {
+                if !part.as_os_str().is_empty() && !dirs.contains(&part) {
+                    dirs.push(part);
+                }
             }
         }
-    }
-
-    dirs.push(PathBuf::from("/opt/homebrew/bin"));
-    dirs.push(PathBuf::from("/opt/homebrew/sbin"));
-    dirs.push(PathBuf::from("/usr/local/bin"));
-
-    if let Ok(current) = std::env::var("PATH") {
-        for part in std::env::split_paths(&current) {
-            if !part.as_os_str().is_empty() && !dirs.contains(&part) {
-                dirs.push(part);
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            let sys32 = PathBuf::from(sys_root).join("System32");
+            if !dirs.contains(&sys32) {
+                dirs.push(sys32);
             }
         }
+        return std::env::join_paths(dirs)
+            .map(|os| os.to_string_lossy().into_owned())
+            .unwrap_or_default();
     }
 
-    for sys in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-        let p = PathBuf::from(sys);
-        if !dirs.contains(&p) {
-            dirs.push(p);
+    #[cfg(not(windows))]
+    {
+        if let Some(ref h) = home {
+            dirs.push(h.join(".local/bin"));
+            dirs.push(h.join(".bun/bin"));
+            dirs.push(h.join(".cargo/bin"));
+            dirs.push(h.join(".npm-global/bin"));
+            dirs.push(h.join(".volta/bin"));
+            dirs.push(h.join(".fnm/current/bin"));
+            // Include latest nvm node bin if present
+            let nvm_versions = h.join(".nvm/versions/node");
+            if let Ok(entries) = std::fs::read_dir(&nvm_versions) {
+                let mut versions: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|e| e.path().join("bin")))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                versions.sort();
+                if let Some(latest) = versions.pop() {
+                    dirs.push(latest);
+                }
+            }
         }
-    }
 
-    std::env::join_paths(dirs)
-        .map(|os| os.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into())
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/opt/homebrew/sbin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+
+        if let Ok(current) = std::env::var("PATH") {
+            for part in std::env::split_paths(&current) {
+                if !part.as_os_str().is_empty() && !dirs.contains(&part) {
+                    dirs.push(part);
+                }
+            }
+        }
+
+        for sys in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+            let p = PathBuf::from(sys);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+
+        std::env::join_paths(dirs)
+            .map(|os| os.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin".into())
+    }
+}
+
+/// Candidate filenames to probe for an executable name on a directory.
+#[cfg(any(windows, test))]
+fn cli_candidate_names_for_windows(name: &str) -> Vec<String> {
+    if std::path::Path::new(name).extension().is_some() {
+        vec![name.to_owned()]
+    } else {
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            format!("{name}.bat"),
+            name.to_owned(),
+        ]
+    }
 }
 
 /// Resolve an executable binary name across the enriched developer `PATH`.
 pub fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
     let path_str = enriched_shell_path();
     for dir in std::env::split_paths(&path_str) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if let Ok(meta) = std::fs::metadata(&candidate)
-                    && meta.permissions().mode() & 0o111 != 0
-                {
+        #[cfg(windows)]
+        {
+            for cand in cli_candidate_names_for_windows(name) {
+                let candidate = dir.join(cand);
+                if candidate.is_file() {
                     return Some(candidate);
                 }
             }
-            #[cfg(not(unix))]
-            {
-                return Some(candidate);
+        }
+        #[cfg(not(windows))]
+        {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = std::fs::metadata(&candidate)
+                        && meta.permissions().mode() & 0o111 != 0
+                    {
+                        return Some(candidate);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Some(candidate);
+                }
             }
         }
     }
@@ -85,10 +159,11 @@ pub fn resolve_cli_binary(name: &str) -> Option<PathBuf> {
 
 /// Locate the native `solar-mcp` binary (bundle sibling first, then PATH, then `~/.local/bin`).
 pub fn resolve_solar_mcp_binary() -> Option<PathBuf> {
+    let bin_name = format!("solar-mcp{}", std::env::consts::EXE_SUFFIX);
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join("solar-mcp");
+        let sibling = dir.join(&bin_name);
         if sibling.is_file() {
             return Some(sibling);
         }
@@ -97,7 +172,7 @@ pub fn resolve_solar_mcp_binary() -> Option<PathBuf> {
         return Some(found);
     }
     dirs::home_dir()
-        .map(|h| h.join(".local/bin/solar-mcp"))
+        .map(|h| h.join(".local").join("bin").join(&bin_name))
         .filter(|p| p.is_file())
 }
 
@@ -304,8 +379,11 @@ impl CustomCliAgent {
         if bin.is_empty() {
             return None;
         }
-        if bin.contains('/') || bin.starts_with('~') {
-            let expanded = if let Some(rest) = bin.strip_prefix("~/") {
+        if bin.contains('/') || bin.contains('\\') || bin.starts_with('~') {
+            let expanded = if let Some(rest) = bin
+                .strip_prefix("~/")
+                .or_else(|| bin.strip_prefix("~\\"))
+            {
                 dirs::home_dir()
                     .map(|h| h.join(rest))
                     .unwrap_or_else(|| PathBuf::from(bin))
@@ -968,4 +1046,21 @@ pub enum AgentEvent {
         meter: ResourceMeter,
     },
     Error(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_cli_resolution_checks_executable_extensions() {
+        assert_eq!(
+            cli_candidate_names_for_windows("agy"),
+            vec!["agy.exe", "agy.cmd", "agy.bat", "agy"]
+        );
+        assert_eq!(
+            cli_candidate_names_for_windows("op.exe"),
+            vec!["op.exe"]
+        );
+    }
 }

@@ -135,10 +135,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
+    fn windows_test_echo_binary() -> String {
+        static BIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        BIN.get_or_init(|| {
+            let dir =
+                std::env::temp_dir().join(format!("solar-echo-bin-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let src = dir.join("echo.rs");
+            let exe = dir.join("solar_test_echo.exe");
+            std::fs::write(
+                &src,
+                "fn main() { println!(\"{}\", std::env::args().skip(1).collect::<Vec<_>>().join(\" \")); }\n",
+            )
+            .expect("write echo.rs");
+            let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+            let status = std::process::Command::new(rustc)
+                .arg(&src)
+                .arg("-o")
+                .arg(&exe)
+                .status()
+                .expect("invoke rustc for test echo binary");
+            assert!(status.success(), "rustc failed to compile test echo binary");
+            exe.display().to_string()
+        })
+        .clone()
+    }
+
+    fn test_echo_agent(name: &str, suffix_args: &str) -> CustomCliAgent {
+        #[cfg(unix)]
+        {
+            CustomCliAgent::new(name, "/bin/echo", suffix_args)
+        }
+        #[cfg(windows)]
+        {
+            CustomCliAgent::new(name, windows_test_echo_binary(), suffix_args)
+        }
+    }
+
     #[tokio::test]
     async fn custom_cli_harness_executes_and_returns_stdout() {
         let engine = BrowserEngine::new_uninitialized();
-        let custom = CustomCliAgent::new("Echo Test", "/bin/echo", "SOLAR_CUSTOM:{url}:{prompt}");
+        let custom = test_echo_agent("Echo Test", "SOLAR_CUSTOM:{url}:{prompt}");
         let config = AgentRunConfig {
             harness: HarnessKind::CustomCli(custom),
             include_active_tab_context: false,
@@ -334,7 +372,7 @@ mod tests {
 
     #[tokio::test]
     async fn swarm_harness_runs_hierarchical_workers_and_synthesizes() {
-        let echo_cli = HarnessKind::CustomCli(CustomCliAgent::new("Echo", "/bin/echo", "{prompt}"));
+        let echo_cli = HarnessKind::CustomCli(test_echo_agent("Echo", "{prompt}"));
         let mut swarm_cfg = SwarmConfig::for_profile(SwarmProfileKind::Research, echo_cli.clone());
         swarm_cfg.hierarchy = SwarmHierarchyMode::ExecutiveManagersWorkers;
         swarm_cfg.require_verification_pass = true;
