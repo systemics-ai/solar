@@ -2560,7 +2560,7 @@ impl SolarBrowser {
                         .ok()
                         .and_then(|wh| match wh.as_raw() {
                             RawWindowHandle::Win32(h) => {
-                                Some(cef::sys::HWND(h.hwnd.get() as *mut std::ffi::c_void))
+                                Some(cef::sys::HWND(h.hwnd.get() as *mut cef::sys::HWND__))
                             }
                             _ => None,
                         })
