@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, DragMoveEvent, Entity, FocusHandle, Focusable, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    RenderImage, ScrollEvent, ScrollHandle, Task, TitlebarOptions, Window,
+    App, Bounds, ClipboardItem, Context, CursorStyle, DragMoveEvent, Entity, FocusHandle,
+    Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, RenderImage, ScrollEvent, ScrollHandle, Task, TitlebarOptions, Window,
     WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, div, img, point, prelude::*,
     px, rgb, rgba, size, svg,
 };
@@ -36,7 +36,8 @@ use crate::cef_runtime::{self, CefUiEvent};
 use crate::controllers::{
     BookmarkController, DetectedPasswordManager, DownloadController, DownloadState,
     FindBarController, HistoryController, InputRect, LoginFieldKind, LoginSignalKind,
-    PasswordManagerKind, SavedAccountHint, SavedSession, StoredCredential, TouchIdAvailability,
+    PasswordManagerKind, SavedAccountHint, SavedPaneSizes, SavedSession, StoredCredential,
+    TouchIdAvailability,
     authenticate_touch_id, build_autofill_js, build_fill_generated_password_js, build_fill_otp_js,
     check_touch_id_availability, detect_available_managers, extract_host, generate_strong_password,
     host_candidates_for_url, is_onepassword_app_installed, is_onepassword_cli_installed,
@@ -249,6 +250,378 @@ impl Render for DraggedTab {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneResizeKind {
+    AgentSidebarWidth,
+    AgentComposerHeight,
+    ModelDropdownHeight,
+    PasswordsWidth,
+    PasswordsHeight,
+    PasswordsCorner,
+    DownloadsWidth,
+    DownloadsHeight,
+    DownloadsCorner,
+    FindBarWidth,
+    PermissionWidth,
+    LoginBannerWidth,
+}
+
+impl PaneResizeKind {
+    fn cursor_style(self) -> CursorStyle {
+        match self {
+            Self::AgentSidebarWidth => CursorStyle::ResizeColumn,
+            Self::AgentComposerHeight | Self::ModelDropdownHeight => CursorStyle::ResizeRow,
+            Self::PasswordsWidth
+            | Self::DownloadsWidth
+            | Self::FindBarWidth
+            | Self::PermissionWidth
+            | Self::LoginBannerWidth => CursorStyle::ResizeLeftRight,
+            Self::PasswordsHeight | Self::DownloadsHeight => CursorStyle::ResizeUpDown,
+            Self::PasswordsCorner | Self::DownloadsCorner => CursorStyle::ResizeUpRightDownLeft,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PaneResizeDrag(PaneResizeKind);
+
+struct EmptyResizeGhost;
+
+impl Render for EmptyResizeGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(0.0))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PaneResizeAnchor {
+    kind: PaneResizeKind,
+    start_mouse: Point<Pixels>,
+    start_width: f32,
+    start_height: f32,
+}
+
+const DEFAULT_AGENT_SIDEBAR_WIDTH: f32 = 400.0;
+const DEFAULT_AGENT_COMPOSER_HEIGHT: f32 = 40.0;
+const DEFAULT_MODEL_DROPDOWN_HEIGHT: f32 = 220.0;
+const DEFAULT_PASSWORDS_WIDTH: f32 = 360.0;
+const DEFAULT_PASSWORDS_HEIGHT: f32 = 600.0;
+const DEFAULT_DOWNLOADS_WIDTH: f32 = 340.0;
+const DEFAULT_DOWNLOADS_HEIGHT: f32 = 360.0;
+const DEFAULT_FIND_BAR_WIDTH: f32 = 336.0;
+const DEFAULT_PERMISSION_WIDTH: f32 = 300.0;
+const DEFAULT_LOGIN_BANNER_WIDTH: f32 = 340.0;
+
+#[derive(Debug, Clone, Copy)]
+struct PaneLayoutState {
+    agent_sidebar_width: f32,
+    agent_composer_height: f32,
+    model_dropdown_height: f32,
+    model_dropdown_height_pinned: bool,
+    passwords_width: f32,
+    passwords_height: f32,
+    passwords_height_pinned: bool,
+    downloads_width: f32,
+    downloads_height: f32,
+    downloads_height_pinned: bool,
+    find_bar_width: f32,
+    permission_width: f32,
+    login_banner_width: f32,
+}
+
+impl Default for PaneLayoutState {
+    fn default() -> Self {
+        Self {
+            agent_sidebar_width: DEFAULT_AGENT_SIDEBAR_WIDTH,
+            agent_composer_height: DEFAULT_AGENT_COMPOSER_HEIGHT,
+            model_dropdown_height: DEFAULT_MODEL_DROPDOWN_HEIGHT,
+            model_dropdown_height_pinned: false,
+            passwords_width: DEFAULT_PASSWORDS_WIDTH,
+            passwords_height: DEFAULT_PASSWORDS_HEIGHT,
+            passwords_height_pinned: false,
+            downloads_width: DEFAULT_DOWNLOADS_WIDTH,
+            downloads_height: DEFAULT_DOWNLOADS_HEIGHT,
+            downloads_height_pinned: false,
+            find_bar_width: DEFAULT_FIND_BAR_WIDTH,
+            permission_width: DEFAULT_PERMISSION_WIDTH,
+            login_banner_width: DEFAULT_LOGIN_BANNER_WIDTH,
+        }
+    }
+}
+
+impl PaneLayoutState {
+    fn from_saved(saved: &SavedPaneSizes) -> Self {
+        Self {
+            agent_sidebar_width: saved
+                .agent_sidebar_width
+                .map(|v| (v as f32).clamp(260.0, 1200.0))
+                .unwrap_or(DEFAULT_AGENT_SIDEBAR_WIDTH),
+            agent_composer_height: saved
+                .agent_composer_height
+                .map(|v| (v as f32).clamp(38.0, 300.0))
+                .unwrap_or(DEFAULT_AGENT_COMPOSER_HEIGHT),
+            model_dropdown_height: saved
+                .model_dropdown_height
+                .map(|v| (v as f32).clamp(120.0, 520.0))
+                .unwrap_or(DEFAULT_MODEL_DROPDOWN_HEIGHT),
+            model_dropdown_height_pinned: saved.model_dropdown_height_pinned,
+            passwords_width: saved
+                .passwords_width
+                .map(|v| (v as f32).clamp(280.0, 760.0))
+                .unwrap_or(DEFAULT_PASSWORDS_WIDTH),
+            passwords_height: saved
+                .passwords_height
+                .map(|v| (v as f32).clamp(240.0, 860.0))
+                .unwrap_or(DEFAULT_PASSWORDS_HEIGHT),
+            passwords_height_pinned: saved.passwords_height_pinned,
+            downloads_width: saved
+                .downloads_width
+                .map(|v| (v as f32).clamp(260.0, 760.0))
+                .unwrap_or(DEFAULT_DOWNLOADS_WIDTH),
+            downloads_height: saved
+                .downloads_height
+                .map(|v| (v as f32).clamp(180.0, 820.0))
+                .unwrap_or(DEFAULT_DOWNLOADS_HEIGHT),
+            downloads_height_pinned: saved.downloads_height_pinned,
+            find_bar_width: saved
+                .find_bar_width
+                .map(|v| (v as f32).clamp(240.0, 720.0))
+                .unwrap_or(DEFAULT_FIND_BAR_WIDTH),
+            permission_width: saved
+                .permission_width
+                .map(|v| (v as f32).clamp(240.0, 640.0))
+                .unwrap_or(DEFAULT_PERMISSION_WIDTH),
+            login_banner_width: saved
+                .login_banner_width
+                .map(|v| (v as f32).clamp(260.0, 680.0))
+                .unwrap_or(DEFAULT_LOGIN_BANNER_WIDTH),
+        }
+    }
+
+    fn to_saved(self) -> SavedPaneSizes {
+        SavedPaneSizes {
+            agent_sidebar_width: Some(self.agent_sidebar_width.round() as u32),
+            agent_composer_height: Some(self.agent_composer_height.round() as u32),
+            model_dropdown_height: Some(self.model_dropdown_height.round() as u32),
+            model_dropdown_height_pinned: self.model_dropdown_height_pinned,
+            passwords_width: Some(self.passwords_width.round() as u32),
+            passwords_height: Some(self.passwords_height.round() as u32),
+            passwords_height_pinned: self.passwords_height_pinned,
+            downloads_width: Some(self.downloads_width.round() as u32),
+            downloads_height: Some(self.downloads_height.round() as u32),
+            downloads_height_pinned: self.downloads_height_pinned,
+            find_bar_width: Some(self.find_bar_width.round() as u32),
+            permission_width: Some(self.permission_width.round() as u32),
+            login_banner_width: Some(self.login_banner_width.round() as u32),
+        }
+    }
+
+    fn effective_agent_sidebar_width(&self, win_w: f32) -> f32 {
+        let max_w = (win_w - 320.0).max(260.0);
+        self.agent_sidebar_width.clamp(260.0, max_w)
+    }
+
+    fn effective_agent_composer_height(&self, win_h: f32) -> f32 {
+        let max_h = (win_h * 0.48).clamp(120.0, 300.0);
+        self.agent_composer_height.clamp(38.0, max_h)
+    }
+
+    fn effective_passwords_width(&self, vp_w: f32) -> f32 {
+        let max_w = (vp_w - 32.0).clamp(280.0, 760.0);
+        self.passwords_width.clamp(280.0, max_w)
+    }
+
+    fn effective_passwords_height(&self, vp_h: f32) -> f32 {
+        let max_h = (vp_h - 28.0).clamp(240.0, 860.0);
+        self.passwords_height.clamp(240.0, max_h)
+    }
+
+    fn effective_downloads_width(&self, vp_w: f32) -> f32 {
+        let max_w = (vp_w - 32.0).clamp(260.0, 760.0);
+        self.downloads_width.clamp(260.0, max_w)
+    }
+
+    fn effective_downloads_height(&self, vp_h: f32) -> f32 {
+        let max_h = (vp_h - 28.0).clamp(180.0, 820.0);
+        self.downloads_height.clamp(180.0, max_h)
+    }
+
+    fn effective_find_bar_width(&self, vp_w: f32) -> f32 {
+        let max_w = (vp_w - 32.0).clamp(240.0, 720.0);
+        self.find_bar_width.clamp(240.0, max_w)
+    }
+
+    fn effective_permission_width(&self, vp_w: f32) -> f32 {
+        let max_w = (vp_w - 32.0).clamp(240.0, 640.0);
+        self.permission_width.clamp(240.0, max_w)
+    }
+
+    fn effective_login_banner_width(&self, vp_w: f32) -> f32 {
+        let max_w = (vp_w - 32.0).clamp(260.0, 680.0);
+        self.login_banner_width.clamp(260.0, max_w)
+    }
+
+    fn reset(&mut self, kind: PaneResizeKind) {
+        match kind {
+            PaneResizeKind::AgentSidebarWidth => {
+                self.agent_sidebar_width = DEFAULT_AGENT_SIDEBAR_WIDTH;
+            }
+            PaneResizeKind::AgentComposerHeight => {
+                self.agent_composer_height = DEFAULT_AGENT_COMPOSER_HEIGHT;
+            }
+            PaneResizeKind::ModelDropdownHeight => {
+                self.model_dropdown_height = DEFAULT_MODEL_DROPDOWN_HEIGHT;
+                self.model_dropdown_height_pinned = false;
+            }
+            PaneResizeKind::PasswordsWidth => {
+                self.passwords_width = DEFAULT_PASSWORDS_WIDTH;
+            }
+            PaneResizeKind::PasswordsHeight => {
+                self.passwords_height = DEFAULT_PASSWORDS_HEIGHT;
+                self.passwords_height_pinned = false;
+            }
+            PaneResizeKind::PasswordsCorner => {
+                self.passwords_width = DEFAULT_PASSWORDS_WIDTH;
+                self.passwords_height = DEFAULT_PASSWORDS_HEIGHT;
+                self.passwords_height_pinned = false;
+            }
+            PaneResizeKind::DownloadsWidth => {
+                self.downloads_width = DEFAULT_DOWNLOADS_WIDTH;
+            }
+            PaneResizeKind::DownloadsHeight => {
+                self.downloads_height = DEFAULT_DOWNLOADS_HEIGHT;
+                self.downloads_height_pinned = false;
+            }
+            PaneResizeKind::DownloadsCorner => {
+                self.downloads_width = DEFAULT_DOWNLOADS_WIDTH;
+                self.downloads_height = DEFAULT_DOWNLOADS_HEIGHT;
+                self.downloads_height_pinned = false;
+            }
+            PaneResizeKind::FindBarWidth => {
+                self.find_bar_width = DEFAULT_FIND_BAR_WIDTH;
+            }
+            PaneResizeKind::PermissionWidth => {
+                self.permission_width = DEFAULT_PERMISSION_WIDTH;
+            }
+            PaneResizeKind::LoginBannerWidth => {
+                self.login_banner_width = DEFAULT_LOGIN_BANNER_WIDTH;
+            }
+        }
+    }
+
+    fn apply_drag(
+        &mut self,
+        anchor: PaneResizeAnchor,
+        mouse: Point<Pixels>,
+        win_w: f32,
+        win_h: f32,
+        vp_w: f32,
+        vp_h: f32,
+    ) -> bool {
+        let dx: f32 = (mouse.x - anchor.start_mouse.x).into();
+        let dy: f32 = (mouse.y - anchor.start_mouse.y).into();
+        let mut changed = false;
+
+        fn set_f32(slot: &mut f32, next: f32) -> bool {
+            if (next - *slot).abs() >= 0.5 {
+                *slot = next;
+                true
+            } else {
+                false
+            }
+        }
+
+        match anchor.kind {
+            PaneResizeKind::AgentSidebarWidth => {
+                let max_w = (win_w - 320.0).max(260.0);
+                let next = (anchor.start_width - dx).clamp(260.0, max_w);
+                changed |= set_f32(&mut self.agent_sidebar_width, next);
+            }
+            PaneResizeKind::AgentComposerHeight => {
+                let max_h = (win_h * 0.48).clamp(120.0, 300.0);
+                let next = (anchor.start_height - dy).clamp(38.0, max_h);
+                changed |= set_f32(&mut self.agent_composer_height, next);
+            }
+            PaneResizeKind::ModelDropdownHeight => {
+                let next = (anchor.start_height + dy).clamp(120.0, 520.0);
+                if !self.model_dropdown_height_pinned {
+                    self.model_dropdown_height_pinned = true;
+                    changed = true;
+                }
+                changed |= set_f32(&mut self.model_dropdown_height, next);
+            }
+            PaneResizeKind::PasswordsWidth => {
+                let max_w = (vp_w - 32.0).clamp(280.0, 760.0);
+                let next = (anchor.start_width - dx).clamp(280.0, max_w);
+                changed |= set_f32(&mut self.passwords_width, next);
+            }
+            PaneResizeKind::PasswordsHeight => {
+                let max_h = (vp_h - 28.0).clamp(240.0, 860.0);
+                let next = (anchor.start_height + dy).clamp(240.0, max_h);
+                if !self.passwords_height_pinned {
+                    self.passwords_height_pinned = true;
+                    changed = true;
+                }
+                changed |= set_f32(&mut self.passwords_height, next);
+            }
+            PaneResizeKind::PasswordsCorner => {
+                let max_w = (vp_w - 32.0).clamp(280.0, 760.0);
+                let max_h = (vp_h - 28.0).clamp(240.0, 860.0);
+                let next_w = (anchor.start_width - dx).clamp(280.0, max_w);
+                let next_h = (anchor.start_height + dy).clamp(240.0, max_h);
+                if !self.passwords_height_pinned {
+                    self.passwords_height_pinned = true;
+                    changed = true;
+                }
+                changed |= set_f32(&mut self.passwords_width, next_w);
+                changed |= set_f32(&mut self.passwords_height, next_h);
+            }
+            PaneResizeKind::DownloadsWidth => {
+                let max_w = (vp_w - 32.0).clamp(260.0, 760.0);
+                let next = (anchor.start_width - dx).clamp(260.0, max_w);
+                changed |= set_f32(&mut self.downloads_width, next);
+            }
+            PaneResizeKind::DownloadsHeight => {
+                let max_h = (vp_h - 28.0).clamp(180.0, 820.0);
+                let next = (anchor.start_height + dy).clamp(180.0, max_h);
+                if !self.downloads_height_pinned {
+                    self.downloads_height_pinned = true;
+                    changed = true;
+                }
+                changed |= set_f32(&mut self.downloads_height, next);
+            }
+            PaneResizeKind::DownloadsCorner => {
+                let max_w = (vp_w - 32.0).clamp(260.0, 760.0);
+                let max_h = (vp_h - 28.0).clamp(180.0, 820.0);
+                let next_w = (anchor.start_width - dx).clamp(260.0, max_w);
+                let next_h = (anchor.start_height + dy).clamp(180.0, max_h);
+                if !self.downloads_height_pinned {
+                    self.downloads_height_pinned = true;
+                    changed = true;
+                }
+                changed |= set_f32(&mut self.downloads_width, next_w);
+                changed |= set_f32(&mut self.downloads_height, next_h);
+            }
+            PaneResizeKind::FindBarWidth => {
+                let max_w = (vp_w - 32.0).clamp(240.0, 720.0);
+                let next = (anchor.start_width - dx).clamp(240.0, max_w);
+                changed |= set_f32(&mut self.find_bar_width, next);
+            }
+            PaneResizeKind::PermissionWidth => {
+                let max_w = (vp_w - 32.0).clamp(240.0, 640.0);
+                let next = (anchor.start_width + dx).clamp(240.0, max_w);
+                changed |= set_f32(&mut self.permission_width, next);
+            }
+            PaneResizeKind::LoginBannerWidth => {
+                let max_w = (vp_w - 32.0).clamp(260.0, 680.0);
+                let next = (anchor.start_width - dx).clamp(260.0, max_w);
+                changed |= set_f32(&mut self.login_banner_width, next);
+            }
+        }
+        changed
+    }
+}
+
 pub struct SolarBrowser {
     runtime: Arc<Runtime>,
     engine: BrowserEngine,
@@ -318,6 +691,9 @@ pub struct SolarBrowser {
     login_poll_in_flight: Arc<AtomicBool>,
     password_events_tx: mpsc::UnboundedSender<PasswordUiEvent>,
     sidebar: AgentSidebarState,
+    pane_layout: PaneLayoutState,
+    pane_resize_anchor: Option<PaneResizeAnchor>,
+    pane_resize_dragging: bool,
     chat_scroll: ScrollHandle,
     thinking_tick: u64,
     run_started_at: Option<Instant>,
@@ -1173,6 +1549,13 @@ impl SolarBrowser {
             login_poll_in_flight: Arc::new(AtomicBool::new(false)),
             password_events_tx,
             sidebar: AgentSidebarState::default(),
+            pane_layout: if should_boot {
+                PaneLayoutState::from_saved(&SavedSession::load_default().pane_sizes)
+            } else {
+                PaneLayoutState::default()
+            },
+            pane_resize_anchor: None,
+            pane_resize_dragging: false,
             chat_scroll: ScrollHandle::new(),
             thinking_tick: 0,
             run_started_at: None,
@@ -1217,6 +1600,7 @@ impl SolarBrowser {
             return;
         }
         let session = SavedSession::load_default();
+        self.pane_layout = PaneLayoutState::from_saved(&session.pane_sizes);
         if session.tabs.is_empty() {
             return;
         }
@@ -1289,7 +1673,8 @@ impl SolarBrowser {
         if self.is_secondary_window {
             return;
         }
-        let snapshot = SavedSession::from_tab_infos(&self.tabs, &self.tab_groups, self.active_tab);
+        let snapshot = SavedSession::from_tab_infos(&self.tabs, &self.tab_groups, self.active_tab)
+            .with_pane_sizes(self.pane_layout.to_saved());
         let _ = self.session_save_tx.send(snapshot);
     }
 
@@ -3362,8 +3747,14 @@ impl SolarBrowser {
         let config = self.sidebar.active().config.clone();
         let engine = self.engine.clone();
         let tx = self.agent_events_tx.clone();
+        let tx_guard = tx.clone();
         self.runtime.spawn(async move {
-            let _ = run_agent(prompt, config, engine, tx, cancel_rx).await;
+            let join = tokio::spawn(async move {
+                let _ = run_agent(prompt, config, engine, tx, cancel_rx).await;
+            });
+            if let Err(join_err) = join.await {
+                let _ = tx_guard.send(AgentEvent::Error(format!("Agent run aborted: {join_err}")));
+            }
         });
         self.sync_agent_status_to_engine();
         cx.notify();
@@ -6389,8 +6780,196 @@ impl SolarBrowser {
             .into_any_element()
     }
 
-    fn render_find_bar(&self, theme: SolarTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn current_layout_bounds(&self, window: &Window) -> (f32, f32, f32, f32, f32) {
+        let wb = window.bounds();
+        let win_w: f32 = wb.size.width.into();
+        let win_h: f32 = wb.size.height.into();
+        let (vp_w, vp_h, vp_top) = self
+            .viewport_bounds
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|b| {
+                let w: f32 = b.size.width.into();
+                let h: f32 = b.size.height.into();
+                let y: f32 = b.origin.y.into();
+                (w.max(240.0), h.max(180.0), y)
+            })
+            .unwrap_or_else(|| {
+                let est_vp_w = if self.sidebar.open && !self.page_fullscreen {
+                    (win_w - self.pane_layout.agent_sidebar_width - 26.0).max(240.0)
+                } else {
+                    (win_w - 16.0).max(240.0)
+                };
+                (est_vp_w, (win_h - 100.0).max(180.0), 82.0)
+            });
+        (win_w.max(580.0), win_h.max(320.0), vp_w, vp_h, vp_top)
+    }
+
+    fn begin_pane_resize(
+        &mut self,
+        kind: PaneResizeKind,
+        mouse_pos: Point<Pixels>,
+        window: &Window,
+    ) {
+        let (win_w, win_h, vp_w, vp_h, vp_top) = self.current_layout_bounds(window);
+        let mouse_y: f32 = mouse_pos.y.into();
+        let start_width = match kind {
+            PaneResizeKind::AgentSidebarWidth => {
+                self.pane_layout.effective_agent_sidebar_width(win_w)
+            }
+            PaneResizeKind::PasswordsWidth | PaneResizeKind::PasswordsCorner => {
+                self.pane_layout.effective_passwords_width(vp_w)
+            }
+            PaneResizeKind::DownloadsWidth | PaneResizeKind::DownloadsCorner => {
+                self.pane_layout.effective_downloads_width(vp_w)
+            }
+            PaneResizeKind::FindBarWidth => self.pane_layout.effective_find_bar_width(vp_w),
+            PaneResizeKind::PermissionWidth => self.pane_layout.effective_permission_width(vp_w),
+            PaneResizeKind::LoginBannerWidth => self.pane_layout.effective_login_banner_width(vp_w),
+            PaneResizeKind::AgentComposerHeight
+            | PaneResizeKind::ModelDropdownHeight
+            | PaneResizeKind::PasswordsHeight
+            | PaneResizeKind::DownloadsHeight => 0.0,
+        };
+        let start_height = match kind {
+            PaneResizeKind::AgentComposerHeight => {
+                self.pane_layout.effective_agent_composer_height(win_h)
+            }
+            PaneResizeKind::ModelDropdownHeight => self.pane_layout.model_dropdown_height,
+            PaneResizeKind::PasswordsHeight | PaneResizeKind::PasswordsCorner => {
+                let max_h = (vp_h - 28.0).clamp(240.0, 860.0);
+                if self.pane_layout.passwords_height_pinned {
+                    self.pane_layout.passwords_height.clamp(240.0, max_h)
+                } else {
+                    (mouse_y - vp_top - 14.0).clamp(240.0, max_h)
+                }
+            }
+            PaneResizeKind::DownloadsHeight | PaneResizeKind::DownloadsCorner => {
+                let max_h = (vp_h - 28.0).clamp(180.0, 820.0);
+                if self.pane_layout.downloads_height_pinned {
+                    self.pane_layout.downloads_height.clamp(180.0, max_h)
+                } else {
+                    (mouse_y - vp_top - 14.0).clamp(180.0, max_h)
+                }
+            }
+            PaneResizeKind::AgentSidebarWidth
+            | PaneResizeKind::PasswordsWidth
+            | PaneResizeKind::DownloadsWidth
+            | PaneResizeKind::FindBarWidth
+            | PaneResizeKind::PermissionWidth
+            | PaneResizeKind::LoginBannerWidth => 0.0,
+        };
+        self.pane_resize_anchor = Some(PaneResizeAnchor {
+            kind,
+            start_mouse: mouse_pos,
+            start_width,
+            start_height,
+        });
+        self.pane_resize_dragging = false;
+    }
+
+    fn on_pane_resize_drag_move(
+        &mut self,
+        ev: &DragMoveEvent<PaneResizeDrag>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = ev.drag(cx).0;
+        let (win_w, win_h, vp_w, vp_h, _vp_top) = self.current_layout_bounds(window);
+        let anchor = match self.pane_resize_anchor {
+            Some(a) if a.kind == kind => a,
+            _ => {
+                self.begin_pane_resize(kind, ev.event.position, window);
+                match self.pane_resize_anchor {
+                    Some(a) => a,
+                    None => return,
+                }
+            }
+        };
+        let was_dragging = self.pane_resize_dragging;
+        self.pane_resize_dragging = true;
+        if self
+            .pane_layout
+            .apply_drag(anchor, ev.event.position, win_w, win_h, vp_w, vp_h)
+            || !was_dragging
+        {
+            cx.notify();
+        }
+    }
+
+    fn pane_resize_handle(
+        &self,
+        id: &'static str,
+        kind: PaneResizeKind,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .cursor(kind.cursor_style())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    if ev.click_count >= 2 {
+                        this.pane_layout.reset(kind);
+                        this.pane_resize_anchor = None;
+                        this.pane_resize_dragging = false;
+                        this.persist_session();
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else {
+                        this.begin_pane_resize(kind, ev.position, window);
+                    }
+                }),
+            )
+            .on_drag(PaneResizeDrag(kind), |_, _, _, cx| {
+                cx.new(|_| EmptyResizeGhost)
+            })
+    }
+
+    fn render_agent_sidebar_splitter(
+        &self,
+        theme: SolarTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.pane_resize_dragging
+            && self
+                .pane_resize_anchor
+                .is_some_and(|a| a.kind == PaneResizeKind::AgentSidebarWidth);
+        self.pane_resize_handle(
+            "agent-sidebar-splitter",
+            PaneResizeKind::AgentSidebarWidth,
+            cx,
+        )
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .w(px(10.0))
+        .h_full()
+        .group("sidebar-split-grp")
+        .child(
+            div()
+                .w(px(3.0))
+                .h(px(44.0))
+                .rounded_full()
+                .bg(if active {
+                    theme.accent
+                } else {
+                    gpui::transparent_black()
+                })
+                .group_hover("sidebar-split-grp", |s| s.bg(theme.border_strong)),
+        )
+    }
+
+    fn render_find_bar(
+        &self,
+        theme: SolarTheme,
+        vp_w: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let status = self.find_bar.status_label();
+        let eff_w = self.pane_layout.effective_find_bar_width(vp_w);
         div()
             .id("find-bar-overlay")
             .occlude()
@@ -6400,7 +6979,7 @@ impl SolarBrowser {
             .flex()
             .flex_row()
             .items_center()
-            .w(px(336.0))
+            .w(px(eff_w))
             .h(px(38.0))
             .px(px(12.0))
             .gap(px(6.0))
@@ -6409,6 +6988,14 @@ impl SolarBrowser {
             .border_1()
             .border_color(theme.border_strong)
             .shadow(theme.glass_popover_shadow())
+            .child(
+                self.pane_resize_handle("find-bar-resize-left", PaneResizeKind::FindBarWidth, cx)
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(4.0))
+                    .bottom(px(4.0))
+                    .w(px(8.0)),
+            )
             .child(icon_element(ICON_SEARCH, theme.text_muted, 13.0))
             .child(div().flex_1().child(self.find_input.clone()))
             .when(!status.is_empty(), |el| {
@@ -6446,6 +7033,8 @@ impl SolarBrowser {
     fn render_passwords_popover(
         &self,
         theme: SolarTheme,
+        vp_w: f32,
+        vp_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let host = self.active_http_host();
@@ -6454,8 +7043,10 @@ impl SolarBrowser {
         let status = self.passwords_status.clone();
         let matches = self.passwords_matches.clone();
         let managers = self.passwords_managers.clone();
+        let eff_w = self.pane_layout.effective_passwords_width(vp_w);
+        let eff_h = self.pane_layout.effective_passwords_height(vp_h);
 
-        div()
+        let outer = div()
             .id("passwords-popover")
             .occlude()
             .absolute()
@@ -6463,19 +7054,26 @@ impl SolarBrowser {
             .right(px(16.0))
             .flex()
             .flex_col()
-            .w(px(360.0))
-            .max_h(px(600.0))
-            .overflow_y_scroll()
+            .w(px(eff_w))
+            .overflow_hidden()
             .rounded(theme.radius_xl())
             .bg(theme.overlay_glass)
             .border_1()
             .border_color(theme.border_strong)
-            .shadow(theme.glass_popover_shadow())
-            // Header
+            .shadow(theme.glass_popover_shadow());
+        let outer = if self.pane_layout.passwords_height_pinned {
+            outer.h(px(eff_h))
+        } else {
+            outer.max_h(px(eff_h))
+        };
+
+        outer
+            // Header (pinned)
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .px(px(14.0))
@@ -6540,11 +7138,15 @@ impl SolarBrowser {
                             )),
                     ),
             )
-            // Body
+            // Body (scrollable)
             .child(
                 div()
+                    .id("passwords-popover-body")
                     .flex()
                     .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .p(px(12.0))
                     .gap(px(10.0))
                     // Active site + Touch ID autofill CTA
@@ -7030,6 +7632,46 @@ impl SolarBrowser {
                             ),
                     ),
             )
+            .child(
+                self.pane_resize_handle(
+                    "passwords-resize-left",
+                    PaneResizeKind::PasswordsWidth,
+                    cx,
+                )
+                .absolute()
+                .left(px(0.0))
+                .top(px(12.0))
+                .bottom(px(14.0))
+                .w(px(8.0)),
+            )
+            .child(
+                self.pane_resize_handle(
+                    "passwords-resize-bottom",
+                    PaneResizeKind::PasswordsHeight,
+                    cx,
+                )
+                .absolute()
+                .left(px(14.0))
+                .right(px(12.0))
+                .bottom(px(0.0))
+                .h(px(8.0)),
+            )
+            .child(
+                self.pane_resize_handle(
+                    "passwords-resize-corner",
+                    PaneResizeKind::PasswordsCorner,
+                    cx,
+                )
+                .absolute()
+                .left(px(0.0))
+                .bottom(px(0.0))
+                .size(px(14.0))
+                .flex()
+                .items_end()
+                .justify_start()
+                .p(px(3.0))
+                .child(div().size(px(5.0)).rounded_full().bg(theme.border_strong)),
+            )
     }
 
     fn render_inline_autofill_menu(
@@ -7387,8 +8029,10 @@ impl SolarBrowser {
     fn render_login_banners(
         &self,
         theme: SolarTheme,
+        vp_w: f32,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
+        let banner_w = self.pane_layout.effective_login_banner_width(vp_w);
         if let Some(pending) = self.save_login_banner.clone() {
             let user_display = if pending.username.trim().is_empty() {
                 "Account".to_owned()
@@ -7406,7 +8050,7 @@ impl SolarBrowser {
                     .right(px(16.0))
                     .flex()
                     .flex_col()
-                    .w(px(340.0))
+                    .w(px(banner_w))
                     .p(px(12.0))
                     .gap(px(8.0))
                     .rounded(theme.radius_xl())
@@ -7417,6 +8061,18 @@ impl SolarBrowser {
                     .border_1()
                     .border_color(theme.border_strong)
                     .shadow(theme.glass_popover_shadow())
+                    .child(
+                        self.pane_resize_handle(
+                            "save-login-resize-left",
+                            PaneResizeKind::LoginBannerWidth,
+                            cx,
+                        )
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(8.0))
+                        .bottom(px(8.0))
+                        .w(px(8.0)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -7555,7 +8211,7 @@ impl SolarBrowser {
                     .right(px(16.0))
                     .flex()
                     .flex_col()
-                    .w(px(340.0))
+                    .w(px(banner_w))
                     .p(px(12.0))
                     .gap(px(8.0))
                     .rounded(theme.radius_xl())
@@ -7566,6 +8222,18 @@ impl SolarBrowser {
                     .border_1()
                     .border_color(theme.border_strong)
                     .shadow(theme.glass_popover_shadow())
+                    .child(
+                        self.pane_resize_handle(
+                            "autofill-login-resize-left",
+                            PaneResizeKind::LoginBannerWidth,
+                            cx,
+                        )
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(8.0))
+                        .bottom(px(8.0))
+                        .w(px(8.0)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -7698,10 +8366,14 @@ impl SolarBrowser {
     fn render_downloads_popover(
         &self,
         theme: SolarTheme,
+        vp_w: f32,
+        vp_h: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let items = self.downloads.items().to_vec();
-        div()
+        let eff_w = self.pane_layout.effective_downloads_width(vp_w);
+        let eff_h = self.pane_layout.effective_downloads_height(vp_h);
+        let outer = div()
             .id("downloads-popover")
             .occlude()
             .absolute()
@@ -7709,18 +8381,24 @@ impl SolarBrowser {
             .right(px(16.0))
             .flex()
             .flex_col()
-            .w(px(340.0))
-            .max_h(px(360.0))
+            .w(px(eff_w))
             .rounded(theme.radius_xl())
             .bg(theme.overlay_glass)
             .border_1()
             .border_color(theme.border_strong)
             .shadow(theme.glass_popover_shadow())
-            .overflow_hidden()
+            .overflow_hidden();
+        let outer = if self.pane_layout.downloads_height_pinned {
+            outer.h(px(eff_h))
+        } else {
+            outer.max_h(px(eff_h))
+        };
+        outer
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_between()
                     .px(px(14.0))
@@ -7778,66 +8456,123 @@ impl SolarBrowser {
                             )),
                     ),
             )
-            .child(if items.is_empty() {
+            .child(
                 div()
-                    .p(px(18.0))
-                    .text_size(px(12.0))
-                    .text_color(theme.text_muted)
-                    .child(format!(
-                        "No downloads yet. Files save to {}",
-                        self.downloads.download_dir.display()
-                    ))
-                    .into_any_element()
-            } else {
-                div()
+                    .id("downloads-popover-body")
                     .flex()
                     .flex_col()
-                    .p(px(8.0))
-                    .gap(px(4.0))
-                    .children(items.into_iter().enumerate().map(|(idx, dl)| {
-                        let guid = dl.guid.clone();
-                        let label = dl.progress_label();
-                        let status_color = match dl.state {
-                            DownloadState::Completed => theme.success,
-                            DownloadState::Cancelled => theme.danger,
-                            DownloadState::InProgress => theme.accent,
-                        };
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(if items.is_empty() {
                         div()
-                            .id(("dl-item", idx))
+                            .p(px(18.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child(format!(
+                                "No downloads yet. Files save to {}",
+                                self.downloads.download_dir.display()
+                            ))
+                            .into_any_element()
+                    } else {
+                        div()
                             .flex()
                             .flex_col()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .gap(px(2.0))
-                            .rounded(theme.radius_md())
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.hover_bg))
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                this.downloads.reveal_in_finder(&guid);
-                            }))
-                            .child(
+                            .p(px(8.0))
+                            .gap(px(4.0))
+                            .children(items.into_iter().enumerate().map(|(idx, dl)| {
+                                let guid = dl.guid.clone();
+                                let label = dl.progress_label();
+                                let status_color = match dl.state {
+                                    DownloadState::Completed => theme.success,
+                                    DownloadState::Cancelled => theme.danger,
+                                    DownloadState::InProgress => theme.accent,
+                                };
                                 div()
+                                    .id(("dl-item", idx))
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
+                                    .flex_col()
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .gap(px(2.0))
+                                    .rounded(theme.radius_md())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.hover_bg))
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        this.downloads.reveal_in_finder(&guid);
+                                    }))
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_primary)
-                                            .child(dl.filename),
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(dl.filename),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .size(px(6.0))
+                                                    .rounded_full()
+                                                    .bg(status_color),
+                                            ),
                                     )
-                                    .child(div().size(px(6.0)).rounded_full().bg(status_color)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child(label),
-                            )
-                    }))
-                    .into_any_element()
-            })
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(label),
+                                    )
+                            }))
+                            .into_any_element()
+                    }),
+            )
+            .child(
+                self.pane_resize_handle(
+                    "downloads-resize-left",
+                    PaneResizeKind::DownloadsWidth,
+                    cx,
+                )
+                .absolute()
+                .left(px(0.0))
+                .top(px(12.0))
+                .bottom(px(14.0))
+                .w(px(8.0)),
+            )
+            .child(
+                self.pane_resize_handle(
+                    "downloads-resize-bottom",
+                    PaneResizeKind::DownloadsHeight,
+                    cx,
+                )
+                .absolute()
+                .left(px(14.0))
+                .right(px(12.0))
+                .bottom(px(0.0))
+                .h(px(8.0)),
+            )
+            .child(
+                self.pane_resize_handle(
+                    "downloads-resize-corner",
+                    PaneResizeKind::DownloadsCorner,
+                    cx,
+                )
+                .absolute()
+                .left(px(0.0))
+                .bottom(px(0.0))
+                .size(px(14.0))
+                .flex()
+                .items_end()
+                .justify_start()
+                .p(px(3.0))
+                .child(div().size(px(5.0)).rounded_full().bg(theme.border_strong)),
+            )
     }
 
     /// Minimalist Apple-HIG Start Page: serene centered composition, Liquid Glass search pill,
@@ -8157,11 +8892,13 @@ impl SolarBrowser {
     fn render_permission_prompt(
         &self,
         theme: SolarTheme,
+        vp_w: f32,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let perm = self.pending_permission.clone()?;
         let deny_key = (perm.origin.clone(), perm.label.clone());
         let allow_key = deny_key.clone();
+        let eff_w = self.pane_layout.effective_permission_width(vp_w);
         Some(
             div()
                 .id("permission-prompt-banner")
@@ -8171,7 +8908,7 @@ impl SolarBrowser {
                 .left(px(16.0))
                 .flex()
                 .flex_col()
-                .w(px(300.0))
+                .w(px(eff_w))
                 .p(px(12.0))
                 .gap(px(9.0))
                 .rounded(theme.radius_xl())
@@ -8182,6 +8919,18 @@ impl SolarBrowser {
                 .border_1()
                 .border_color(theme.border_strong)
                 .shadow(theme.glass_popover_shadow())
+                .child(
+                    self.pane_resize_handle(
+                        "permission-resize-right",
+                        PaneResizeKind::PermissionWidth,
+                        cx,
+                    )
+                    .absolute()
+                    .right(px(0.0))
+                    .top(px(8.0))
+                    .bottom(px(8.0))
+                    .w(px(8.0)),
+                )
                 .child(
                     div()
                         .text_size(px(11.5))
@@ -8390,20 +9139,33 @@ impl SolarBrowser {
                 )
             })
             .when(is_open && !models.is_empty(), |el| {
+                let list_h = self.pane_layout.model_dropdown_height;
+                let list_el = div()
+                    .id((scope_id, 3usize))
+                    .flex()
+                    .flex_col()
+                    .max_h(px(list_h))
+                    .overflow_y_scroll()
+                    .p(px(3.0))
+                    .gap(px(2.0))
+                    .rounded(theme.radius_sm())
+                    .bg(theme.surface_bg)
+                    .border_1()
+                    .border_color(theme.border_strong);
+                let list_el = if self.pane_layout.model_dropdown_height_pinned {
+                    list_el.h(px(list_h))
+                } else {
+                    list_el
+                };
+                let handle_active = self.pane_resize_dragging
+                    && self
+                        .pane_resize_anchor
+                        .is_some_and(|a| a.kind == PaneResizeKind::ModelDropdownHeight);
                 el.child(
                     div()
-                        .id((scope_id, 3usize))
                         .flex()
                         .flex_col()
-                        .max_h(px(220.0))
-                        .overflow_y_scroll()
-                        .p(px(3.0))
-                        .gap(px(2.0))
-                        .rounded(theme.radius_sm())
-                        .bg(theme.surface_bg)
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .children(models.into_iter().enumerate().map(|(m_idx, model)| {
+                        .child(list_el.children(models.into_iter().enumerate().map(|(m_idx, model)| {
                             let selected = model.id == active_id;
                             let click_model = model.clone();
                             div()
@@ -8466,12 +9228,45 @@ impl SolarBrowser {
                                         .text_color(theme.text_muted)
                                         .child(model.source.label()),
                                 )
-                        })),
+                        })))
+                        .child(
+                            self.pane_resize_handle(
+                                "model-dropdown-resize-bottom",
+                                PaneResizeKind::ModelDropdownHeight,
+                                cx,
+                            )
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .h(px(8.0))
+                            .w_full()
+                            .group("model-resize-grp")
+                            .child(
+                                div()
+                                    .w(px(36.0))
+                                    .h(px(3.0))
+                                    .rounded_full()
+                                    .bg(if handle_active {
+                                        theme.accent
+                                    } else {
+                                        theme.border
+                                    })
+                                    .group_hover("model-resize-grp", |s| {
+                                        s.bg(theme.border_strong)
+                                    }),
+                            ),
+                        ),
                 )
             })
     }
 
-    fn render_viewport(&self, theme: SolarTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_viewport(
+        &self,
+        theme: SolarTheme,
+        vp_w: f32,
+        vp_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let on_start = self.is_on_start_page();
         #[cfg(target_os = "macos")]
         let active_native_view = if self.native_mode {
@@ -8606,24 +9401,44 @@ impl SolarBrowser {
                 }
             })
             .when(self.find_bar.open, |el| {
-                el.child(self.render_find_bar(theme, cx))
+                el.child(self.render_find_bar(theme, vp_w, cx))
             })
             .when(self.downloads.panel_open && !self.find_bar.open, |el| {
-                el.child(self.render_downloads_popover(theme, cx))
+                el.child(self.render_downloads_popover(theme, vp_w, vp_h, cx))
             })
             .when(self.passwords_open && !self.find_bar.open, |el| {
-                el.child(self.render_passwords_popover(theme, cx))
+                el.child(self.render_passwords_popover(theme, vp_w, vp_h, cx))
             })
             .when(
                 !self.passwords_open && !self.downloads.panel_open && !self.find_bar.open,
-                |el| el.children(self.render_login_banners(theme, cx)),
+                |el| el.children(self.render_login_banners(theme, vp_w, cx)),
             )
-            .children(self.render_permission_prompt(theme, cx))
+            .children(self.render_permission_prompt(theme, vp_w, cx))
+            .when(self.pane_resize_dragging && cx.has_active_drag(), |el| {
+                if let Some(anchor) = self.pane_resize_anchor {
+                    el.child(
+                        div()
+                            .id("pane-resize-shield")
+                            .occlude()
+                            .absolute()
+                            .inset_0()
+                            .cursor(anchor.kind.cursor_style()),
+                    )
+                } else {
+                    el
+                }
+            })
     }
 
     /// Floating Liquid Glass Agent Inspector: chat-first interface with `+` Agent Launcher,
     /// custom CLI tool builder, and built-in OAuth / AI Provider sign-in.
-    fn render_agent_sidebar(&self, theme: SolarTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_agent_sidebar(
+        &self,
+        theme: SolarTheme,
+        win_w: f32,
+        win_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let active_thread = self.sidebar.active();
         let active_harness = active_thread.config.harness.clone();
         let active_provider = active_thread.config.provider;
@@ -8685,11 +9500,24 @@ impl SolarBrowser {
             .cloned()
             .collect();
 
+        let sidebar_w = self.pane_layout.effective_agent_sidebar_width(win_w);
+        let composer_h = self.pane_layout.effective_agent_composer_height(win_h);
+        let composer_expanded = composer_h > 50.0;
+        let composer_draft = if composer_h >= 76.0 {
+            self.agent_input.read(cx).text()
+        } else {
+            String::new()
+        };
+        let composer_active = self.pane_resize_dragging
+            && self
+                .pane_resize_anchor
+                .is_some_and(|a| a.kind == PaneResizeKind::AgentComposerHeight);
+
         div()
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(px(400.0))
+            .w(px(sidebar_w))
             .h_full()
             .min_h_0()
             .rounded(theme.radius_xl())
@@ -8716,6 +9544,9 @@ impl SolarBrowser {
                             .id("agent-header-subtitle-btn")
                             .flex()
                             .flex_row()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .items_center()
                             .gap(px(8.0))
                             .cursor_pointer()
@@ -8725,6 +9556,7 @@ impl SolarBrowser {
                             .child(
                                 div()
                                     .flex()
+                                    .flex_shrink_0()
                                     .items_center()
                                     .justify_center()
                                     .size(px(24.0))
@@ -8736,8 +9568,11 @@ impl SolarBrowser {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
                                     .child(
                                         div()
+                                            .truncate()
                                             .text_size(px(12.5))
                                             .text_color(theme.text_primary)
                                             .child("Solar Agents"),
@@ -8746,10 +9581,12 @@ impl SolarBrowser {
                                         div()
                                             .flex()
                                             .flex_row()
+                                            .min_w_0()
                                             .items_center()
                                             .gap(px(5.0))
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .size(px(5.5))
                                                     .rounded_full()
                                                     .bg(if self.sidebar.running {
@@ -8760,6 +9597,9 @@ impl SolarBrowser {
                                             )
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
                                                     .text_size(px(10.5))
                                                     .text_color(theme.text_muted)
                                                     .child(header_subtitle),
@@ -8771,6 +9611,7 @@ impl SolarBrowser {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(2.0))
                             .child(icon_btn_tinted(
@@ -10729,7 +11570,7 @@ impl SolarBrowser {
                                 let label = if input_preview.trim().is_empty() {
                                     name.clone()
                                 } else {
-                                    let short: String = input_preview.chars().take(46).collect();
+                                    let short: String = input_preview.chars().take(180).collect();
                                     format!("{name} · {short}")
                                 };
                                 div()
@@ -11180,13 +12021,42 @@ impl SolarBrowser {
                         .into_any_element()
                 })
             })
-            // Liquid Glass Capsule Composer
+            // Resizable splitter above Liquid Glass Composer
+            .child(
+                self.pane_resize_handle(
+                    "agent-composer-splitter",
+                    PaneResizeKind::AgentComposerHeight,
+                    cx,
+                )
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .h(px(8.0))
+                .w_full()
+                .group("composer-split-grp")
+                .child(
+                    div()
+                        .w(px(36.0))
+                        .h(px(3.0))
+                        .rounded_full()
+                        .bg(if composer_active {
+                            theme.accent
+                        } else {
+                            theme.border
+                        })
+                        .group_hover("composer-split-grp", |s| s.bg(theme.border_strong)),
+                ),
+            )
+            // Liquid Glass Capsule / Expandable Card Composer
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_shrink_0()
-                    .p(px(12.0))
+                    .px(px(12.0))
+                    .pb(px(12.0))
+                    .pt(px(2.0))
                     .gap(px(6.0))
                     .when(self.sidebar.running || meter.steps > 0, |el| {
                         el.child(
@@ -11201,56 +12071,113 @@ impl SolarBrowser {
                                 }),
                         )
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .pl(px(14.0))
-                            .pr(px(5.0))
-                            .py(px(5.0))
-                            .gap(px(8.0))
-                            .rounded(theme.radius_pill())
-                            .bg(theme.glass_pill_bg())
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .shadow(theme.glass_pill_shadow())
-                            .child(div().flex_1().child(self.agent_input.clone()))
-                            .child(if self.sidebar.running {
-                                div()
-                                    .id("stop-agent-btn")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(28.0))
-                                    .rounded(theme.radius_pill())
-                                    .cursor_pointer()
-                                    .bg(theme.danger)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stop_agent_run(cx);
-                                    }))
-                                    .child(icon_element(ICON_STOP, theme.accent_ink, 12.0))
-                            } else {
-                                div()
-                                    .id("run-agent-btn")
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(28.0))
-                                    .rounded(theme.radius_pill())
-                                    .cursor_pointer()
-                                    .bg(theme.accent)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let prompt = this.agent_input.read(cx).text();
-                                        let trimmed = prompt.trim().to_owned();
-                                        if !trimmed.is_empty() {
-                                            this.agent_input.update(cx, |i, cx| i.clear(cx));
-                                            this.start_agent_run(trimmed, cx);
-                                        }
-                                    }))
-                                    .child(icon_element(ICON_ARROW_UP, theme.accent_ink, 14.0))
-                            }),
-                    ),
+                    .child({
+                        let send_or_stop = if self.sidebar.running {
+                            div()
+                                .id("stop-agent-btn")
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.0))
+                                .rounded(theme.radius_pill())
+                                .cursor_pointer()
+                                .bg(theme.danger)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.stop_agent_run(cx);
+                                }))
+                                .child(icon_element(ICON_STOP, theme.accent_ink, 12.0))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id("run-agent-btn")
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .size(px(28.0))
+                                .rounded(theme.radius_pill())
+                                .cursor_pointer()
+                                .bg(theme.accent)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let prompt = this.agent_input.read(cx).text();
+                                    let trimmed = prompt.trim().to_owned();
+                                    if !trimmed.is_empty() {
+                                        this.agent_input.update(cx, |i, cx| i.clear(cx));
+                                        this.start_agent_run(trimmed, cx);
+                                    }
+                                }))
+                                .child(icon_element(ICON_ARROW_UP, theme.accent_ink, 14.0))
+                                .into_any_element()
+                        };
+                        if composer_expanded {
+                            div()
+                                .id("agent-composer-card")
+                                .flex()
+                                .flex_col()
+                                .justify_between()
+                                .h(px(composer_h))
+                                .p(px(10.0))
+                                .gap(px(6.0))
+                                .rounded(theme.radius_lg())
+                                .bg(theme.glass_pill_bg())
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .shadow(theme.glass_pill_shadow())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        let h = this.agent_input.read(cx).focus_handle(cx);
+                                        window.focus(&h, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_shrink_0()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(self.agent_input.clone()),
+                                        )
+                                        .child(send_or_stop),
+                                )
+                                .when(!composer_draft.is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .id("agent-composer-preview")
+                                            .flex_1()
+                                            .min_h_0()
+                                            .overflow_y_scroll()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(composer_draft),
+                                    )
+                                })
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .pl(px(14.0))
+                                .pr(px(5.0))
+                                .py(px(5.0))
+                                .gap(px(8.0))
+                                .rounded(theme.radius_pill())
+                                .bg(theme.glass_pill_bg())
+                                .border_1()
+                                .border_color(theme.border_strong)
+                                .shadow(theme.glass_pill_shadow())
+                                .child(div().flex_1().min_w_0().child(self.agent_input.clone()))
+                                .child(send_or_stop)
+                                .into_any_element()
+                        }
+                    }),
             )
     }
 
@@ -12355,10 +13282,21 @@ impl Focusable for SolarBrowser {
 
 impl Render for SolarBrowser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !cx.has_active_drag() && self.tab_drop_hint.is_some() {
-            self.tab_drop_hint = None;
+        if !cx.has_active_drag() {
+            if self.tab_drop_hint.is_some() {
+                self.tab_drop_hint = None;
+            }
+            if self.pane_resize_dragging || self.pane_resize_anchor.is_some() {
+                let was_dragging = self.pane_resize_dragging;
+                self.pane_resize_dragging = false;
+                self.pane_resize_anchor = None;
+                if was_dragging {
+                    self.persist_session();
+                }
+            }
         }
         let theme = self.theme();
+        let (win_w, win_h, vp_w, vp_h, _vp_top) = self.current_layout_bounds(window);
         let show_sidebar = self.sidebar.open && !self.page_fullscreen;
         let show_bookmarks = self.bookmarks.bar_visible && !self.page_fullscreen;
         let show_chrome = !self.page_fullscreen;
@@ -12372,6 +13310,7 @@ impl Render for SolarBrowser {
             .text_color(theme.text_primary)
             .key_context("SolarBrowser")
             .track_focus(&self.focus_handle(cx))
+            .on_drag_move(cx.listener(Self::on_pane_resize_drag_move))
             .on_action(cx.listener(Self::action_focus_omnibox))
             .on_action(cx.listener(Self::action_new_tab))
             .on_action(cx.listener(Self::action_close_tab))
@@ -12423,15 +13362,156 @@ impl Render for SolarBrowser {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .when(show_chrome, |el| el.px(px(8.0)).pb(px(8.0)).gap(px(8.0)))
+                    .when(show_chrome, |el| {
+                        if show_sidebar {
+                            el.px(px(8.0)).pb(px(8.0))
+                        } else {
+                            el.px(px(8.0)).pb(px(8.0)).gap(px(8.0))
+                        }
+                    })
                     .overflow_hidden()
-                    .child(self.render_viewport(theme, cx))
+                    .child(self.render_viewport(theme, vp_w, vp_h, cx))
                     .when(show_sidebar, |el| {
-                        el.child(self.render_agent_sidebar(theme, cx))
+                        el.child(self.render_agent_sidebar_splitter(theme, cx))
+                            .child(self.render_agent_sidebar(theme, win_w, win_h, cx))
                     }),
             )
             .when(self.tab_context_menu.is_some(), |el| {
                 el.child(self.render_tab_context_menu(theme, window, cx))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pane_layout_clamps_and_resets_all_panes() {
+        let mut layout = PaneLayoutState::default();
+        let origin = point(px(500.0), px(300.0));
+
+        // Sidebar widens when dragged left (dx < 0) and clamps so viewport keeps >= 320px.
+        let sidebar_anchor = PaneResizeAnchor {
+            kind: PaneResizeKind::AgentSidebarWidth,
+            start_mouse: origin,
+            start_width: 400.0,
+            start_height: 0.0,
+        };
+        assert!(layout.apply_drag(sidebar_anchor, point(px(300.0), px(300.0)), 1000.0, 800.0, 580.0, 700.0));
+        assert_eq!(layout.agent_sidebar_width, 600.0);
+        // Dragging further left hits max_w = 1000 - 320 = 680.
+        layout.apply_drag(sidebar_anchor, point(px(100.0), px(300.0)), 1000.0, 800.0, 580.0, 700.0);
+        assert_eq!(layout.agent_sidebar_width, 680.0);
+        // Dragging far right hits min 260.
+        layout.apply_drag(sidebar_anchor, point(px(900.0), px(300.0)), 1000.0, 800.0, 580.0, 700.0);
+        assert_eq!(layout.agent_sidebar_width, 260.0);
+
+        // Composer grows when dragged up (dy < 0) and clamps to window height cap.
+        let composer_anchor = PaneResizeAnchor {
+            kind: PaneResizeKind::AgentComposerHeight,
+            start_mouse: origin,
+            start_width: 0.0,
+            start_height: 40.0,
+        };
+        assert!(layout.apply_drag(composer_anchor, point(px(500.0), px(180.0)), 1200.0, 900.0, 780.0, 800.0));
+        assert_eq!(layout.agent_composer_height, 160.0);
+
+        // Model dropdown grows downward (dy > 0) and pins height.
+        let model_anchor = PaneResizeAnchor {
+            kind: PaneResizeKind::ModelDropdownHeight,
+            start_mouse: origin,
+            start_width: 0.0,
+            start_height: 220.0,
+        };
+        assert!(layout.apply_drag(model_anchor, point(px(500.0), px(420.0)), 1200.0, 900.0, 780.0, 800.0));
+        assert!(layout.model_dropdown_height_pinned);
+        assert_eq!(layout.model_dropdown_height, 340.0);
+
+        // Passwords bottom-left corner resizes width (left = wider) and height (down = taller).
+        let pw_anchor = PaneResizeAnchor {
+            kind: PaneResizeKind::PasswordsCorner,
+            start_mouse: origin,
+            start_width: 360.0,
+            start_height: 400.0,
+        };
+        assert!(layout.apply_drag(pw_anchor, point(px(380.0), px(450.0)), 1400.0, 900.0, 960.0, 800.0));
+        assert!(layout.passwords_height_pinned);
+        assert_eq!(layout.passwords_width, 480.0);
+        assert_eq!(layout.passwords_height, 550.0);
+
+        // Downloads corner resizes width and height independently.
+        let dl_anchor = PaneResizeAnchor {
+            kind: PaneResizeKind::DownloadsCorner,
+            start_mouse: origin,
+            start_width: 340.0,
+            start_height: 300.0,
+        };
+        assert!(layout.apply_drag(dl_anchor, point(px(400.0), px(420.0)), 1400.0, 900.0, 960.0, 800.0));
+        assert!(layout.downloads_height_pinned);
+        assert_eq!(layout.downloads_width, 440.0);
+        assert_eq!(layout.downloads_height, 420.0);
+
+        // Find bar (right-anchored) widens left; permission prompt (left-anchored) widens right.
+        let find_anchor = PaneResizeAnchor {
+            kind: PaneResizeKind::FindBarWidth,
+            start_mouse: origin,
+            start_width: 336.0,
+            start_height: 0.0,
+        };
+        assert!(layout.apply_drag(find_anchor, point(px(436.0), px(300.0)), 1400.0, 900.0, 960.0, 800.0));
+        assert_eq!(layout.find_bar_width, 400.0);
+
+        let perm_anchor = PaneResizeAnchor {
+            kind: PaneResizeKind::PermissionWidth,
+            start_mouse: origin,
+            start_width: 300.0,
+            start_height: 0.0,
+        };
+        assert!(layout.apply_drag(perm_anchor, point(px(620.0), px(300.0)), 1400.0, 900.0, 960.0, 800.0));
+        assert_eq!(layout.permission_width, 420.0);
+
+        let login_anchor = PaneResizeAnchor {
+            kind: PaneResizeKind::LoginBannerWidth,
+            start_mouse: origin,
+            start_width: 340.0,
+            start_height: 0.0,
+        };
+        assert!(layout.apply_drag(login_anchor, point(px(400.0), px(300.0)), 1400.0, 900.0, 960.0, 800.0));
+        assert_eq!(layout.login_banner_width, 440.0);
+
+        // Round-trip SavedPaneSizes preserves customized values.
+        let saved = layout.to_saved();
+        let reloaded = PaneLayoutState::from_saved(&saved);
+        assert_eq!(reloaded.passwords_width, 480.0);
+        assert!(reloaded.passwords_height_pinned);
+        assert_eq!(reloaded.downloads_height, 420.0);
+        assert!(reloaded.downloads_height_pinned);
+        assert_eq!(reloaded.model_dropdown_height, 340.0);
+        assert!(reloaded.model_dropdown_height_pinned);
+        assert_eq!(reloaded.find_bar_width, 400.0);
+        assert_eq!(reloaded.permission_width, 420.0);
+        assert_eq!(reloaded.login_banner_width, 440.0);
+
+        // Double-click resets restore defaults and clear pinned flags.
+        layout.reset(PaneResizeKind::AgentSidebarWidth);
+        layout.reset(PaneResizeKind::AgentComposerHeight);
+        layout.reset(PaneResizeKind::ModelDropdownHeight);
+        layout.reset(PaneResizeKind::PasswordsCorner);
+        layout.reset(PaneResizeKind::DownloadsCorner);
+        layout.reset(PaneResizeKind::FindBarWidth);
+        layout.reset(PaneResizeKind::PermissionWidth);
+        layout.reset(PaneResizeKind::LoginBannerWidth);
+        assert_eq!(layout.agent_sidebar_width, DEFAULT_AGENT_SIDEBAR_WIDTH);
+        assert_eq!(layout.agent_composer_height, DEFAULT_AGENT_COMPOSER_HEIGHT);
+        assert_eq!(layout.model_dropdown_height, DEFAULT_MODEL_DROPDOWN_HEIGHT);
+        assert!(!layout.model_dropdown_height_pinned);
+        assert_eq!(layout.passwords_width, DEFAULT_PASSWORDS_WIDTH);
+        assert!(!layout.passwords_height_pinned);
+        assert_eq!(layout.downloads_width, DEFAULT_DOWNLOADS_WIDTH);
+        assert!(!layout.downloads_height_pinned);
+        assert_eq!(layout.find_bar_width, DEFAULT_FIND_BAR_WIDTH);
+        assert_eq!(layout.permission_width, DEFAULT_PERMISSION_WIDTH);
+        assert_eq!(layout.login_banner_width, DEFAULT_LOGIN_BANNER_WIDTH);
     }
 }

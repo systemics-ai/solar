@@ -9,7 +9,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 
 use crate::feedback::FeedbackStore;
-use crate::harness::freehand::FreehandHarness;
+use crate::harness::freehand::{FreehandHarness, append_transcript_line};
 use crate::types::{
     AgentEvent, AgentRunConfig, AgentSpeedProfile, CustomCliAgent, ExternalCliKind, ResourceMeter,
     enriched_shell_path, is_disallowed_model_id, resolve_solar_mcp_binary,
@@ -156,11 +156,28 @@ impl ExternalCliHarness {
         };
 
         let session_dir = FreehandHarness::session_directory(config.session_id);
+        let transcript_path = session_dir.join("transcript.jsonl");
         let context_path = session_dir.join("browser_context.json");
+        let _ = tx.send(AgentEvent::TranscriptPath(
+            transcript_path.display().to_string(),
+        ));
+        let _ = append_transcript_line(
+            &transcript_path,
+            &serde_json::json!({
+                "ts": chrono::Utc::now(),
+                "role": "user",
+                "harness": spec.name,
+                "content": prompt
+            }),
+        );
         let mut active_url = String::from("solar://newtab");
         let mut page_snippet = String::new();
         if config.include_active_tab_context
-            && let Ok(ctx) = engine.extract_active_page_context().await
+            && let Ok(Ok(ctx)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                engine.extract_active_page_context(),
+            )
+            .await
         {
             active_url = ctx.url.clone();
             let excerpt: String = ctx.text_excerpt.chars().take(1800).collect();
@@ -256,6 +273,10 @@ impl ExternalCliHarness {
                 return Ok(());
             }
         };
+
+        meter.steps = 1;
+        meter.elapsed_ms = started.elapsed().as_millis() as u64;
+        let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -390,6 +411,18 @@ impl ExternalCliHarness {
                     (state.accumulated.len() / 4) as u64,
                 );
             }
+            if !state.accumulated.trim().is_empty() {
+                let _ = append_transcript_line(
+                    &transcript_path,
+                    &serde_json::json!({
+                        "ts": chrono::Utc::now(),
+                        "role": "assistant",
+                        "harness": spec.name,
+                        "text": state.accumulated,
+                        "meter": meter.format_meter_line()
+                    }),
+                );
+            }
             let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));
         }
 
@@ -398,7 +431,7 @@ impl ExternalCliHarness {
     }
 }
 
-fn kill_child_group(pid: Option<u32>) {
+pub(crate) fn kill_child_group(pid: Option<u32>) {
     #[cfg(unix)]
     if let Some(id) = pid
         && id > 1

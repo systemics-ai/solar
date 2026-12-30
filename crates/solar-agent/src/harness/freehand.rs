@@ -62,7 +62,7 @@ impl FreehandHarness {
         config: AgentRunConfig,
         engine: BrowserEngine,
         tx: mpsc::UnboundedSender<AgentEvent>,
-        cancel_rx: watch::Receiver<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<()> {
         let started = Instant::now();
         let mut meter = ResourceMeter::default();
@@ -77,7 +77,12 @@ impl FreehandHarness {
         // Write live active tab & tabs snapshot into browser_context.json for bash access
         let mut active_url = String::from("solar://newtab");
         if config.include_active_tab_context {
-            if let Ok(ctx) = engine.extract_active_page_context().await {
+            if let Ok(Ok(ctx)) = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                engine.extract_active_page_context(),
+            )
+            .await
+            {
                 active_url = ctx.url.clone();
                 let payload = json!({
                     "captured_at": Utc::now(),
@@ -160,14 +165,20 @@ impl FreehandHarness {
             meter.elapsed_ms = started.elapsed().as_millis() as u64;
             let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));
 
-            let resp = provider
-                .complete(
+            let resp = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    let _ = tx.send(AgentEvent::Status {
+                        message: "Freehand run cancelled".into(),
+                    });
+                    break;
+                }
+                res = provider.complete(
                     &config.model,
                     &system_prompt,
                     &messages,
                     std::slice::from_ref(&bash_tool),
-                )
-                .await?;
+                ) => res?,
+            };
 
             meter.record_usage(resp.input_tokens, resp.output_tokens);
             meter.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -267,10 +278,11 @@ impl FreehandHarness {
                 tool_calls: vec![],
             });
             meter.elapsed_ms = started.elapsed().as_millis() as u64;
-            if let Ok(final_resp) = provider
-                .complete(&config.model, &system_prompt, &messages, &[])
-                .await
-            {
+            let synth_res = tokio::select! {
+                _ = cancel_rx.changed() => None,
+                res = provider.complete(&config.model, &system_prompt, &messages, &[]) => Some(res),
+            };
+            if let Some(Ok(final_resp)) = synth_res {
                 meter.record_usage(final_resp.input_tokens, final_resp.output_tokens);
                 meter.elapsed_ms = started.elapsed().as_millis() as u64;
                 let _ = append_transcript_line(

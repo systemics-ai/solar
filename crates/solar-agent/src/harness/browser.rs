@@ -96,7 +96,7 @@ impl StructuredBrowserHarness {
         config: AgentRunConfig,
         engine: BrowserEngine,
         tx: mpsc::UnboundedSender<AgentEvent>,
-        cancel_rx: watch::Receiver<bool>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<()> {
         let started = Instant::now();
         let mut meter = ResourceMeter::default();
@@ -105,7 +105,11 @@ impl StructuredBrowserHarness {
 
         let mut initial_prompt = prompt;
         if config.include_active_tab_context
-            && let Ok(ctx) = engine.extract_active_page_context().await
+            && let Ok(Ok(ctx)) = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                engine.extract_active_page_context(),
+            )
+            .await
         {
             initial_prompt = format!(
                 "{initial_prompt}\n\n[Active Tab Context]\nTitle: {}\nURL: {}\nAX: {}\nExcerpt: {}",
@@ -144,9 +148,15 @@ impl StructuredBrowserHarness {
             meter.elapsed_ms = started.elapsed().as_millis() as u64;
             let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));
 
-            let resp = provider
-                .complete(&config.model, &system_prompt, &messages, &tools)
-                .await?;
+            let resp = tokio::select! {
+                _ = cancel_rx.changed() => {
+                    let _ = tx.send(AgentEvent::Status {
+                        message: "Browser agent cancelled".into(),
+                    });
+                    break;
+                }
+                res = provider.complete(&config.model, &system_prompt, &messages, &tools) => res?,
+            };
 
             meter.record_usage(resp.input_tokens, resp.output_tokens);
             meter.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -200,10 +210,11 @@ impl StructuredBrowserHarness {
                 tool_calls: vec![],
             });
             meter.elapsed_ms = started.elapsed().as_millis() as u64;
-            if let Ok(final_resp) = provider
-                .complete(&config.model, &system_prompt, &messages, &[])
-                .await
-            {
+            let synth_res = tokio::select! {
+                _ = cancel_rx.changed() => None,
+                res = provider.complete(&config.model, &system_prompt, &messages, &[]) => Some(res),
+            };
+            if let Some(Ok(final_resp)) = synth_res {
                 meter.record_usage(final_resp.input_tokens, final_resp.output_tokens);
                 meter.elapsed_ms = started.elapsed().as_millis() as u64;
                 let _ = tx.send(AgentEvent::MeterUpdated(meter.clone()));

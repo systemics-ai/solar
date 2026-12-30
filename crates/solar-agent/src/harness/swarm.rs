@@ -99,7 +99,11 @@ impl SwarmHarness {
         };
 
         let active_ctx_line = if base_config.include_active_tab_context
-            && let Ok(ctx) = engine.extract_active_page_context().await
+            && let Ok(Ok(ctx)) = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                engine.extract_active_page_context(),
+            )
+            .await
         {
             format!("Active tab: {} ({})", ctx.title, ctx.url)
         } else {

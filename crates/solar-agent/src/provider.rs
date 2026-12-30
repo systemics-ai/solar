@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -289,6 +290,7 @@ impl ModelProvider for OpenAiCompatibleProvider {
                     id,
                     name,
                     arguments,
+                    thought_signature: None,
                 });
             }
         }
@@ -339,24 +341,12 @@ impl ModelProvider for GeminiProvider {
 
         // When signed in via Antigravity OAuth, execute cleanly via `agy -p`
         if auth.auth_method == "oauth_antigravity" || auth.token == "oauth:antigravity" {
-            return complete_via_oauth_cli("agy", system_prompt, messages).await;
+            return complete_via_oauth_cli("agy", model, system_prompt, messages).await;
         }
         let api_key = auth.token;
+        let effective_model = normalize_gemini_rest_model(model, auth.model_override.as_deref());
 
-        let contents: Vec<Value> = messages
-            .iter()
-            .filter(|m| !matches!(m.role, MessageRole::System))
-            .map(|m| {
-                let role = match m.role {
-                    MessageRole::Assistant => "model",
-                    _ => "user",
-                };
-                json!({
-                    "role": role,
-                    "parts": [{ "text": m.content }]
-                })
-            })
-            .collect();
+        let contents = build_gemini_contents(messages);
 
         let decls: Vec<Value> = tools
             .iter()
@@ -378,7 +368,7 @@ impl ModelProvider for GeminiProvider {
         }
 
         let endpoint = format!(
-            "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+            "https://generativelanguage.googleapis.com/v1beta/models/{effective_model}:generateContent?key={api_key}"
         );
         let resp = self.http.post(&endpoint).json(&body).send().await?;
         let (status, data) = read_json_response(resp, "generativelanguage.googleapis.com").await?;
@@ -397,7 +387,13 @@ impl ModelProvider for GeminiProvider {
             .and_then(Value::as_array)
         {
             for part in parts {
-                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                let is_thought = part
+                    .get("thought")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(t) = part.get("text").and_then(Value::as_str)
+                    && !(is_thought && part.get("functionCall").is_none())
+                {
                     text_parts.push(t.to_owned());
                 }
                 if let Some(fc) = part.get("functionCall") {
@@ -409,9 +405,31 @@ impl ModelProvider for GeminiProvider {
                             .unwrap_or_default()
                             .to_owned(),
                         arguments: fc.get("args").cloned().unwrap_or(json!({})),
+                        thought_signature: part
+                            .get("thoughtSignature")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned),
                     });
                 }
             }
+        }
+
+        if text_parts.is_empty() && tool_calls.is_empty() {
+            if let Some(block_reason) = data
+                .pointer("/promptFeedback/blockReason")
+                .and_then(Value::as_str)
+            {
+                return Err(anyhow!("Gemini prompt blocked: {block_reason}"));
+            }
+            if let Some(finish_reason) = data
+                .pointer("/candidates/0/finishReason")
+                .and_then(Value::as_str)
+            {
+                return Err(anyhow!(
+                    "Gemini returned an empty response (finishReason={finish_reason})"
+                ));
+            }
+            return Err(anyhow!("Gemini returned an empty response"));
         }
 
         let input_tokens = data
@@ -491,6 +509,7 @@ impl ModelProvider for BuiltInLocalProvider {
                     id: format!("local_{}", Uuid::new_v4().simple()),
                     name: "bash".into(),
                     arguments: json!({ "command": cmd }),
+                    thought_signature: None,
                 }],
                 input_tokens: (user_prompt.len() / 4) as u64 + 180,
                 output_tokens: 64,
@@ -506,6 +525,7 @@ impl ModelProvider for BuiltInLocalProvider {
                         id: format!("local_{}", Uuid::new_v4().simple()),
                         name: "navigate".into(),
                         arguments: json!({ "url": url }),
+                        thought_signature: None,
                     }],
                     input_tokens: 150,
                     output_tokens: 45,
@@ -517,6 +537,7 @@ impl ModelProvider for BuiltInLocalProvider {
                     id: format!("local_{}", Uuid::new_v4().simple()),
                     name: "extract_page".into(),
                     arguments: json!({}),
+                    thought_signature: None,
                 }],
                 input_tokens: 150,
                 output_tokens: 45,
@@ -538,10 +559,106 @@ fn extract_first_url(text: &str) -> Option<String> {
         .map(|s| s.trim_matches(|c: char| matches!(c, ',' | '.' | ')' | '"')).to_owned())
 }
 
+pub(crate) fn normalize_gemini_rest_model<'a>(
+    model: &'a str,
+    auth_override: Option<&'a str>,
+) -> &'a str {
+    let trimmed = model.trim();
+    if trimmed.is_empty()
+        || trimmed == "solar-local-planner"
+        || trimmed.starts_with("gemini-4-")
+        || trimmed.contains("orchestrator")
+    {
+        auth_override
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| ProviderKind::Gemini.default_model())
+    } else {
+        trimmed
+    }
+}
+
+pub(crate) fn build_gemini_contents(messages: &[LlmMessage]) -> Vec<Value> {
+    let mut call_names: HashMap<String, String> = HashMap::new();
+    let mut contents: Vec<Value> = Vec::new();
+    for m in messages {
+        match m.role {
+            MessageRole::System => {}
+            MessageRole::User => {
+                contents.push(json!({
+                    "role": "user",
+                    "parts": [{ "text": m.content }]
+                }));
+            }
+            MessageRole::Assistant => {
+                let mut parts: Vec<Value> = Vec::new();
+                if !m.content.is_empty() || m.tool_calls.is_empty() {
+                    parts.push(json!({ "text": m.content }));
+                }
+                for tc in &m.tool_calls {
+                    call_names.insert(tc.id.clone(), tc.name.clone());
+                    let mut p = json!({
+                        "functionCall": {
+                            "name": tc.name,
+                            "args": tc.arguments
+                        }
+                    });
+                    if let Some(ref sig) = tc.thought_signature {
+                        p["thoughtSignature"] = json!(sig);
+                    }
+                    parts.push(p);
+                }
+                contents.push(json!({
+                    "role": "model",
+                    "parts": parts
+                }));
+            }
+            MessageRole::Tool => {
+                let fn_name = m
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|id| call_names.get(id))
+                    .map(String::as_str)
+                    .unwrap_or("bash");
+                let fr_part = json!({
+                    "functionResponse": {
+                        "name": fn_name,
+                        "response": { "output": m.content }
+                    }
+                });
+                let can_merge = contents.last().is_some_and(|last| {
+                    last.get("role").and_then(Value::as_str) == Some("user")
+                        && last
+                            .get("parts")
+                            .and_then(Value::as_array)
+                            .is_some_and(|parts| {
+                                !parts.is_empty()
+                                    && parts.iter().all(|p| p.get("functionResponse").is_some())
+                            })
+                });
+                if can_merge
+                    && let Some(parts) = contents
+                        .last_mut()
+                        .and_then(|last| last.get_mut("parts"))
+                        .and_then(Value::as_array_mut)
+                {
+                    parts.push(fr_part);
+                } else {
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [fr_part]
+                    }));
+                }
+            }
+        }
+    }
+    contents
+}
+
 /// Runs a single chat turn via an authenticated local OAuth CLI (`agy`)
 /// so users signed in with Gemini/Antigravity OAuth can chat natively in Solar.
 async fn complete_via_oauth_cli(
     cli_name: &str,
+    model: &str,
     system_prompt: &str,
     messages: &[LlmMessage],
 ) -> Result<LlmResponse> {
@@ -578,18 +695,39 @@ async fn complete_via_oauth_cli(
     let mut cmd = tokio::process::Command::new(&bin);
     cmd.args(["-p", &prompt, "--output-format", "text"]);
     if cli_name == "agy" {
-        cmd.arg("--disable-slash-commands");
+        cmd.args(["--dangerously-skip-permissions", "--disable-slash-commands"]);
+        cmd.args(crate::harness::external_cli::build_agy_model_args(
+            model,
+            crate::types::AgentSpeedProfile::Fast,
+        ));
     }
+    cmd.env("PATH", enriched_shell_path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
 
-    let out = tokio::time::timeout(
+    let child = cmd
+        .spawn()
+        .map_err(|e| anyhow!("Failed to invoke `{cli_name}`: {e}"))?;
+    let pid = child.id();
+
+    let out = match tokio::time::timeout(
         std::time::Duration::from_secs(90),
-        cmd.env("PATH", enriched_shell_path()).output(),
+        child.wait_with_output(),
     )
     .await
-    .map_err(|_| anyhow!("`{cli_name}` OAuth chat timed out after 90s"))?
-    .map_err(|e| anyhow!("Failed to invoke `{cli_name}`: {e}"))?;
+    {
+        Ok(res) => res.map_err(|e| anyhow!("Failed to invoke `{cli_name}`: {e}"))?,
+        Err(_) => {
+            crate::harness::external_cli::kill_child_group(pid);
+            return Err(anyhow!("`{cli_name}` OAuth chat timed out after 90s"));
+        }
+    };
 
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();

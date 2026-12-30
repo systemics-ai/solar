@@ -163,9 +163,11 @@ impl Default for AgentSidebarState {
         let swarm_store = SwarmProfileStore::load_default();
         let feedback_store = FeedbackStore::load_default();
         let default_cfg = AgentRunConfig::default();
-        // When no API key is exported, automatically default to the first installed CLI harness
-        // (e.g. Antigravity CLI or Codex CLI) if present, otherwise Freehand.
-        let initial_harness = if default_cfg.provider == ProviderKind::BuiltInLocal {
+        // When no API key is exported (or Gemini is signed in via Antigravity OAuth),
+        // automatically default to the first installed CLI harness (e.g. Antigravity CLI) if present.
+        let initial_harness = if default_cfg.provider == ProviderKind::BuiltInLocal
+            || solar_agent::is_gemini_antigravity_oauth(&default_cfg)
+        {
             detected_clis
                 .iter()
                 .find(|c| c.is_installed())

@@ -9,7 +9,7 @@ pub mod workflows;
 pub use feedback::{DpoPair, FeedbackRating, FeedbackRecord, FeedbackStats, FeedbackStore};
 pub use harness::external_cli::{StreamParseState, build_agy_model_args, parse_agy_stream_line};
 pub use harness::freehand::{FREEHAND_SYSTEM_PROMPT, FreehandHarness};
-pub use harness::run_agent;
+pub use harness::{is_gemini_antigravity_oauth, run_agent};
 pub use oauth::{
     OAuthLaunch, ProviderAuthRecord, ProviderAuthStore, ResolvedProviderAuth,
     discover_models_for_target, fetch_openai_compatible_models, generate_pkce_pair,
@@ -590,6 +590,108 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n";
         assert_eq!(
             oauth::extract_validated_oauth_code("/callback?code=abc123", None).unwrap(),
             "abc123"
+        );
+    }
+
+    #[test]
+    fn gemini_contents_builder_preserves_function_calls_responses_and_thought_signatures() {
+        let messages = vec![
+            LlmMessage {
+                role: MessageRole::System,
+                content: "sys".into(),
+                tool_call_id: None,
+                tool_calls: vec![],
+            },
+            LlmMessage {
+                role: MessageRole::User,
+                content: "scrape this page".into(),
+                tool_call_id: None,
+                tool_calls: vec![],
+            },
+            LlmMessage {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![
+                    ToolCall {
+                        id: "c1".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({ "command": "ls" }),
+                        thought_signature: Some("sig-123".into()),
+                    },
+                    ToolCall {
+                        id: "c2".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({ "command": "pwd" }),
+                        thought_signature: None,
+                    },
+                ],
+            },
+            LlmMessage {
+                role: MessageRole::Tool,
+                content: "file.txt".into(),
+                tool_call_id: Some("c1".into()),
+                tool_calls: vec![],
+            },
+            LlmMessage {
+                role: MessageRole::Tool,
+                content: "/tmp".into(),
+                tool_call_id: Some("c2".into()),
+                tool_calls: vec![],
+            },
+            LlmMessage {
+                role: MessageRole::Assistant,
+                content: "Done.".into(),
+                tool_call_id: None,
+                tool_calls: vec![],
+            },
+        ];
+
+        let contents = provider::build_gemini_contents(&messages);
+        assert_eq!(contents.len(), 4);
+        assert_eq!(contents[0]["role"], "user");
+        assert_eq!(contents[1]["role"], "model");
+        let model_parts = contents[1]["parts"].as_array().unwrap();
+        // Empty text part omitted when tool calls are present.
+        assert_eq!(model_parts.len(), 2);
+        assert_eq!(model_parts[0]["functionCall"]["name"], "bash");
+        assert_eq!(model_parts[0]["thoughtSignature"], "sig-123");
+        assert!(model_parts[1].get("thoughtSignature").is_none());
+
+        // Consecutive Tool results grouped into one user turn with functionResponse parts.
+        assert_eq!(contents[2]["role"], "user");
+        let tool_parts = contents[2]["parts"].as_array().unwrap();
+        assert_eq!(tool_parts.len(), 2);
+        assert_eq!(tool_parts[0]["functionResponse"]["name"], "bash");
+        assert_eq!(tool_parts[0]["functionResponse"]["response"]["output"], "file.txt");
+        assert_eq!(tool_parts[1]["functionResponse"]["response"]["output"], "/tmp");
+
+        assert_eq!(contents[3]["role"], "model");
+        assert_eq!(contents[3]["parts"][0]["text"], "Done.");
+    }
+
+    #[test]
+    fn gemini_model_normalization_maps_cli_slugs_for_rest_api() {
+        let default_model = ProviderKind::Gemini.default_model();
+        assert_eq!(
+            provider::normalize_gemini_rest_model("", None),
+            default_model
+        );
+        assert_eq!(
+            provider::normalize_gemini_rest_model("solar-local-planner", None),
+            default_model
+        );
+        assert_eq!(
+            provider::normalize_gemini_rest_model("gemini-4-carbon-low", None),
+            default_model
+        );
+        assert_eq!(
+            provider::normalize_gemini_rest_model("gemini-pro-orchestrator", Some("gemini-2.5-pro")),
+            "gemini-2.5-pro"
+        );
+        assert_eq!(
+            provider::normalize_gemini_rest_model("gemini-2.5-flash", None),
+            "gemini-2.5-flash"
         );
     }
 }

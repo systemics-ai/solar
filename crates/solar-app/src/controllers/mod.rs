@@ -18,5 +18,5 @@ pub use passwords::{
     open_onepassword_app, parse_login_signals, save_keychain_credential,
     save_onepassword_credential, unlock_and_lookup_credentials_for_url,
 };
-pub use session::{HistoryController, SavedSession};
+pub use session::{HistoryController, SavedPaneSizes, SavedSession};
 pub use shortcuts::ShortcutRegistry;

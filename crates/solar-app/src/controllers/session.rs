@@ -26,11 +26,43 @@ pub struct SavedTabEntry {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedPaneSizes {
+    #[serde(default)]
+    pub agent_sidebar_width: Option<u32>,
+    #[serde(default)]
+    pub agent_composer_height: Option<u32>,
+    #[serde(default)]
+    pub model_dropdown_height: Option<u32>,
+    #[serde(default)]
+    pub model_dropdown_height_pinned: bool,
+    #[serde(default)]
+    pub passwords_width: Option<u32>,
+    #[serde(default)]
+    pub passwords_height: Option<u32>,
+    #[serde(default)]
+    pub passwords_height_pinned: bool,
+    #[serde(default)]
+    pub downloads_width: Option<u32>,
+    #[serde(default)]
+    pub downloads_height: Option<u32>,
+    #[serde(default)]
+    pub downloads_height_pinned: bool,
+    #[serde(default)]
+    pub find_bar_width: Option<u32>,
+    #[serde(default)]
+    pub permission_width: Option<u32>,
+    #[serde(default)]
+    pub login_banner_width: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedSession {
     pub tabs: Vec<SavedTabEntry>,
     pub active_index: usize,
     #[serde(default)]
     pub groups: Vec<TabGroup>,
+    #[serde(default)]
+    pub pane_sizes: SavedPaneSizes,
 }
 
 impl SavedSession {
@@ -90,6 +122,7 @@ impl SavedSession {
             tabs: filtered,
             active_index: clamped_active,
             groups: Vec::new(),
+            pane_sizes: SavedPaneSizes::default(),
         }
     }
 
@@ -134,7 +167,13 @@ impl SavedSession {
             tabs: filtered,
             active_index,
             groups: kept_groups,
+            pane_sizes: SavedPaneSizes::default(),
         }
+    }
+
+    pub fn with_pane_sizes(mut self, pane_sizes: SavedPaneSizes) -> Self {
+        self.pane_sizes = pane_sizes;
+        self
     }
 
     pub fn save_default(&self) {
@@ -425,6 +464,39 @@ mod tests {
 
         let loaded = SavedSession::load_from(&tmp);
         assert_eq!(loaded, saved);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn session_roundtrip_preserves_pane_sizes() {
+        let tmp = std::env::temp_dir().join(format!("solar-session-panes-{}.json", uuid::Uuid::new_v4()));
+        let sizes = SavedPaneSizes {
+            agent_sidebar_width: Some(520),
+            agent_composer_height: Some(120),
+            model_dropdown_height: Some(320),
+            model_dropdown_height_pinned: true,
+            passwords_width: Some(460),
+            passwords_height: Some(540),
+            passwords_height_pinned: true,
+            downloads_width: Some(410),
+            downloads_height: Some(390),
+            downloads_height_pinned: true,
+            find_bar_width: Some(420),
+            permission_width: Some(360),
+            login_banner_width: Some(400),
+        };
+        let saved = SavedSession::from_tabs(&[("https://example.com".into(), "Example".into())], 0)
+            .with_pane_sizes(sizes.clone());
+        saved.save_to(&tmp);
+
+        let loaded = SavedSession::load_from(&tmp);
+        assert_eq!(loaded.pane_sizes, sizes);
+
+        // Legacy session.json without pane_sizes deserializes cleanly to defaults.
+        let legacy = r#"{"tabs":[{"url":"https://example.com","title":"Example"}],"active_index":0}"#;
+        std::fs::write(&tmp, legacy).unwrap();
+        let legacy_loaded = SavedSession::load_from(&tmp);
+        assert_eq!(legacy_loaded.pane_sizes, SavedPaneSizes::default());
         let _ = std::fs::remove_file(&tmp);
     }
 }
