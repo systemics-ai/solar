@@ -2,7 +2,7 @@
 
 **A native macOS agent-first browser built in Rust with GPUI, macOS Liquid Glass, embedded Seatbelt-sandboxed Chromium 158 (CEF), Touch ID + 1Password autofill, hierarchical multi-agent swarms, RLHF feedback optimization, and a 17-tool native MCP server for rapid browser automation.**
 
-[![Release v0.1.0](https://img.shields.io/github/v/release/systemics-ai/solar?color=f59e0b&label=macOS%20arm64)](https://github.com/systemics-ai/solar/releases/latest)
+[![Release v0.1.2](https://img.shields.io/github/v/release/systemics-ai/solar?color=f59e0b&label=macOS%20arm64)](https://github.com/systemics-ai/solar/releases/latest)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-amber.svg)](LICENSE)
 
 <p align="center">
@@ -93,23 +93,29 @@ solar-mcp test examples/ui-smoke-test.json
 
 ### macOS (Apple Silicon)
 
-Download the latest signed macOS installer from [GitHub Releases](https://github.com/systemics-ai/solar/releases/latest):
+Download the latest macOS installer from [GitHub Releases](https://github.com/systemics-ai/solar/releases/latest):
 
-- **`Solar-0.1.0-arm64.dmg`** — Drag **Solar.app** into **Applications**
-- **`Solar-0.1.0-arm64.pkg`** — Native macOS installer package (embeds `MITNC-1.0` license)
+- **`Solar-0.1.2-arm64.dmg`** — Styled HiDPI drag-to-Applications disk image (`installer/macos/build_dmg.sh`)
+- **`Solar-0.1.2-arm64.pkg`** — Native macOS installer package (embeds `MITNC-1.0` license)
 - **`SHA256SUMS.txt`** — Release verification checksums
 
 > **Requirement:** macOS 14.0+ on Apple Silicon (`arm64`). Chromium Embedded Framework 158 is bundled inside `Solar.app`.
+> **Preview Note:** Before Developer ID notarization credentials are configured in CI, if macOS Gatekeeper flags a browser-downloaded build on first launch, run `xattr -dr com.apple.quarantine /Applications/Solar.app` once (or Right-click → Open).
 
 ### Windows (x64)
 
 Windows builds produce a per-user NSIS installer and portable archive via the `windows-build-and-installer` GitHub Actions job (see [`docs/WINDOWS-PORT.md`](docs/WINDOWS-PORT.md) for the full porting evaluation and roadmap):
 
-- **`Solar-0.1.0-x64-setup.exe`** — NSIS Modern UI 2 installer (no admin prompt; registers `solar://`, Start Menu, Default Apps, and clean uninstaller)
-- **`Solar-0.1.0-x64-portable.zip`** — Standalone portable folder including `solar.exe`, `solar-helper.exe`, `solar-mcp.exe`, and CEF 158 DLLs
+- **`Solar-0.1.2-x64-setup.exe`** — NSIS Modern UI 2 installer (no admin prompt; registers `solar://`, Start Menu, Default Apps, and clean uninstaller)
+- **`Solar-0.1.2-x64-portable.zip`** — Standalone portable folder including `solar.exe`, `solar-helper.exe`, `solar-mcp.exe`, and CEF 158 DLLs
 - **`SHA256SUMS-windows.txt`** — Release verification checksums
 
 > **Requirement:** Windows 10 21H2+ or Windows 11 (`x64`) with Direct3D 11 (`FL 11_0`). On Windows, embedded CEF 158 runs in windowless OSR mode (`Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Shift+A`, `Ctrl+\` autofill via Windows Credential Manager / 1Password CLI). To register `solar-mcp.exe` and the `solar-browser` skill locally on Windows, run `pwsh install_agent_plugin.ps1` from the install folder.
+
+### Linux (x64)
+
+- **`Solar-0.1.2-linux-x86_64.tar.gz`** — Portable archive with embedded CEF 158 and `.desktop` launcher (built via `linux-build-and-test`)
+- **`SHA256SUMS-linux.txt`** — Release verification checksums
 
 ---
 
@@ -129,9 +135,12 @@ bash scripts/fetch_cef.sh
 # Run all workspace unit tests across all crates
 CEF_PATH="$HOME/.local/share/cef-158" cargo test --workspace
 
-# Build release Solar.app, Solar.dmg, Solar.pkg, and SHA256SUMS.txt
+# Build release portable Solar.app, verified HiDPI Solar.dmg, Solar.pkg, and SHA256SUMS*.txt
 # Optional: SIGN_IDENTITY="Developer ID Application: ..." INSTALLER_IDENTITY="Developer ID Installer: ..." APPLE_NOTARY_PROFILE="..."
 bash scripts/package_macos.sh release
+
+# Or build & end-to-end verify only the official macOS DMG installer
+bash installer/macos/build_dmg.sh
 ```
 
 ### Windows

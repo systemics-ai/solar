@@ -22,74 +22,23 @@ STAGE="$OUT_DIR/.package-stage"
 DMG_FINAL="$OUT_DIR/Solar-${VERSION}-${ARCH}.dmg"
 PKG_FINAL="$OUT_DIR/Solar-${VERSION}-${ARCH}.pkg"
 
-echo "==> Building Solar.app ($PROFILE, v${VERSION}, ${ARCH})"
+echo "==> Building portable Solar.app ($PROFILE, v${VERSION}, ${ARCH})"
+export SOLAR_DISTRIBUTION=1
 bash "$ROOT/scripts/make_app_bundle.sh" "$PROFILE"
 
 rm -rf "$STAGE" "$DMG_FINAL" "$PKG_FINAL"
-mkdir -p "$STAGE/dmg/.background" "$STAGE/pkg-root/Applications" "$STAGE/pkg-resources"
+mkdir -p "$STAGE/pkg-root/Applications" "$STAGE/pkg-resources"
 
 # ---------------------------------------------------------------------------
-# 1. Styled macOS Disk Image (.dmg)
+# 1. Official Styled macOS Disk Image (.dmg)
 # ---------------------------------------------------------------------------
-echo "==> Creating macOS DMG installer: $DMG_FINAL"
-python3 "$ROOT/scripts/make_dmg_background.py" "$STAGE/dmg/.background/background.png"
-ditto "$APP" "$STAGE/dmg/Solar.app"
-ln -s /Applications "$STAGE/dmg/Applications"
-cp "$ROOT/crates/solar-app/Resources/AppIcon.icns" "$STAGE/dmg/.VolumeIcon.icns"
-
-RW_DMG="$STAGE/Solar-rw.dmg"
-hdiutil create \
-  -volname "Solar" \
-  -srcfolder "$STAGE/dmg" \
-  -ov \
-  -format UDRW \
-  -fs HFS+ \
-  "$RW_DMG" >/dev/null
-
-MOUNT_DIR="$STAGE/mnt"
-mkdir -p "$MOUNT_DIR"
-hdiutil attach -readwrite -noverify -noautoopen -mountpoint "$MOUNT_DIR" "$RW_DMG" >/dev/null
-
-# Ensure custom volume icon flag is set when SetFile is available
-if command -v SetFile >/dev/null 2>&1; then
-  SetFile -c icnC "$MOUNT_DIR/.VolumeIcon.icns" 2>/dev/null || true
-  SetFile -a C "$MOUNT_DIR" 2>/dev/null || true
-fi
-
-# Best-effort Finder window layout (gracefully skipped in headless CI without Finder UI)
-osascript <<EOF 2>/dev/null || true
-tell application "Finder"
-  tell disk "Solar"
-    open
-    set current view of container window to icon view
-    set toolbar visible of container window to false
-    set statusbar visible of container window to false
-    set the bounds of container window to {260, 180, 920, 600}
-    set viewOptions to the icon view options of container window
-    set arrangement of viewOptions to not arranged
-    set icon size of viewOptions to 104
-    set background picture of viewOptions to file ".background:background.png"
-    set position of item "Solar.app" of container window to {175, 200}
-    set position of item "Applications" of container window to {485, 200}
-    close
-    open
-    update without registering applications
-    delay 1
-    close
-  end tell
-end tell
-EOF
-
-sync
-hdiutil detach "$MOUNT_DIR" -quiet || hdiutil detach "$MOUNT_DIR" -force -quiet
-hdiutil convert "$RW_DMG" -format UDZO -imagekey zlib-level=9 -o "$DMG_FINAL" >/dev/null
-
-if [ -n "${SIGN_IDENTITY:-}" ] && [ "${SIGN_IDENTITY}" != "-" ]; then
-  codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG_FINAL"
-fi
-
-hdiutil verify "$DMG_FINAL" >/dev/null
-echo "    Verified DMG: $DMG_FINAL ($(du -h "$DMG_FINAL" | awk '{print $1}'))"
+echo "==> Creating & verifying official macOS DMG installer: $DMG_FINAL"
+bash "$ROOT/installer/macos/build_dmg.sh" \
+  --app "$APP" \
+  --out "$DMG_FINAL" \
+  --version "$VERSION" \
+  --arch "$ARCH" \
+  --profile "$PROFILE"
 
 # ---------------------------------------------------------------------------
 # 2. Guided Native macOS Installer (.pkg)
@@ -215,14 +164,27 @@ fi
 productbuild "${PRODUCTBUILD_ARGS[@]}" "$PKG_FINAL" >/dev/null
 echo "    Built PKG:    $PKG_FINAL ($(du -h "$PKG_FINAL" | awk '{print $1}'))"
 
-# Optional Apple notarization & stapling (set APPLE_NOTARY_PROFILE to a notarytool keychain profile)
-if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
-  echo "==> Notarizing DMG with profile: $APPLE_NOTARY_PROFILE"
-  xcrun notarytool submit "$DMG_FINAL" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
-  xcrun stapler staple "$DMG_FINAL"
-  if [ -n "${INSTALLER_IDENTITY:-}" ]; then
+# Optional Apple notarization & stapling for signed .pkg (.dmg notarization runs in build_dmg.sh)
+if [ -n "${INSTALLER_IDENTITY:-}" ]; then
+  if [ -n "${APPLE_NOTARY_PROFILE:-}" ]; then
     echo "==> Notarizing PKG with profile: $APPLE_NOTARY_PROFILE"
     xcrun notarytool submit "$PKG_FINAL" --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+    xcrun stapler staple "$PKG_FINAL"
+  elif [ -n "${APPLE_API_KEY_ID:-}" ] && [ -n "${APPLE_API_ISSUER_ID:-}" ] && [ -n "${APPLE_API_KEY_PATH:-}" ]; then
+    echo "==> Notarizing PKG with App Store Connect API key: $APPLE_API_KEY_ID"
+    xcrun notarytool submit "$PKG_FINAL" \
+      --key "$APPLE_API_KEY_PATH" \
+      --key-id "$APPLE_API_KEY_ID" \
+      --issuer "$APPLE_API_ISSUER_ID" \
+      --wait
+    xcrun stapler staple "$PKG_FINAL"
+  elif [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+    echo "==> Notarizing PKG with Apple ID"
+    xcrun notarytool submit "$PKG_FINAL" \
+      --apple-id "$APPLE_ID" \
+      --team-id "$APPLE_TEAM_ID" \
+      --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+      --wait
     xcrun stapler staple "$PKG_FINAL"
   fi
 fi
@@ -232,10 +194,11 @@ fi
 # ---------------------------------------------------------------------------
 (
   cd "$OUT_DIR"
-  shasum -a 256 "$(basename "$DMG_FINAL")" "$(basename "$PKG_FINAL")" > SHA256SUMS.txt
+  shasum -a 256 "$(basename "$DMG_FINAL")" "$(basename "$PKG_FINAL")" > SHA256SUMS-macos.txt
+  cp SHA256SUMS-macos.txt SHA256SUMS.txt
 )
 rm -rf "$STAGE"
 
 echo ""
 echo "Packaging complete:"
-ls -lh "$DMG_FINAL" "$PKG_FINAL" "$OUT_DIR/SHA256SUMS.txt"
+ls -lh "$DMG_FINAL" "$PKG_FINAL" "$OUT_DIR/SHA256SUMS-macos.txt" "$OUT_DIR/SHA256SUMS.txt"

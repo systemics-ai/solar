@@ -3,11 +3,13 @@ name: CI
 on:
   push:
     branches: [main, master]
+    tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 jobs:
-  macos-test:
-    name: macOS Build & Test
+  macos-build-and-installer:
+    name: macOS Build, Test & DMG Installer
     runs-on: macos-latest
     env:
       CEF_PATH: ${{ github.workspace }}/.cache/cef-158
@@ -25,6 +27,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            !target/solar
+            !target/solar-windows
+            !target/solar-linux
           key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
 
       - uses: actions/cache@v4
@@ -40,6 +45,52 @@ jobs:
         run: |
           $env:PATH = "$env:CEF_PATH;$env:PATH"
           cargo test --workspace
+
+      - name: Import optional Apple Developer ID certificate & notary API key
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_KEYCHAIN_PASSWORD: ${{ secrets.MACOS_KEYCHAIN_PASSWORD }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          if [ -n "$MACOS_CERTIFICATE_P12_BASE64" ]; then
+            P12_PATH="$RUNNER_TEMP/build.p12"
+            KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+            KC_PASS="${MACOS_KEYCHAIN_PASSWORD:-solar-ci-temp}"
+            printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$P12_PATH"
+            security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+            security import "$P12_PATH" -P "${MACOS_CERTIFICATE_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/productbuild
+            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN_PATH"
+            rm -f "$P12_PATH"
+          fi
+          if [ -n "$APPLE_API_PRIVATE_KEY" ] && [ -n "$APPLE_API_KEY_ID" ] && [ -n "$APPLE_API_ISSUER_ID" ]; then
+            KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
+            printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$KEY_PATH"
+            chmod 600 "$KEY_PATH"
+            echo "APPLE_API_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+          fi
+
+      - name: Package macOS release DMG & PKG installers
+        env:
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          INSTALLER_IDENTITY: ${{ secrets.MACOS_INSTALLER_IDENTITY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: bash scripts/package_macos.sh release
+
+      - name: Upload macOS installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: solar-macos-arm64
+          path: |
+            target/solar/Solar-*-arm64.dmg
+            target/solar/Solar-*-arm64.pkg
+            target/solar/SHA256SUMS-macos.txt
 
   windows-build-and-installer:
     name: Windows Build, Test & NSIS Installer
@@ -59,6 +110,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            !target/solar
+            !target/solar-windows
+            !target/solar-linux
           key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
 
       - uses: actions/cache@v4
@@ -207,6 +261,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
+            !target/solar
+            !target/solar-windows
+            !target/solar-linux
           key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
 
       - uses: actions/cache@v4
@@ -240,3 +297,44 @@ jobs:
           path: |
             target/solar-linux/Solar-*-linux-*.tar.gz
             target/solar-linux/SHA256SUMS-linux.txt
+
+  publish-release:
+    name: Publish GitHub Release Installers
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [macos-build-and-installer, windows-build-and-installer, linux-build-and-test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: solar-*
+          path: dist
+          merge-multiple: true
+
+      - name: Compute unified SHA-256 checksums and publish release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -lh
+          shopt -s nullglob
+          ASSETS=(Solar-*.dmg Solar-*.pkg Solar-*-setup.exe Solar-*-portable.zip Solar-*-linux-*.tar.gz)
+          if [ "${#ASSETS[@]}" -eq 0 ]; then
+            echo "No release assets found in dist/" >&2
+            exit 1
+          fi
+          sha256sum "${ASSETS[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Solar Browser ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
+          gh release upload "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            "${ASSETS[@]}" SHA256SUMS.txt \
+            --clobber

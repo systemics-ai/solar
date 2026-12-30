@@ -6,7 +6,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROFILE="${1:-release}"
 if [ -z "${SOLAR_SIGN_IDENTITY:-}" ] && [ -z "${SIGN_IDENTITY:-}" ]; then
-  AUTO_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1 || true)"
+  if [ "${SOLAR_DISTRIBUTION:-0}" = "1" ]; then
+    AUTO_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1 || true)"
+  else
+    AUTO_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1 || true)"
+  fi
   SIGN_IDENTITY="${AUTO_ID:--}"
 else
   SIGN_IDENTITY="${SOLAR_SIGN_IDENTITY:-${SIGN_IDENTITY:--}}"
@@ -111,18 +115,19 @@ make_helper_bundle "Solar Helper (Renderer)" "com.solar.browser.helper.renderer"
 make_helper_bundle "Solar Helper (Plugin)"   "com.solar.browser.helper.plugin"
 make_helper_bundle "Solar Helper (Alerts)"   "com.solar.browser.helper.alerts"
 
-# Sign inside-out (prefers local Apple Development cert for persistent Keychain/Touch ID trust).
+# Sign inside-out (local dev builds prefer Apple Development for persistent Keychain/Touch ID trust;
+# portable distribution builds with SOLAR_DISTRIBUTION=1 only auto-select Developer ID Application).
 ENTITLEMENTS="$ROOT/crates/solar-app/Solar.entitlements"
 HELPER_RENDERER_ENTITLEMENTS="$ROOT/crates/solar-app/SolarHelperRenderer.entitlements"
 HELPER_UTILITY_ENTITLEMENTS="$ROOT/crates/solar-app/SolarHelperUtility.entitlements"
-BIN_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
-HELPER_RENDERER_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
-HELPER_UTILITY_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
+BIN_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --entitlements "$ENTITLEMENTS")
+HELPER_RENDERER_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --entitlements "$HELPER_RENDERER_ENTITLEMENTS")
+HELPER_UTILITY_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY" --entitlements "$HELPER_UTILITY_ENTITLEMENTS")
 FW_SIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
 if [ "$SIGN_IDENTITY" != "-" ]; then
-  BIN_SIGN_ARGS+=(--options runtime --entitlements "$ENTITLEMENTS")
-  HELPER_RENDERER_SIGN_ARGS+=(--options runtime --entitlements "$HELPER_RENDERER_ENTITLEMENTS")
-  HELPER_UTILITY_SIGN_ARGS+=(--options runtime --entitlements "$HELPER_UTILITY_ENTITLEMENTS")
+  BIN_SIGN_ARGS+=(--options runtime)
+  HELPER_RENDERER_SIGN_ARGS+=(--options runtime)
+  HELPER_UTILITY_SIGN_ARGS+=(--options runtime)
   FW_SIGN_ARGS+=(--options runtime)
   if [[ "$SIGN_IDENTITY" == Developer\ ID* ]]; then
     BIN_SIGN_ARGS+=(--timestamp)
@@ -152,11 +157,26 @@ if [ "$SIGN_IDENTITY" != "-" ]; then
   TEAM_ID="$(security find-certificate -c "$SIGN_IDENTITY" -p 2>/dev/null \
     | openssl x509 -noout -subject -nameopt sep_multiline 2>/dev/null \
     | sed -n 's/^[[:space:]]*OU=//p' | head -n 1 || true)"
-  if [ -n "$TEAM_ID" ]; then
+  if [ -n "${SOLAR_PROVISION_PROFILE:-}" ] && [ -f "$SOLAR_PROVISION_PROFILE" ]; then
+    PROFILE_PATH="$SOLAR_PROVISION_PROFILE"
+  elif [ -n "$TEAM_ID" ] && [ "${SOLAR_DISTRIBUTION:-0}" != "1" ]; then
     PROFILE_PATH="$(bash "$ROOT/scripts/fetch_macos_profile.sh" "$TEAM_ID" "com.solar.browser" 2>/dev/null || true)"
-    if [ -n "$PROFILE_PATH" ] && [ -f "$PROFILE_PATH" ]; then
-      if [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
-        python3 - "$FW/Chromium Embedded Framework" "$TEAM_ID" <<'PY'
+  fi
+  if [ -n "$PROFILE_PATH" ] && [ -f "$PROFILE_PATH" ] && [ "${SOLAR_DISTRIBUTION:-0}" = "1" ]; then
+    if ! python3 - "$PROFILE_PATH" <<'PY'
+import plistlib, subprocess, sys
+raw = subprocess.check_output(["security", "cms", "-D", "-i", sys.argv[1]], stderr=subprocess.DEVNULL)
+data = plistlib.loads(raw)
+sys.exit(0 if data.get("ProvisionsAllDevices") is True else 1)
+PY
+    then
+      echo "Skipping device-restricted provisioning profile for portable distribution build"
+      PROFILE_PATH=""
+    fi
+  fi
+  if [ -n "$TEAM_ID" ] && [ -n "$PROFILE_PATH" ] && [ -f "$PROFILE_PATH" ]; then
+    if [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+      python3 - "$FW/Chromium Embedded Framework" "$TEAM_ID" <<'PY'
 import sys
 
 fw_bin, team_id = sys.argv[1], sys.argv[2]
@@ -176,10 +196,9 @@ with open(fw_bin, "wb") as f:
     f.write(data)
 print(f"Configured CEF WebAuthn keychain access groups for Team {team_id}")
 PY
-      else
-        echo "Error: invalid Apple Team ID format '$TEAM_ID' (expected 10 uppercase alphanumeric chars)" >&2
-        exit 1
-      fi
+    else
+      echo "Error: invalid Apple Team ID format '$TEAM_ID' (expected 10 uppercase alphanumeric chars)" >&2
+      exit 1
     fi
   fi
 fi

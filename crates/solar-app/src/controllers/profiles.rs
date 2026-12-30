@@ -404,6 +404,7 @@ impl ProfileRegistry {
         &self.active_id
     }
 
+    #[allow(dead_code)]
     pub fn active_profile(&self) -> UserProfile {
         if self.active_id == GUEST_PROFILE_ID {
             return UserProfile::guest_profile();
