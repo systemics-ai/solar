@@ -36,16 +36,16 @@ use cef::{
     ImplContextMenuParams, ImplCookieManager, ImplDisplayHandler, ImplDownloadHandler,
     ImplDownloadItem, ImplFindHandler,
     ImplFrame, ImplLifeSpanHandler, ImplLoadHandler, ImplMediaAccessCallback, ImplMenuModel,
-    ImplPermissionHandler, ImplPermissionPromptCallback, ImplRequest, ImplRequestHandler,
-    LifeSpanHandler, LoadHandler, LogSeverity, MediaAccessCallback, MenuModel, PermissionHandler,
-    PermissionPromptCallback, PermissionRequestResult, PermissionRequestTypes, PopupFeatures, Rect,
-    RenderHandler, Request, RequestHandler, RuntimeStyle, Settings, Sslinfo, TerminationStatus,
-    WindowInfo, WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient,
-    WrapContextMenuHandler, WrapDisplayHandler, WrapDownloadHandler, WrapFindHandler,
-    WrapLifeSpanHandler, WrapLoadHandler, WrapPermissionHandler, WrapRequestHandler, wrap_app,
-    wrap_browser_process_handler, wrap_client, wrap_context_menu_handler, wrap_display_handler,
-    wrap_download_handler, wrap_find_handler, wrap_life_span_handler, wrap_load_handler,
-    wrap_permission_handler, wrap_request_handler,
+    ImplPermissionHandler, ImplPermissionPromptCallback, ImplRequest, ImplRequestContext,
+    ImplRequestHandler, LifeSpanHandler, LoadHandler, LogSeverity, MediaAccessCallback, MenuModel,
+    PermissionHandler, PermissionPromptCallback, PermissionRequestResult, PermissionRequestTypes,
+    PopupFeatures, Rect, RenderHandler, Request, RequestContext, RequestContextSettings,
+    RequestHandler, RuntimeStyle, Settings, Sslinfo, TerminationStatus, WindowInfo,
+    WindowOpenDisposition, WrapApp, WrapBrowserProcessHandler, WrapClient, WrapContextMenuHandler,
+    WrapDisplayHandler, WrapDownloadHandler, WrapFindHandler, WrapLifeSpanHandler, WrapLoadHandler,
+    WrapPermissionHandler, WrapRequestHandler, wrap_app, wrap_browser_process_handler, wrap_client,
+    wrap_context_menu_handler, wrap_display_handler, wrap_download_handler, wrap_find_handler,
+    wrap_life_span_handler, wrap_load_handler, wrap_permission_handler, wrap_request_handler,
 };
 #[cfg(target_os = "windows")]
 use cef::{
@@ -955,12 +955,76 @@ pub fn shutdown_cef() {
     if let Ok(mut m) = osr_tabs_map().lock() {
         m.clear();
     }
+    if let Ok(mut m) = profile_request_contexts_map().lock() {
+        m.clear();
+    }
     #[cfg(target_os = "macos")]
     teardown_pump_timer();
     CEF_INITIALIZED.store(false, Ordering::Release);
     cef::shutdown();
     info!("CEF 158 shut down cleanly");
 }
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn profile_request_contexts_map() -> &'static Mutex<HashMap<String, RequestContext>> {
+    static MAP: OnceLock<Mutex<HashMap<String, RequestContext>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn get_or_create_profile_request_context(profile_id: &str) -> Option<RequestContext> {
+    let id = solar_agent::sanitize_profile_id(profile_id);
+    if id == solar_agent::DEFAULT_PROFILE_ID {
+        return None;
+    }
+    if let Ok(map) = profile_request_contexts_map().lock()
+        && let Some(existing) = map.get(&id)
+    {
+        return Some(existing.clone());
+    }
+    let settings = if id == solar_agent::GUEST_PROFILE_ID {
+        RequestContextSettings {
+            size: std::mem::size_of::<cef::sys::cef_request_context_settings_t>(),
+            cache_path: CefString::default(),
+            persist_session_cookies: 0,
+            ..Default::default()
+        }
+    } else {
+        let dir = cef_profile_dir().join(format!("solar_profile_{id}"));
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let dir_str = dir.to_string_lossy().to_string();
+        RequestContextSettings {
+            size: std::mem::size_of::<cef::sys::cef_request_context_settings_t>(),
+            cache_path: CefString::from(dir_str.as_str()),
+            persist_session_cookies: 1,
+            ..Default::default()
+        }
+    };
+    let ctx = cef::request_context_create_context(Some(&settings), None)?;
+    if let Ok(mut map) = profile_request_contexts_map().lock() {
+        map.insert(id, ctx.clone());
+    }
+    Some(ctx)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub fn drop_profile_request_context(profile_id: &str) {
+    let id = solar_agent::sanitize_profile_id(profile_id);
+    if id == solar_agent::DEFAULT_PROFILE_ID {
+        return;
+    }
+    if let Ok(mut map) = profile_request_contexts_map().lock() {
+        map.remove(&id);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn drop_profile_request_context(_profile_id: &str) {}
 
 // ---------------------------------------------------------------------------
 // macOS SolarTabHostView (NSView subclass hosting CEF's native CALayer view)
@@ -2086,6 +2150,7 @@ wrap_client! {
 pub fn create_native_browser(
     tab_id: TabId,
     url: &str,
+    profile_id: &str,
     host_ns_view: &NSView,
     width: u32,
     height: u32,
@@ -2119,6 +2184,7 @@ pub fn create_native_browser(
     );
     let browser_settings = BrowserSettings::default();
     let target_url = CefString::from(url);
+    let mut req_ctx = get_or_create_profile_request_context(profile_id);
 
     let browser = cef::browser_host_create_browser_sync(
         Some(&window_info),
@@ -2126,7 +2192,7 @@ pub fn create_native_browser(
         Some(&target_url),
         Some(&browser_settings),
         None,
-        None,
+        req_ctx.as_mut(),
     );
     if let Some(b) = browser {
         if let Ok(mut map) = browsers_map().lock() {
@@ -2143,6 +2209,7 @@ pub fn create_native_browser(
 pub fn create_osr_browser(
     tab_id: TabId,
     url: &str,
+    profile_id: &str,
     parent_hwnd: *mut c_void,
     width: u32,
     height: u32,
@@ -2188,6 +2255,7 @@ pub fn create_osr_browser(
         ..BrowserSettings::default()
     };
     let target_url = CefString::from(url);
+    let mut req_ctx = get_or_create_profile_request_context(profile_id);
 
     let ok = cef::browser_host_create_browser(
         Some(&window_info),
@@ -2195,7 +2263,7 @@ pub fn create_osr_browser(
         Some(&target_url),
         Some(&browser_settings),
         None,
-        None,
+        req_ctx.as_mut(),
     ) != 0;
     if !ok
         && let Ok(mut map) = osr_tabs_map().lock()
@@ -2384,14 +2452,21 @@ fn respond_permission_prompt_inner(id: u64, is_media: bool, allow: bool) {
     }
 }
 
-pub fn clear_browsing_cookies() -> bool {
+pub fn clear_browsing_cookies_for_profile(profile_id: &str) -> bool {
     if !is_cef_initialized() {
         return false;
     }
+    let id = solar_agent::sanitize_profile_id(profile_id);
     #[cfg(target_os = "windows")]
     {
-        post_to_cef_ui(|| {
-            if let Some(mgr) = cef::cookie_manager_get_global_manager(None) {
+        post_to_cef_ui(move || {
+            let mgr = if id == solar_agent::DEFAULT_PROFILE_ID {
+                cef::cookie_manager_get_global_manager(None)
+            } else {
+                get_or_create_profile_request_context(&id)
+                    .and_then(|ctx| ctx.cookie_manager(None))
+            };
+            if let Some(mgr) = mgr {
                 let _ = mgr.delete_cookies(None, None, None);
                 let _ = mgr.flush_store(None);
             }
@@ -2399,7 +2474,12 @@ pub fn clear_browsing_cookies() -> bool {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Some(mgr) = cef::cookie_manager_get_global_manager(None) {
+        let mgr = if id == solar_agent::DEFAULT_PROFILE_ID {
+            cef::cookie_manager_get_global_manager(None)
+        } else {
+            get_or_create_profile_request_context(&id).and_then(|ctx| ctx.cookie_manager(None))
+        };
+        if let Some(mgr) = mgr {
             let ok = mgr.delete_cookies(None, None, None) != 0;
             let _ = mgr.flush_store(None);
             schedule_pump_work(0);
@@ -2408,6 +2488,11 @@ pub fn clear_browsing_cookies() -> bool {
             false
         }
     }
+}
+
+#[allow(dead_code)]
+pub fn clear_browsing_cookies() -> bool {
+    clear_browsing_cookies_for_profile(solar_agent::DEFAULT_PROFILE_ID)
 }
 
 pub fn tab_close(tab_id: TabId) {

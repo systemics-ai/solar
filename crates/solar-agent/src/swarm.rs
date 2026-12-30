@@ -411,14 +411,19 @@ pub struct SwarmProfileStore {
 
 impl SwarmProfileStore {
     pub fn default_path() -> PathBuf {
-        dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Solar")
-            .join("swarm_profiles.json")
+        crate::types::active_profile_data_dir().join("swarm_profiles.json")
+    }
+
+    pub fn path_for_profile(profile_id: &str) -> PathBuf {
+        crate::types::profile_data_dir_for(profile_id).join("swarm_profiles.json")
     }
 
     pub fn load_default() -> Self {
         Self::load_from(Self::default_path())
+    }
+
+    pub fn load_for_profile(profile_id: &str) -> Self {
+        Self::load_from(Self::path_for_profile(profile_id))
     }
 
     pub fn load_from(path: PathBuf) -> Self {

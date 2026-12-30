@@ -18,10 +18,10 @@ use objc2::rc::Retained;
 #[cfg(target_os = "macos")]
 use objc2_app_kit::NSView;
 use solar_agent::{
-    AgentEvent, AgentSpeedProfile, CustomOpenAiEndpoint, ExternalCliKind, FeedbackRating,
-    FeedbackRecord, HarnessKind, OAuthLaunch, ProviderKind, SwarmConfig, SwarmHierarchyMode,
-    SwarmNodeStatus, SwarmProfileKind, SwarmTier, WorkflowPreset, builtin_workflows,
-    discover_models_for_target, run_agent, start_provider_auth,
+    AgentEvent, AgentSpeedProfile, CustomOpenAiEndpoint, DEFAULT_PROFILE_ID, ExternalCliKind,
+    FeedbackRating, FeedbackRecord, GUEST_PROFILE_ID, HarnessKind, OAuthLaunch, ProviderKind,
+    SwarmConfig, SwarmHierarchyMode, SwarmNodeStatus, SwarmProfileKind, SwarmTier, WorkflowPreset,
+    builtin_workflows, discover_models_for_target, run_agent, start_provider_auth,
 };
 use solar_engine::{
     BrowserEngine, ChromiumConfig, EngineStatus, MouseButtonKind, MouseEventType, NativeCommand,
@@ -36,14 +36,14 @@ use crate::cef_runtime::{self, CefUiEvent};
 use crate::controllers::{
     BookmarkController, DetectedPasswordManager, DownloadController, DownloadState,
     FindBarController, HistoryController, InputRect, LoginFieldKind, LoginSignalKind,
-    PasswordManagerKind, SavedAccountHint, SavedPaneSizes, SavedSession, StoredCredential,
-    TouchIdAvailability,
+    PasswordManagerKind, ProfileColor, ProfileRegistry, ProfileSettings, ProfileThemePref,
+    SavedAccountHint, SavedPaneSizes, SavedSession, StoredCredential, TouchIdAvailability,
     authenticate_touch_id, build_autofill_js, build_fill_generated_password_js, build_fill_otp_js,
-    check_touch_id_availability, detect_available_managers, extract_host, generate_strong_password,
-    host_candidates_for_url, is_onepassword_app_installed, is_onepassword_cli_installed,
-    list_saved_accounts_for_url, login_detector_poll_js, lookup_onepassword_only_for_url,
-    open_onepassword_app, parse_login_signals, save_keychain_credential,
-    save_onepassword_credential, unlock_and_lookup_credentials_for_url,
+    check_touch_id_availability, detect_available_managers, encode_harness_slug, extract_host,
+    generate_strong_password, host_candidates_for_url, is_onepassword_app_installed,
+    is_onepassword_cli_installed, list_saved_accounts_for_url, login_detector_poll_js,
+    lookup_onepassword_only_for_url, open_onepassword_app, parse_login_signals,
+    save_keychain_credential, save_onepassword_credential, unlock_and_lookup_credentials_for_url,
 };
 use crate::input::{SolarTextInput, TextInputEvent};
 use crate::sidebar::{AgentSidebarState, ModelCatalogState, SwarmNodeState, ThreadItem};
@@ -86,6 +86,7 @@ actions!(
         ToggleDevTools,
         ToggleDownloads,
         TogglePasswords,
+        ToggleProfiles,
         TouchIdAutofill,
         ToggleSidebar,
         ToggleTheme,
@@ -264,6 +265,9 @@ enum PaneResizeKind {
     FindBarWidth,
     PermissionWidth,
     LoginBannerWidth,
+    ProfilesWidth,
+    ProfilesHeight,
+    ProfilesCorner,
 }
 
 impl PaneResizeKind {
@@ -275,9 +279,14 @@ impl PaneResizeKind {
             | Self::DownloadsWidth
             | Self::FindBarWidth
             | Self::PermissionWidth
-            | Self::LoginBannerWidth => CursorStyle::ResizeLeftRight,
-            Self::PasswordsHeight | Self::DownloadsHeight => CursorStyle::ResizeUpDown,
-            Self::PasswordsCorner | Self::DownloadsCorner => CursorStyle::ResizeUpRightDownLeft,
+            | Self::LoginBannerWidth
+            | Self::ProfilesWidth => CursorStyle::ResizeLeftRight,
+            Self::PasswordsHeight | Self::DownloadsHeight | Self::ProfilesHeight => {
+                CursorStyle::ResizeUpDown
+            }
+            Self::PasswordsCorner | Self::DownloadsCorner | Self::ProfilesCorner => {
+                CursorStyle::ResizeUpRightDownLeft
+            }
         }
     }
 }
@@ -311,6 +320,8 @@ const DEFAULT_DOWNLOADS_HEIGHT: f32 = 360.0;
 const DEFAULT_FIND_BAR_WIDTH: f32 = 336.0;
 const DEFAULT_PERMISSION_WIDTH: f32 = 300.0;
 const DEFAULT_LOGIN_BANNER_WIDTH: f32 = 340.0;
+const DEFAULT_PROFILES_WIDTH: f32 = 380.0;
+const DEFAULT_PROFILES_HEIGHT: f32 = 620.0;
 
 #[derive(Debug, Clone, Copy)]
 struct PaneLayoutState {
@@ -327,6 +338,9 @@ struct PaneLayoutState {
     find_bar_width: f32,
     permission_width: f32,
     login_banner_width: f32,
+    profiles_width: f32,
+    profiles_height: f32,
+    profiles_height_pinned: bool,
 }
 
 impl Default for PaneLayoutState {
@@ -345,6 +359,9 @@ impl Default for PaneLayoutState {
             find_bar_width: DEFAULT_FIND_BAR_WIDTH,
             permission_width: DEFAULT_PERMISSION_WIDTH,
             login_banner_width: DEFAULT_LOGIN_BANNER_WIDTH,
+            profiles_width: DEFAULT_PROFILES_WIDTH,
+            profiles_height: DEFAULT_PROFILES_HEIGHT,
+            profiles_height_pinned: false,
         }
     }
 }
@@ -395,6 +412,15 @@ impl PaneLayoutState {
                 .login_banner_width
                 .map(|v| (v as f32).clamp(260.0, 680.0))
                 .unwrap_or(DEFAULT_LOGIN_BANNER_WIDTH),
+            profiles_width: saved
+                .profiles_width
+                .map(|v| (v as f32).clamp(300.0, 760.0))
+                .unwrap_or(DEFAULT_PROFILES_WIDTH),
+            profiles_height: saved
+                .profiles_height
+                .map(|v| (v as f32).clamp(280.0, 880.0))
+                .unwrap_or(DEFAULT_PROFILES_HEIGHT),
+            profiles_height_pinned: saved.profiles_height_pinned,
         }
     }
 
@@ -413,6 +439,9 @@ impl PaneLayoutState {
             find_bar_width: Some(self.find_bar_width.round() as u32),
             permission_width: Some(self.permission_width.round() as u32),
             login_banner_width: Some(self.login_banner_width.round() as u32),
+            profiles_width: Some(self.profiles_width.round() as u32),
+            profiles_height: Some(self.profiles_height.round() as u32),
+            profiles_height_pinned: self.profiles_height_pinned,
         }
     }
 
@@ -461,6 +490,16 @@ impl PaneLayoutState {
         self.login_banner_width.clamp(260.0, max_w)
     }
 
+    fn effective_profiles_width(&self, vp_w: f32) -> f32 {
+        let max_w = (vp_w - 32.0).clamp(300.0, 760.0);
+        self.profiles_width.clamp(300.0, max_w)
+    }
+
+    fn effective_profiles_height(&self, vp_h: f32) -> f32 {
+        let max_h = (vp_h - 28.0).clamp(280.0, 880.0);
+        self.profiles_height.clamp(280.0, max_h)
+    }
+
     fn reset(&mut self, kind: PaneResizeKind) {
         match kind {
             PaneResizeKind::AgentSidebarWidth => {
@@ -505,6 +544,18 @@ impl PaneLayoutState {
             }
             PaneResizeKind::LoginBannerWidth => {
                 self.login_banner_width = DEFAULT_LOGIN_BANNER_WIDTH;
+            }
+            PaneResizeKind::ProfilesWidth => {
+                self.profiles_width = DEFAULT_PROFILES_WIDTH;
+            }
+            PaneResizeKind::ProfilesHeight => {
+                self.profiles_height = DEFAULT_PROFILES_HEIGHT;
+                self.profiles_height_pinned = false;
+            }
+            PaneResizeKind::ProfilesCorner => {
+                self.profiles_width = DEFAULT_PROFILES_WIDTH;
+                self.profiles_height = DEFAULT_PROFILES_HEIGHT;
+                self.profiles_height_pinned = false;
             }
         }
     }
@@ -617,6 +668,32 @@ impl PaneLayoutState {
                 let next = (anchor.start_width - dx).clamp(260.0, max_w);
                 changed |= set_f32(&mut self.login_banner_width, next);
             }
+            PaneResizeKind::ProfilesWidth => {
+                let max_w = (vp_w - 32.0).clamp(300.0, 760.0);
+                let next = (anchor.start_width - dx).clamp(300.0, max_w);
+                changed |= set_f32(&mut self.profiles_width, next);
+            }
+            PaneResizeKind::ProfilesHeight => {
+                let max_h = (vp_h - 28.0).clamp(280.0, 880.0);
+                let next = (anchor.start_height + dy).clamp(280.0, max_h);
+                if !self.profiles_height_pinned {
+                    self.profiles_height_pinned = true;
+                    changed = true;
+                }
+                changed |= set_f32(&mut self.profiles_height, next);
+            }
+            PaneResizeKind::ProfilesCorner => {
+                let max_w = (vp_w - 32.0).clamp(300.0, 760.0);
+                let max_h = (vp_h - 28.0).clamp(280.0, 880.0);
+                let next_w = (anchor.start_width - dx).clamp(300.0, max_w);
+                let next_h = (anchor.start_height + dy).clamp(280.0, max_h);
+                if !self.profiles_height_pinned {
+                    self.profiles_height_pinned = true;
+                    changed = true;
+                }
+                changed |= set_f32(&mut self.profiles_width, next_w);
+                changed |= set_f32(&mut self.profiles_height, next_h);
+            }
         }
         changed
     }
@@ -641,8 +718,22 @@ pub struct SolarBrowser {
     password_user_input: Entity<SolarTextInput>,
     password_secret_input: Entity<SolarTextInput>,
     group_name_input: Entity<SolarTextInput>,
+    profile_create_name_input: Entity<SolarTextInput>,
+    profile_create_subtitle_input: Entity<SolarTextInput>,
+    profile_edit_name_input: Entity<SolarTextInput>,
+    profile_edit_subtitle_input: Entity<SolarTextInput>,
     theme_mode: ThemeMode,
     theme_pinned: bool,
+    profile_registry: ProfileRegistry,
+    active_profile_id: String,
+    profile_settings: ProfileSettings,
+    profiles_open: bool,
+    profile_create_open: bool,
+    profile_create_color: ProfileColor,
+    profile_create_copy_providers: bool,
+    profile_edit_open: bool,
+    profile_edit_color: ProfileColor,
+    profile_confirm_delete_id: Option<String>,
     tabs: Vec<TabInfo>,
     tab_groups: Vec<TabGroup>,
     tab_context_menu: Option<TabContextMenuState>,
@@ -656,7 +747,7 @@ pub struct SolarBrowser {
     pending_focus_active_native: bool,
     pending_native_work: Arc<AtomicBool>,
     sidebar_running_flag: Arc<AtomicBool>,
-    session_save_tx: mpsc::UnboundedSender<SavedSession>,
+    session_save_tx: mpsc::UnboundedSender<(String, SavedSession)>,
     page_fullscreen: bool,
     pending_permission: Option<PendingPermissionPrompt>,
     permission_decisions: HashMap<(String, String), bool>,
@@ -704,6 +795,7 @@ pub struct SolarBrowser {
 }
 
 impl SolarBrowser {
+    #[allow(dead_code)]
     pub fn new(
         runtime: Arc<Runtime>,
         engine: BrowserEngine,
@@ -711,29 +803,67 @@ impl SolarBrowser {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_boot(runtime, engine, true, forced_theme, window, cx)
+        let reg = ProfileRegistry::load_default();
+        let pid = reg.active_id().to_owned();
+        Self::new_with_boot(runtime, engine, pid, true, forced_theme, window, cx)
+    }
+
+    pub fn new_for_profile(
+        runtime: Arc<Runtime>,
+        engine: BrowserEngine,
+        profile_id: String,
+        forced_theme: Option<ThemeMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with_boot(runtime, engine, profile_id, true, forced_theme, window, cx)
     }
 
     pub fn new_detached(
         runtime: Arc<Runtime>,
         engine: BrowserEngine,
+        profile_id: String,
         forced_theme: Option<ThemeMode>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with_boot(runtime, engine, false, forced_theme, window, cx)
+        Self::new_with_boot(runtime, engine, profile_id, false, forced_theme, window, cx)
     }
 
     fn new_with_boot(
         runtime: Arc<Runtime>,
         engine: BrowserEngine,
+        profile_id: String,
         should_boot: bool,
         forced_theme: Option<ThemeMode>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut profile_registry = ProfileRegistry::load_default();
+        let resolved_profile_id = profile_registry
+            .resolve_selector(&profile_id)
+            .unwrap_or_else(|| DEFAULT_PROFILE_ID.to_owned());
+        if should_boot && resolved_profile_id != GUEST_PROFILE_ID {
+            let _ = profile_registry.set_active(&resolved_profile_id);
+        }
+        let profile_settings = ProfileSettings::load_for_profile(&resolved_profile_id);
+        let active_prof_color = if resolved_profile_id == GUEST_PROFILE_ID {
+            ProfileColor::Slate
+        } else {
+            profile_registry
+                .profiles()
+                .iter()
+                .find(|p| p.id == resolved_profile_id)
+                .map(|p| p.color)
+                .unwrap_or(ProfileColor::Amber)
+        };
+        let effective_forced = forced_theme.or(match profile_settings.theme_pref {
+            ProfileThemePref::System => None,
+            ProfileThemePref::Dark => Some(ThemeMode::Dark),
+            ProfileThemePref::Light => Some(ThemeMode::Light),
+        });
         let initial_mode =
-            forced_theme.unwrap_or_else(|| ThemeMode::from_appearance(window.appearance()));
+            effective_forced.unwrap_or_else(|| ThemeMode::from_appearance(window.appearance()));
         let theme = SolarTheme::for_mode(initial_mode);
         let omnibox = cx.new(|cx| {
             SolarTextInput::new(
@@ -890,6 +1020,50 @@ impl SolarBrowser {
                 cx,
             )
         });
+        let profile_create_name_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Profile name (e.g. Work, Client A)",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+        });
+        let profile_create_subtitle_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Label or note (optional)",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+        });
+        let profile_edit_name_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Profile name",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+        });
+        let profile_edit_subtitle_input = cx.new(|cx| {
+            SolarTextInput::new(
+                "Label or note",
+                theme.text_primary,
+                theme.text_muted,
+                theme.accent,
+                theme.selection_bg,
+                px(11.5),
+                cx,
+            )
+        });
 
         cx.observe_window_appearance(window, |this, window, cx| {
             if !this.theme_pinned {
@@ -1023,13 +1197,21 @@ impl SolarBrowser {
         let (password_events_tx, mut password_events_rx) =
             mpsc::unbounded_channel::<PasswordUiEvent>();
         let (cef_event_tx, mut cef_event_rx) = mpsc::unbounded_channel::<CefUiEvent>();
-        let (session_save_tx, mut session_save_rx) = mpsc::unbounded_channel::<SavedSession>();
+        let (session_save_tx, mut session_save_rx) =
+            mpsc::unbounded_channel::<(String, SavedSession)>();
         runtime.spawn(async move {
-            while let Some(mut latest) = session_save_rx.recv().await {
-                while let Ok(next) = session_save_rx.try_recv() {
-                    latest = next;
+            while let Some((first_pid, first_snap)) = session_save_rx.recv().await {
+                let mut pending = HashMap::new();
+                pending.insert(first_pid, first_snap);
+                while let Ok((next_pid, next_snap)) = session_save_rx.try_recv() {
+                    pending.insert(next_pid, next_snap);
                 }
-                let _ = tokio::task::spawn_blocking(move || latest.save_default()).await;
+                let _ = tokio::task::spawn_blocking(move || {
+                    for (pid, snap) in pending {
+                        snap.save_for_profile(&pid);
+                    }
+                })
+                .await;
             }
         });
         let pending_native_work = Arc::new(AtomicBool::new(false));
@@ -1499,8 +1681,22 @@ impl SolarBrowser {
             password_user_input,
             password_secret_input,
             group_name_input,
+            profile_create_name_input,
+            profile_create_subtitle_input,
+            profile_edit_name_input,
+            profile_edit_subtitle_input,
             theme_mode: initial_mode,
-            theme_pinned: forced_theme.is_some(),
+            theme_pinned: effective_forced.is_some(),
+            profile_registry,
+            active_profile_id: resolved_profile_id.clone(),
+            profile_settings: profile_settings.clone(),
+            profiles_open: false,
+            profile_create_open: false,
+            profile_create_color: ProfileColor::Blue,
+            profile_create_copy_providers: true,
+            profile_edit_open: false,
+            profile_edit_color: active_prof_color,
+            profile_confirm_delete_id: None,
             tabs: initial_tabs,
             tab_groups: Vec::new(),
             tab_context_menu: None,
@@ -1524,9 +1720,13 @@ impl SolarBrowser {
             current_frame: None,
             viewport_bounds,
             viewport_scale,
-            bookmarks: BookmarkController::load_default(),
+            bookmarks: {
+                let mut bm = BookmarkController::load_for_profile(&resolved_profile_id);
+                bm.bar_visible = profile_settings.bookmarks_bar_visible;
+                bm
+            },
             downloads: DownloadController::default(),
-            history: HistoryController::load_default(),
+            history: HistoryController::load_for_profile(&resolved_profile_id),
             is_secondary_window: !should_boot,
             find_bar: FindBarController::default(),
             passwords_open: false,
@@ -1541,16 +1741,21 @@ impl SolarBrowser {
             save_login_banner: None,
             active_login_draft: None,
             active_saved_accounts: Vec::new(),
-            touch_id_auto_prompt: false,
+            touch_id_auto_prompt: profile_settings.touch_id_auto_prompt,
             last_auto_touch_id_prompt: None,
             login_banner_notice: None,
             dismissed_autofill_hosts: HashSet::new(),
             unlocked_autofill_cache: None,
             login_poll_in_flight: Arc::new(AtomicBool::new(false)),
             password_events_tx,
-            sidebar: AgentSidebarState::default(),
-            pane_layout: if should_boot {
-                PaneLayoutState::from_saved(&SavedSession::load_default().pane_sizes)
+            sidebar: AgentSidebarState::load_for_profile(
+                &resolved_profile_id,
+                Some(&profile_settings),
+            ),
+            pane_layout: if should_boot && resolved_profile_id != GUEST_PROFILE_ID {
+                PaneLayoutState::from_saved(
+                    &SavedSession::load_for_profile(&resolved_profile_id).pane_sizes,
+                )
             } else {
                 PaneLayoutState::default()
             },
@@ -1599,8 +1804,18 @@ impl SolarBrowser {
         if self.is_secondary_window || !self.native_mode {
             return;
         }
-        let session = SavedSession::load_default();
+        let session = SavedSession::load_for_profile(&self.active_profile_id);
         self.pane_layout = PaneLayoutState::from_saved(&session.pane_sizes);
+        if !self.profile_settings.startup_restore_session
+            || self.active_profile_id == GUEST_PROFILE_ID
+        {
+            let home = self.profile_settings.home_url.trim().to_owned();
+            if !home.is_empty() && home != "solar://newtab" {
+                self.navigate_to(home, cx);
+                self.drain_pending_native_navs(window, cx);
+            }
+            return;
+        }
         if session.tabs.is_empty() {
             return;
         }
@@ -1670,12 +1885,14 @@ impl SolarBrowser {
     }
 
     fn persist_session(&self) {
-        if self.is_secondary_window {
+        if self.is_secondary_window || self.active_profile_id == GUEST_PROFILE_ID {
             return;
         }
         let snapshot = SavedSession::from_tab_infos(&self.tabs, &self.tab_groups, self.active_tab)
             .with_pane_sizes(self.pane_layout.to_saved());
-        let _ = self.session_save_tx.send(snapshot);
+        let _ = self
+            .session_save_tx
+            .send((self.active_profile_id.clone(), snapshot));
     }
 
     #[cfg(target_os = "windows")]
@@ -2040,6 +2257,27 @@ impl SolarBrowser {
                         .focus_handle(cx)
                         .is_focused(window)))
             || self.agent_input.read(cx).focus_handle(cx).is_focused(window)
+            || (self.profiles_open
+                && (self
+                    .profile_create_name_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                    || self
+                        .profile_create_subtitle_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || self
+                        .profile_edit_name_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)
+                    || self
+                        .profile_edit_subtitle_input
+                        .read(cx)
+                        .focus_handle(cx)
+                        .is_focused(window)))
     }
 
     fn apply_native_command(
@@ -2292,6 +2530,7 @@ impl SolarBrowser {
                 if cef_runtime::create_native_browser(
                     tab_id,
                     &url,
+                    &self.active_profile_id,
                     &host_ns_view,
                     vp_w,
                     vp_h,
@@ -2327,6 +2566,7 @@ impl SolarBrowser {
                 if cef_runtime::create_osr_browser(
                     tab_id,
                     &url,
+                    &self.active_profile_id,
                     parent_hwnd,
                     vp_w,
                     vp_h,
@@ -2880,6 +3120,10 @@ impl SolarBrowser {
             &self.password_user_input,
             &self.password_secret_input,
             &self.group_name_input,
+            &self.profile_create_name_input,
+            &self.profile_create_subtitle_input,
+            &self.profile_edit_name_input,
+            &self.profile_edit_subtitle_input,
         ] {
             input.update(cx, |i, cx| {
                 i.set_colors(
@@ -2913,6 +3157,12 @@ impl SolarBrowser {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
+        self.profile_settings.theme_pref = match next {
+            ThemeMode::Dark => ProfileThemePref::Dark,
+            ThemeMode::Light => ProfileThemePref::Light,
+        };
+        self.profile_settings
+            .save_for_profile(&self.active_profile_id);
         self.apply_theme_mode(next, cx);
     }
 
@@ -3053,6 +3303,7 @@ impl SolarBrowser {
         let bounds = Bounds::centered(None, size(px(1280.0), px(840.0)), cx);
 
         let current_mode = self.theme_mode;
+        let profile_id = self.active_profile_id.clone();
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -3073,6 +3324,7 @@ impl SolarBrowser {
                     let mut browser = SolarBrowser::new_detached(
                         rt,
                         detached_engine,
+                        profile_id,
                         Some(current_mode),
                         window,
                         cx,
@@ -3800,7 +4052,8 @@ impl SolarBrowser {
             self.sidebar.swarm_open = false;
             self.sidebar.settings_open = false;
             self.sidebar.model_dropdown_open = false;
-            self.sidebar.refresh_auth_store();
+            self.sidebar
+                .refresh_auth_store_for_profile(&self.active_profile_id);
             self.discover_models_for_active_target(false, cx);
         }
         cx.notify();
@@ -4685,7 +4938,7 @@ impl SolarBrowser {
         cx: &mut Context<Self>,
     ) {
         if self.native_mode {
-            let _ = cef_runtime::clear_browsing_cookies();
+            let _ = cef_runtime::clear_browsing_cookies_for_profile(&self.active_profile_id);
         }
         self.history.clear_all();
         self.permission_decisions.clear();
@@ -4778,7 +5031,10 @@ impl SolarBrowser {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.bookmarks.toggle_bar();
+        let visible = self.bookmarks.toggle_bar();
+        self.profile_settings.bookmarks_bar_visible = visible;
+        self.profile_settings
+            .save_for_profile(&self.active_profile_id);
         cx.notify();
     }
 
@@ -4790,6 +5046,7 @@ impl SolarBrowser {
     ) {
         self.downloads.toggle_panel();
         if self.downloads.panel_open {
+            self.profiles_open = false;
             self.close_passwords_panel(cx);
         }
         cx.notify();
@@ -4802,6 +5059,248 @@ impl SolarBrowser {
         cx: &mut Context<Self>,
     ) {
         self.toggle_passwords_panel(cx);
+    }
+
+    fn action_toggle_profiles(
+        &mut self,
+        _: &ToggleProfiles,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_profiles_panel(cx);
+    }
+
+    fn active_user_profile(&self) -> crate::controllers::UserProfile {
+        if self.active_profile_id == GUEST_PROFILE_ID {
+            crate::controllers::UserProfile::guest_profile()
+        } else {
+            self.profile_registry
+                .profiles()
+                .iter()
+                .find(|p| p.id == self.active_profile_id)
+                .cloned()
+                .unwrap_or_else(crate::controllers::UserProfile::default_profile)
+        }
+    }
+
+    fn toggle_profiles_panel(&mut self, cx: &mut Context<Self>) {
+        self.profiles_open = !self.profiles_open;
+        if self.profiles_open {
+            self.profile_registry = ProfileRegistry::load_default();
+            self.sidebar
+                .refresh_auth_store_for_profile(&self.active_profile_id);
+            self.passwords_open = false;
+            self.downloads.panel_open = false;
+            self.find_bar.open = false;
+            self.inline_autofill = None;
+            self.profile_confirm_delete_id = None;
+        } else {
+            self.profile_edit_open = false;
+            self.profile_create_open = false;
+            self.profile_confirm_delete_id = None;
+        }
+        cx.notify();
+    }
+
+    fn sync_profile_settings(&mut self) {
+        if self.active_profile_id == GUEST_PROFILE_ID {
+            return;
+        }
+        self.profile_settings.bookmarks_bar_visible = self.bookmarks.bar_visible;
+        self.profile_settings.sidebar_open = self.sidebar.open;
+        self.profile_settings.touch_id_auto_prompt = self.touch_id_auto_prompt;
+        let active_cfg = &self.sidebar.active().config;
+        self.profile_settings.default_speed_profile = active_cfg.speed_profile;
+        self.profile_settings.include_active_tab_context = active_cfg.include_active_tab_context;
+        self.profile_settings.use_feedback_optimization = active_cfg.use_feedback_optimization;
+        self.profile_settings.default_provider = Some(active_cfg.provider);
+        self.profile_settings.default_model = Some(active_cfg.model.clone());
+        self.profile_settings.default_harness_slug = encode_harness_slug(&active_cfg.harness);
+        self.profile_settings
+            .save_for_profile(&self.active_profile_id);
+    }
+
+    fn switch_to_profile(
+        &mut self,
+        target_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next_id = solar_agent::sanitize_profile_id(&target_id);
+        if next_id == self.active_profile_id {
+            self.profiles_open = false;
+            cx.notify();
+            return;
+        }
+        let outgoing_id = self.active_profile_id.clone();
+        if outgoing_id != GUEST_PROFILE_ID {
+            self.sync_profile_settings();
+            self.persist_session();
+        }
+        self.stop_agent_run(cx);
+
+        if self.native_mode {
+            let old_tabs: Vec<TabId> = self.native_tabs.keys().copied().collect();
+            for tid in old_tabs {
+                cef_runtime::tab_close(tid);
+            }
+            self.native_tabs.clear();
+        }
+        for (_, img) in self.tab_frames.drain() {
+            cx.drop_image(img, None);
+        }
+        self.current_frame = None;
+        self.tab_nav_caps.clear();
+        self.pending_native_navs.clear();
+        self.autofill_banner = None;
+        self.inline_autofill = None;
+        self.save_login_banner = None;
+        self.active_login_draft = None;
+        self.active_saved_accounts.clear();
+        self.unlocked_autofill_cache = None;
+        self.cached_otp = None;
+        self.permission_decisions.clear();
+        self.dismissed_autofill_hosts.clear();
+        self.tab_context_menu = None;
+        self.tab_drop_hint = None;
+
+        if outgoing_id == GUEST_PROFILE_ID {
+            cef_runtime::drop_profile_request_context(GUEST_PROFILE_ID);
+            ProfileRegistry::cleanup_guest_dir();
+        }
+
+        self.profile_registry = ProfileRegistry::load_default();
+        if next_id != GUEST_PROFILE_ID && !self.profile_registry.set_active(&next_id) {
+            return;
+        }
+        solar_agent::set_active_profile_id(&next_id);
+        self.active_profile_id = next_id.clone();
+        self.profile_settings = ProfileSettings::load_for_profile(&next_id);
+        self.bookmarks = BookmarkController::load_for_profile(&next_id);
+        self.bookmarks.bar_visible = self.profile_settings.bookmarks_bar_visible;
+        self.history = HistoryController::load_for_profile(&next_id);
+        self.touch_id_auto_prompt = self.profile_settings.touch_id_auto_prompt;
+        self.sidebar =
+            AgentSidebarState::load_for_profile(&next_id, Some(&self.profile_settings));
+        self.sidebar_running_flag.store(false, Ordering::Relaxed);
+        self.profiles_open = false;
+        self.profile_edit_open = false;
+        self.profile_create_open = false;
+        self.profile_confirm_delete_id = None;
+        self.profile_edit_color = self.active_user_profile().color;
+
+        let next_mode = match self.profile_settings.theme_pref {
+            ProfileThemePref::System => {
+                self.theme_pinned = false;
+                ThemeMode::from_appearance(window.appearance())
+            }
+            ProfileThemePref::Dark => {
+                self.theme_pinned = true;
+                ThemeMode::Dark
+            }
+            ProfileThemePref::Light => {
+                self.theme_pinned = true;
+                ThemeMode::Light
+            }
+        };
+        self.apply_theme_mode(next_mode, cx);
+
+        let session = SavedSession::load_for_profile(&next_id);
+        self.pane_layout = PaneLayoutState::from_saved(&session.pane_sizes);
+
+        let fresh_tab = TabInfo {
+            id: TabId::new(),
+            title: "Start Page".into(),
+            url: "solar://newtab".into(),
+            is_loading: false,
+            lifecycle: TabLifecycle::Active,
+            target_id: None,
+            session_id: None,
+            last_active_at: Utc::now(),
+            pinned: false,
+            muted: false,
+            color: None,
+            group_id: None,
+        };
+        let fid = fresh_tab.id;
+        self.tabs = vec![fresh_tab];
+        self.tab_groups.clear();
+        self.active_tab = Some(fid);
+        self.omnibox.update(cx, |i, cx| i.clear(cx));
+
+        if self.profile_settings.startup_restore_session
+            && next_id != GUEST_PROFILE_ID
+            && session.tabs.iter().any(|t| t.url != "solar://newtab")
+        {
+            self.restore_saved_session(window, cx);
+        } else {
+            let home = self.profile_settings.home_url.trim().to_owned();
+            if !home.is_empty() && home != "solar://newtab" {
+                self.navigate_to(home, cx);
+            }
+            self.sync_native_tabs_to_engine();
+            if self.native_mode {
+                self.drain_pending_native_navs(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_profile_in_new_window(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        let target_id = solar_agent::sanitize_profile_id(&profile_id);
+        let rt = Arc::clone(&self.runtime);
+        let detached_engine = if self.native_mode {
+            let status = self.engine_status.clone();
+            let debug_port = status.debug_port.unwrap_or(0);
+            let version = status.browser_version;
+            let profile = std::path::PathBuf::from(status.profile_dir);
+            rt.block_on(BrowserEngine::new_detached_native(
+                debug_port, version, profile,
+            ))
+        } else {
+            self.engine.clone()
+        };
+        let bounds = Bounds::centered(None, size(px(1360.0), px(880.0)), cx);
+        let target_settings = ProfileSettings::load_for_profile(&target_id);
+        let forced = match target_settings.theme_pref {
+            ProfileThemePref::System => None,
+            ProfileThemePref::Dark => Some(ThemeMode::Dark),
+            ProfileThemePref::Light => Some(ThemeMode::Light),
+        };
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_background: WindowBackgroundAppearance::Blurred,
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Solar".into()),
+                    appears_transparent: cfg!(target_os = "macos"),
+                    traffic_light_position: if cfg!(target_os = "macos") {
+                        Some(point(px(16.0), px(15.0)))
+                    } else {
+                        None
+                    },
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut browser = SolarBrowser::new_for_profile(
+                        rt,
+                        detached_engine,
+                        target_id,
+                        forced,
+                        window,
+                        cx,
+                    );
+                    browser.restore_saved_session(window, cx);
+                    browser.focus_handle(cx).focus(window, cx);
+                    browser
+                })
+            },
+        )
+        .detach_and_log_err(cx);
+        self.profiles_open = false;
+        cx.notify();
     }
 
     fn action_touch_id_autofill(
@@ -4819,6 +5318,7 @@ impl SolarBrowser {
         } else {
             self.inline_autofill = None;
             self.passwords_open = true;
+            self.profiles_open = false;
             self.downloads.panel_open = false;
             self.find_bar.open = false;
             self.passwords_touch_id = check_touch_id_availability();
@@ -5474,6 +5974,7 @@ impl SolarBrowser {
         cx: &mut Context<Self>,
     ) {
         self.sidebar.open = !self.sidebar.open;
+        self.sync_profile_settings();
         cx.notify();
     }
 
@@ -5977,7 +6478,10 @@ impl SolarBrowser {
                                 },
                                 theme,
                                 cx.listener(|this, _, _, cx| {
-                                    this.bookmarks.toggle_bar();
+                                    let visible = this.bookmarks.toggle_bar();
+                                    this.profile_settings.bookmarks_bar_visible = visible;
+                                    this.profile_settings
+                                        .save_for_profile(&this.active_profile_id);
                                     cx.notify();
                                 }),
                             ))
@@ -6006,6 +6510,7 @@ impl SolarBrowser {
                                 cx.listener(|this, _, _, cx| {
                                     this.downloads.toggle_panel();
                                     if this.downloads.panel_open {
+                                        this.profiles_open = false;
                                         this.close_passwords_panel(cx);
                                     } else {
                                         cx.notify();
@@ -6023,6 +6528,57 @@ impl SolarBrowser {
                                 cx.listener(|this, _, _, cx| this.toggle_theme(cx)),
                             )),
                     )
+                    .child({
+                        let prof = self.active_user_profile();
+                        let dark = self.theme_mode == ThemeMode::Dark;
+                        let short_name: String = prof.name.chars().take(12).collect();
+                        div()
+                            .id("profile-switcher-btn")
+                            .flex()
+                            .flex_row()
+                            .flex_shrink_0()
+                            .items_center()
+                            .h(px(28.0))
+                            .pl(px(4.0))
+                            .pr(px(9.0))
+                            .gap(px(6.0))
+                            .rounded(theme.radius_pill())
+                            .cursor_pointer()
+                            .bg(if self.profiles_open {
+                                rgba(prof.color.soft_bg_rgba(dark)).into()
+                            } else {
+                                theme.input_bg
+                            })
+                            .border_1()
+                            .border_color(if self.profiles_open {
+                                rgb(prof.color.swatch_rgb(dark)).into()
+                            } else {
+                                theme.border_subtle
+                            })
+                            .hover(|s| s.bg(theme.hover_bg).border_color(theme.border_strong))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_profiles_panel(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(20.0))
+                                    .rounded_full()
+                                    .bg(rgb(prof.color.swatch_rgb(dark)))
+                                    .text_size(px(9.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(prof.color.ink_rgb(dark)))
+                                    .child(prof.monogram()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_primary)
+                                    .child(short_name),
+                            )
+                    })
                     .child(agent_toggle_btn(
                         theme,
                         self.sidebar.open,
@@ -6827,10 +7383,14 @@ impl SolarBrowser {
             PaneResizeKind::FindBarWidth => self.pane_layout.effective_find_bar_width(vp_w),
             PaneResizeKind::PermissionWidth => self.pane_layout.effective_permission_width(vp_w),
             PaneResizeKind::LoginBannerWidth => self.pane_layout.effective_login_banner_width(vp_w),
+            PaneResizeKind::ProfilesWidth | PaneResizeKind::ProfilesCorner => {
+                self.pane_layout.effective_profiles_width(vp_w)
+            }
             PaneResizeKind::AgentComposerHeight
             | PaneResizeKind::ModelDropdownHeight
             | PaneResizeKind::PasswordsHeight
-            | PaneResizeKind::DownloadsHeight => 0.0,
+            | PaneResizeKind::DownloadsHeight
+            | PaneResizeKind::ProfilesHeight => 0.0,
         };
         let start_height = match kind {
             PaneResizeKind::AgentComposerHeight => {
@@ -6853,12 +7413,21 @@ impl SolarBrowser {
                     (mouse_y - vp_top - 14.0).clamp(180.0, max_h)
                 }
             }
+            PaneResizeKind::ProfilesHeight | PaneResizeKind::ProfilesCorner => {
+                let max_h = (vp_h - 28.0).clamp(280.0, 880.0);
+                if self.pane_layout.profiles_height_pinned {
+                    self.pane_layout.profiles_height.clamp(280.0, max_h)
+                } else {
+                    (mouse_y - vp_top - 14.0).clamp(280.0, max_h)
+                }
+            }
             PaneResizeKind::AgentSidebarWidth
             | PaneResizeKind::PasswordsWidth
             | PaneResizeKind::DownloadsWidth
             | PaneResizeKind::FindBarWidth
             | PaneResizeKind::PermissionWidth
-            | PaneResizeKind::LoginBannerWidth => 0.0,
+            | PaneResizeKind::LoginBannerWidth
+            | PaneResizeKind::ProfilesWidth => 0.0,
         };
         self.pane_resize_anchor = Some(PaneResizeAnchor {
             kind,
@@ -8363,6 +8932,1399 @@ impl SolarBrowser {
         None
     }
 
+    fn render_profiles_popover(
+        &self,
+        theme: SolarTheme,
+        vp_w: f32,
+        vp_h: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dark = self.theme_mode == ThemeMode::Dark;
+        let active_prof = self.active_user_profile();
+        let is_guest = active_prof.is_ephemeral;
+        let eff_w = self.pane_layout.effective_profiles_width(vp_w);
+        let eff_h = self.pane_layout.effective_profiles_height(vp_h);
+        let connected_names = self.sidebar.connected_provider_names();
+        let endpoint_count = self.sidebar.custom_endpoints.endpoints().len();
+        let other_profiles: Vec<_> = self
+            .profile_registry
+            .profiles()
+            .iter()
+            .filter(|p| p.id != active_prof.id)
+            .cloned()
+            .collect();
+        let theme_pref = self.profile_settings.theme_pref;
+        let restore_sess = self.profile_settings.startup_restore_session;
+        let bm_bar = self.bookmarks.bar_visible;
+        let auto_autofill = self.touch_id_auto_prompt;
+        let active_speed = self.sidebar.active().config.speed_profile;
+        let tab_ctx = self.sidebar.active().config.include_active_tab_context;
+        let use_rlhf = self.sidebar.active().config.use_feedback_optimization;
+        let edit_open = self.profile_edit_open && !is_guest;
+        let create_open = self.profile_create_open;
+        let create_color = self.profile_create_color;
+        let edit_color = self.profile_edit_color;
+        let copy_providers = self.profile_create_copy_providers;
+        let confirm_del_id = self.profile_confirm_delete_id.clone();
+
+        let outer = div()
+            .id("profiles-popover")
+            .occlude()
+            .absolute()
+            .top(px(14.0))
+            .right(px(16.0))
+            .flex()
+            .flex_col()
+            .w(px(eff_w))
+            .overflow_hidden()
+            .rounded(theme.radius_xl())
+            .bg(theme.overlay_glass)
+            .border_1()
+            .border_color(theme.border_strong)
+            .shadow(theme.glass_popover_shadow());
+        let outer = if self.pane_layout.profiles_height_pinned {
+            outer.h(px(eff_h))
+        } else {
+            outer.max_h(px(eff_h))
+        };
+
+        outer
+            // Header (pinned)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(theme.border_subtle)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(20.0))
+                                    .rounded_full()
+                                    .bg(rgb(active_prof.color.swatch_rgb(dark)))
+                                    .text_size(px(9.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(active_prof.color.ink_rgb(dark)))
+                                    .child(active_prof.monogram()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Profiles & Settings"),
+                            ),
+                    )
+                    .child(icon_btn(
+                        "close-profiles-btn",
+                        ICON_CLOSE,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.profiles_open = false;
+                            this.profile_edit_open = false;
+                            this.profile_create_open = false;
+                            this.profile_confirm_delete_id = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            // Body (scrollable)
+            .child(
+                div()
+                    .id("profiles-popover-body")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(12.0))
+                    .gap(px(10.0))
+                    // 1. Active Profile Card + Inline Customize
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .p(px(11.0))
+                            .rounded(theme.radius_md())
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .size(px(36.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(active_prof.color.swatch_rgb(dark)))
+                                                    .text_size(px(13.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(active_prof.color.ink_rgb(dark)))
+                                                    .child(active_prof.monogram()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(1.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                    .text_color(theme.text_primary)
+                                                                    .child(active_prof.name.clone()),
+                                                            )
+                                                            .when(is_guest, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .px(px(6.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(theme.radius_pill())
+                                                                        .bg(theme.accent_soft)
+                                                                        .text_size(px(9.0))
+                                                                        .text_color(theme.accent_text)
+                                                                        .child("Guest"),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(10.5))
+                                                            .text_color(theme.text_muted)
+                                                            .child(if active_prof.subtitle.is_empty() {
+                                                                format!("ID: {}", active_prof.id)
+                                                            } else {
+                                                                active_prof.subtitle.clone()
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(if is_guest {
+                                        div()
+                                            .id("exit-guest-profile-btn")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(theme.surface_bg)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_primary)
+                                            .hover(|s| s.bg(theme.hover_bg))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.switch_to_profile(
+                                                    DEFAULT_PROFILE_ID.into(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Exit Guest")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .id("customize-profile-btn")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(if edit_open {
+                                                theme.accent_soft
+                                            } else {
+                                                theme.surface_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if edit_open {
+                                                theme.accent
+                                            } else {
+                                                theme.border
+                                            })
+                                            .text_size(px(10.5))
+                                            .text_color(if edit_open {
+                                                theme.accent_text
+                                            } else {
+                                                theme.text_secondary
+                                            })
+                                            .hover(|s| s.bg(theme.hover_bg))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.profile_edit_open = !this.profile_edit_open;
+                                                if this.profile_edit_open {
+                                                    let cur = this.active_user_profile();
+                                                    this.profile_edit_color = cur.color;
+                                                    this.profile_edit_name_input
+                                                        .update(cx, |i, cx| {
+                                                            i.set_text(cur.name, cx);
+                                                        });
+                                                    this.profile_edit_subtitle_input
+                                                        .update(cx, |i, cx| {
+                                                            i.set_text(cur.subtitle, cx);
+                                                        });
+                                                    let fh = this
+                                                        .profile_edit_name_input
+                                                        .read(cx)
+                                                        .focus_handle(cx);
+                                                    window.focus(&fh, cx);
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(if edit_open { "Done" } else { "Customize" })
+                                            .into_any_element()
+                                    }),
+                            )
+                            .when(edit_open, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .pt(px(6.0))
+                                        .border_t_1()
+                                        .border_color(theme.border_subtle)
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(theme.radius_sm())
+                                                .bg(theme.input_bg)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .child(self.profile_edit_name_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(theme.radius_sm())
+                                                .bg(theme.input_bg)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .child(self.profile_edit_subtitle_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .children(ProfileColor::all().iter().enumerate().map(
+                                                    |(idx, &col)| {
+                                                        let selected = col == edit_color;
+                                                        div()
+                                                            .id(("prof-edit-color", idx))
+                                                            .size(px(18.0))
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(rgb(col.swatch_rgb(dark)))
+                                                            .border_2()
+                                                            .border_color(if selected {
+                                                                theme.text_primary
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.profile_edit_color = col;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_end()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("save-profile-edit-btn")
+                                                        .px(px(11.0))
+                                                        .py(px(4.5))
+                                                        .rounded(theme.radius_pill())
+                                                        .cursor_pointer()
+                                                        .bg(theme.accent)
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.accent_ink)
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                let new_name = this
+                                                                    .profile_edit_name_input
+                                                                    .read(cx)
+                                                                    .text();
+                                                                let new_sub = this
+                                                                    .profile_edit_subtitle_input
+                                                                    .read(cx)
+                                                                    .text();
+                                                                this.profile_registry
+                                                                    .update_profile(
+                                                                        &this.active_profile_id,
+                                                                        &new_name,
+                                                                        &new_sub,
+                                                                        this.profile_edit_color,
+                                                                    );
+                                                                this.profile_edit_open = false;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("Save"),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    )
+                    // 2. AI Provider Connections Summary
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .p(px(10.0))
+                            .rounded(theme.radius_md())
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(icon_element(ICON_KEY, theme.accent, 12.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(theme.text_muted)
+                                                    .child("AI PROVIDER CONNECTIONS"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("prof-manage-providers-btn")
+                                            .px(px(8.0))
+                                            .py(px(2.5))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(theme.accent_soft)
+                                            .border_1()
+                                            .border_color(theme.accent)
+                                            .text_size(px(9.5))
+                                            .text_color(theme.accent_text)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.profiles_open = false;
+                                                this.sidebar.open = true;
+                                                this.sidebar.providers_open = true;
+                                                this.sidebar.launcher_open = false;
+                                                this.sidebar.swarm_open = false;
+                                                this.sidebar.settings_open = false;
+                                                this.sidebar
+                                                    .refresh_auth_store_for_profile(
+                                                        &this.active_profile_id,
+                                                    );
+                                                this.discover_models_for_active_target(false, cx);
+                                                cx.notify();
+                                            }))
+                                            .child("Manage Providers"),
+                                    ),
+                            )
+                            .child(if connected_names.is_empty() && endpoint_count == 0 {
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("No providers connected in this profile yet.")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .children(connected_names.into_iter().map(|label| {
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(theme.radius_pill())
+                                            .bg(theme.success_soft)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.success)
+                                            .child(
+                                                div().size(px(4.5)).rounded_full().bg(theme.success),
+                                            )
+                                            .child(label)
+                                    }))
+                                    .when(endpoint_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(theme.radius_pill())
+                                                .bg(theme.input_bg)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_secondary)
+                                                .child(format!(
+                                                    "+{endpoint_count} custom endpoint{}",
+                                                    if endpoint_count == 1 { "" } else { "s" }
+                                                )),
+                                        )
+                                    })
+                                    .into_any_element()
+                            }),
+                    )
+                    // 3. Profile Settings (persisted per profile)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .p(px(10.0))
+                            .rounded(theme.radius_md())
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("PROFILE SETTINGS"),
+                            )
+                            // Theme preference
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("Appearance"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(4.0))
+                                            .children(ProfileThemePref::all().iter().enumerate().map(
+                                                |(idx, &pref)| {
+                                                    let selected = pref == theme_pref;
+                                                    div()
+                                                        .id(("prof-theme-pref", idx))
+                                                        .px(px(8.0))
+                                                        .py(px(2.5))
+                                                        .rounded(theme.radius_pill())
+                                                        .cursor_pointer()
+                                                        .bg(if selected {
+                                                            theme.accent_soft
+                                                        } else {
+                                                            theme.surface_bg
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if selected {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.border_subtle
+                                                        })
+                                                        .text_size(px(10.0))
+                                                        .text_color(if selected {
+                                                            theme.accent_text
+                                                        } else {
+                                                            theme.text_secondary
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.profile_settings.theme_pref =
+                                                                    pref;
+                                                                this.profile_settings
+                                                                    .save_for_profile(
+                                                                        &this.active_profile_id,
+                                                                    );
+                                                                let next_mode = match pref {
+                                                                    ProfileThemePref::System => {
+                                                                        this.theme_pinned = false;
+                                                                        ThemeMode::from_appearance(
+                                                                            window.appearance(),
+                                                                        )
+                                                                    }
+                                                                    ProfileThemePref::Dark => {
+                                                                        this.theme_pinned = true;
+                                                                        ThemeMode::Dark
+                                                                    }
+                                                                    ProfileThemePref::Light => {
+                                                                        this.theme_pinned = true;
+                                                                        ThemeMode::Light
+                                                                    }
+                                                                };
+                                                                this.apply_theme_mode(
+                                                                    next_mode, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(pref.label())
+                                                },
+                                            )),
+                                    ),
+                            )
+                            // Browser toggles
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id("prof-toggle-restore")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(if restore_sess {
+                                                theme.success_soft
+                                            } else {
+                                                theme.surface_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if restore_sess {
+                                                theme.success
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(if restore_sess {
+                                                theme.success
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.profile_settings.startup_restore_session =
+                                                    !this.profile_settings.startup_restore_session;
+                                                this.sync_profile_settings();
+                                                cx.notify();
+                                            }))
+                                            .child(if restore_sess {
+                                                "Restore Session: On"
+                                            } else {
+                                                "Restore Session: Off"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("prof-toggle-bookmarks")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(if bm_bar {
+                                                theme.success_soft
+                                            } else {
+                                                theme.surface_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if bm_bar {
+                                                theme.success
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(if bm_bar {
+                                                theme.success
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.bookmarks.toggle_bar();
+                                                this.sync_profile_settings();
+                                                cx.notify();
+                                            }))
+                                            .child(if bm_bar {
+                                                "Bookmarks Bar: On"
+                                            } else {
+                                                "Bookmarks Bar: Off"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("prof-toggle-autofill")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(if auto_autofill {
+                                                theme.success_soft
+                                            } else {
+                                                theme.surface_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if auto_autofill {
+                                                theme.success
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(if auto_autofill {
+                                                theme.success
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.touch_id_auto_prompt =
+                                                    !this.touch_id_auto_prompt;
+                                                this.sync_profile_settings();
+                                                cx.notify();
+                                            }))
+                                            .child(if auto_autofill {
+                                                "Auto-Autofill: On"
+                                            } else {
+                                                "Auto-Autofill: Off"
+                                            }),
+                                    ),
+                            )
+                            // Agent defaults
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("Agent Speed"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .gap(px(4.0))
+                                            .children(AgentSpeedProfile::all().iter().enumerate().map(
+                                                |(idx, &sp)| {
+                                                    let selected = sp == active_speed;
+                                                    div()
+                                                        .id(("prof-speed-pref", idx))
+                                                        .px(px(8.0))
+                                                        .py(px(2.5))
+                                                        .rounded(theme.radius_pill())
+                                                        .cursor_pointer()
+                                                        .bg(if selected {
+                                                            theme.accent_soft
+                                                        } else {
+                                                            theme.surface_bg
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if selected {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.border_subtle
+                                                        })
+                                                        .text_size(px(10.0))
+                                                        .text_color(if selected {
+                                                            theme.accent_text
+                                                        } else {
+                                                            theme.text_secondary
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.sidebar
+                                                                    .active_mut()
+                                                                    .config
+                                                                    .speed_profile = sp;
+                                                                this.sync_profile_settings();
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(sp.label())
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .id("prof-toggle-tab-ctx")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(if tab_ctx {
+                                                theme.success_soft
+                                            } else {
+                                                theme.surface_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if tab_ctx {
+                                                theme.success
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(if tab_ctx {
+                                                theme.success
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let flag = &mut this
+                                                    .sidebar
+                                                    .active_mut()
+                                                    .config
+                                                    .include_active_tab_context;
+                                                *flag = !*flag;
+                                                this.sync_profile_settings();
+                                                cx.notify();
+                                            }))
+                                            .child(if tab_ctx {
+                                                "Tab Context: On"
+                                            } else {
+                                                "Tab Context: Off"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("prof-toggle-rlhf")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(if use_rlhf {
+                                                theme.success_soft
+                                            } else {
+                                                theme.surface_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if use_rlhf {
+                                                theme.success
+                                            } else {
+                                                theme.border_subtle
+                                            })
+                                            .text_size(px(10.0))
+                                            .text_color(if use_rlhf {
+                                                theme.success
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let flag = &mut this
+                                                    .sidebar
+                                                    .active_mut()
+                                                    .config
+                                                    .use_feedback_optimization;
+                                                *flag = !*flag;
+                                                this.sync_profile_settings();
+                                                cx.notify();
+                                            }))
+                                            .child(if use_rlhf {
+                                                "Adaptive RLHF: On"
+                                            } else {
+                                                "Adaptive RLHF: Off"
+                                            }),
+                                    ),
+                            )
+                            // Actions row
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap(px(6.0))
+                                    .pt(px(2.0))
+                                    .child(
+                                        div()
+                                            .id("prof-open-agent-settings-btn")
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(theme.surface_bg)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_secondary)
+                                            .hover(|s| s.bg(theme.hover_bg))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.profiles_open = false;
+                                                this.sidebar.open = true;
+                                                this.sidebar.settings_open = true;
+                                                this.sidebar.launcher_open = false;
+                                                this.sidebar.providers_open = false;
+                                                this.sidebar.swarm_open = false;
+                                                this.discover_models_for_active_target(false, cx);
+                                                cx.notify();
+                                            }))
+                                            .child(icon_element(ICON_SLIDERS, theme.text_muted, 10.5))
+                                            .child("Agent Settings"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("prof-clear-data-btn")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(theme.radius_pill())
+                                            .cursor_pointer()
+                                            .bg(theme.danger_soft)
+                                            .border_1()
+                                            .border_color(theme.danger)
+                                            .text_size(px(10.0))
+                                            .text_color(theme.danger)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.action_clear_browsing_data(
+                                                    &ClearBrowsingData,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Clear Profile Data"),
+                                    ),
+                            ),
+                    )
+                    // 4. Other Profiles Switcher
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .p(px(10.0))
+                            .rounded(theme.radius_md())
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child("SWITCH PROFILE"),
+                            )
+                            .children(other_profiles.into_iter().enumerate().map(|(idx, prof)| {
+                                let pid_switch = prof.id.clone();
+                                let pid_win = prof.id.clone();
+                                let pid_del = prof.id.clone();
+                                let is_default = prof.id == DEFAULT_PROFILE_ID;
+                                let is_confirming_del = confirm_del_id.as_deref() == Some(&prof.id);
+                                let prov_count =
+                                    solar_agent::ProviderAuthStore::load_for_profile(&prof.id)
+                                        .connected_providers()
+                                        .len();
+                                div()
+                                    .id(("switch-profile-row", idx))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .p(px(7.0))
+                                    .rounded(theme.radius_md())
+                                    .bg(theme.surface_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .hover(|s| s.bg(theme.hover_bg))
+                                    .child(
+                                        div()
+                                            .id(("switch-profile-click", idx))
+                                            .flex()
+                                            .flex_row()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.switch_to_profile(
+                                                    pid_switch.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .size(px(26.0))
+                                                    .rounded_full()
+                                                    .bg(rgb(prof.color.swatch_rgb(dark)))
+                                                    .text_size(px(10.0))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(prof.color.ink_rgb(dark)))
+                                                    .child(prof.monogram()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(11.5))
+                                                            .text_color(theme.text_primary)
+                                                            .child(prof.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .truncate()
+                                                            .text_size(px(9.5))
+                                                            .text_color(theme.text_muted)
+                                                            .child(if prof.subtitle.is_empty() {
+                                                                format!(
+                                                                    "{prov_count} provider{}",
+                                                                    if prov_count == 1 {
+                                                                        ""
+                                                                    } else {
+                                                                        "s"
+                                                                    }
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{} · {prov_count} AI",
+                                                                    prof.subtitle
+                                                                )
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(icon_btn(
+                                                ("open-prof-win-btn", idx),
+                                                ICON_DETACH,
+                                                theme,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.open_profile_in_new_window(
+                                                        pid_win.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                            .when(!is_default, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(("delete-prof-btn", idx))
+                                                        .px(px(6.0))
+                                                        .py(px(2.5))
+                                                        .rounded(theme.radius_pill())
+                                                        .cursor_pointer()
+                                                        .bg(if is_confirming_del {
+                                                            theme.danger
+                                                        } else {
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .text_size(px(9.5))
+                                                        .text_color(if is_confirming_del {
+                                                            theme.accent_ink
+                                                        } else {
+                                                            theme.text_muted
+                                                        })
+                                                        .hover(|s| {
+                                                            s.bg(theme.danger_soft)
+                                                                .text_color(theme.danger)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if this
+                                                                    .profile_confirm_delete_id
+                                                                    .as_deref()
+                                                                    == Some(&pid_del)
+                                                                {
+                                                                    cef_runtime::drop_profile_request_context(&pid_del);
+                                                                    this.profile_registry
+                                                                        .delete_profile(&pid_del);
+                                                                    this.profile_confirm_delete_id =
+                                                                        None;
+                                                                } else {
+                                                                    this.profile_confirm_delete_id =
+                                                                        Some(pid_del.clone());
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child(if is_confirming_del {
+                                                            "Confirm"
+                                                        } else {
+                                                            "Delete"
+                                                        }),
+                                                )
+                                            }),
+                                    )
+                            }))
+                            .when(!is_guest, |el| {
+                                el.child(
+                                    div()
+                                        .id("open-guest-profile-btn")
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .px(px(9.0))
+                                        .py(px(6.0))
+                                        .rounded(theme.radius_md())
+                                        .cursor_pointer()
+                                        .bg(theme.surface_bg)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .hover(|s| s.bg(theme.hover_bg))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.switch_to_profile(
+                                                GUEST_PROFILE_ID.into(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(px(22.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(ProfileColor::Slate.swatch_rgb(dark)))
+                                                        .text_size(px(9.5))
+                                                        .text_color(rgb(ProfileColor::Slate.ink_rgb(dark)))
+                                                        .child("G"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(theme.text_secondary)
+                                                        .child("Guest Profile (ephemeral)"),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    )
+                    // 5. + Add Profile Creator
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .p(px(10.0))
+                            .rounded(theme.radius_md())
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .child(
+                                div()
+                                    .id("toggle-add-profile-btn")
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.profile_create_open = !this.profile_create_open;
+                                        if this.profile_create_open {
+                                            this.profile_create_name_input
+                                                .update(cx, |i, cx| i.clear(cx));
+                                            this.profile_create_subtitle_input
+                                                .update(cx, |i, cx| i.clear(cx));
+                                            let fh = this
+                                                .profile_create_name_input
+                                                .read(cx)
+                                                .focus_handle(cx);
+                                            window.focus(&fh, cx);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(icon_element(ICON_PLUS, theme.accent, 12.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child("Add Profile"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .child(if create_open { "Hide" } else { "New" }),
+                                    ),
+                            )
+                            .when(create_open, |el| {
+                                el.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(7.0))
+                                        .pt(px(5.0))
+                                        .border_t_1()
+                                        .border_color(theme.border_subtle)
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(theme.radius_sm())
+                                                .bg(theme.input_bg)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .child(self.profile_create_name_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(theme.radius_sm())
+                                                .bg(theme.input_bg)
+                                                .border_1()
+                                                .border_color(theme.border_subtle)
+                                                .child(self.profile_create_subtitle_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .children(ProfileColor::all().iter().enumerate().map(
+                                                    |(idx, &col)| {
+                                                        let selected = col == create_color;
+                                                        div()
+                                                            .id(("prof-new-color", idx))
+                                                            .size(px(18.0))
+                                                            .rounded_full()
+                                                            .cursor_pointer()
+                                                            .bg(rgb(col.swatch_rgb(dark)))
+                                                            .border_2()
+                                                            .border_color(if selected {
+                                                                theme.text_primary
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.profile_create_color = col;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("prof-copy-providers-toggle")
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.profile_create_copy_providers =
+                                                        !this.profile_create_copy_providers;
+                                                    cx.notify();
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .size(px(14.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(if copy_providers {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.surface_bg
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if copy_providers {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.border
+                                                        })
+                                                        .when(copy_providers, |b| {
+                                                            b.child(icon_element(
+                                                                ICON_CHECK,
+                                                                theme.accent_ink,
+                                                                9.5,
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.text_secondary)
+                                                        .child("Copy AI provider connections"),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_row()
+                                                .justify_end()
+                                                .child(
+                                                    div()
+                                                        .id("create-and-switch-profile-btn")
+                                                        .px(px(12.0))
+                                                        .py(px(5.0))
+                                                        .rounded(theme.radius_pill())
+                                                        .cursor_pointer()
+                                                        .bg(theme.accent)
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.accent_ink)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                let name = this
+                                                                    .profile_create_name_input
+                                                                    .read(cx)
+                                                                    .text();
+                                                                let sub = this
+                                                                    .profile_create_subtitle_input
+                                                                    .read(cx)
+                                                                    .text();
+                                                                let copy_from = if this
+                                                                    .profile_create_copy_providers
+                                                                    && this.active_profile_id
+                                                                        != GUEST_PROFILE_ID
+                                                                {
+                                                                    Some(
+                                                                        this.active_profile_id
+                                                                            .clone(),
+                                                                    )
+                                                                } else {
+                                                                    None
+                                                                };
+                                                                let created = this
+                                                                    .profile_registry
+                                                                    .create_profile(
+                                                                        &name,
+                                                                        &sub,
+                                                                        this.profile_create_color,
+                                                                        copy_from.as_deref(),
+                                                                    );
+                                                                this.switch_to_profile(
+                                                                    created.id, window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Create & Switch"),
+                                                ),
+                                        ),
+                                )
+                            }),
+                    ),
+            )
+            // 2D Resize handles (left, bottom, bottom-left corner)
+            .child(
+                self.pane_resize_handle(
+                    "profiles-resize-left",
+                    PaneResizeKind::ProfilesWidth,
+                    cx,
+                )
+                .absolute()
+                .left(px(0.0))
+                .top(px(12.0))
+                .bottom(px(14.0))
+                .w(px(8.0)),
+            )
+            .child(
+                self.pane_resize_handle(
+                    "profiles-resize-bottom",
+                    PaneResizeKind::ProfilesHeight,
+                    cx,
+                )
+                .absolute()
+                .left(px(14.0))
+                .right(px(12.0))
+                .bottom(px(0.0))
+                .h(px(8.0)),
+            )
+            .child(
+                self.pane_resize_handle(
+                    "profiles-resize-corner",
+                    PaneResizeKind::ProfilesCorner,
+                    cx,
+                )
+                .absolute()
+                .left(px(0.0))
+                .bottom(px(0.0))
+                .size(px(14.0))
+                .flex()
+                .items_end()
+                .justify_start()
+                .p(px(3.0))
+                .child(div().size(px(5.0)).rounded_full().bg(theme.border_strong)),
+            )
+    }
+
     fn render_downloads_popover(
         &self,
         theme: SolarTheme,
@@ -9410,7 +11372,17 @@ impl SolarBrowser {
                 el.child(self.render_passwords_popover(theme, vp_w, vp_h, cx))
             })
             .when(
-                !self.passwords_open && !self.downloads.panel_open && !self.find_bar.open,
+                self.profiles_open
+                    && !self.passwords_open
+                    && !self.downloads.panel_open
+                    && !self.find_bar.open,
+                |el| el.child(self.render_profiles_popover(theme, vp_w, vp_h, cx)),
+            )
+            .when(
+                !self.profiles_open
+                    && !self.passwords_open
+                    && !self.downloads.panel_open
+                    && !self.find_bar.open,
                 |el| el.children(self.render_login_banners(theme, vp_w, cx)),
             )
             .children(self.render_permission_prompt(theme, vp_w, cx))
@@ -13078,7 +15050,7 @@ fn icon_element(paths: &[&str], tint: Hsla, size: f32) -> impl IntoElement {
 
 /// Quiet chrome button: circular glass hover affordance, icon instead of glyph.
 fn icon_btn(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     paths: &'static [&'static str],
     theme: SolarTheme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
@@ -13087,7 +15059,7 @@ fn icon_btn(
 }
 
 fn icon_btn_tinted(
-    id: &'static str,
+    id: impl Into<gpui::ElementId>,
     paths: &'static [&'static str],
     tint: Hsla,
     theme: SolarTheme,
@@ -13268,6 +15240,7 @@ fn reserve_solar_actions(nv: &NativeView) {
     nv.reserve_action::<ToggleDevTools>();
     nv.reserve_action::<ToggleDownloads>();
     nv.reserve_action::<TogglePasswords>();
+    nv.reserve_action::<ToggleProfiles>();
     nv.reserve_action::<TouchIdAutofill>();
     nv.reserve_action::<ToggleSidebar>();
     nv.reserve_action::<ToggleTheme>();
@@ -13343,6 +15316,7 @@ impl Render for SolarBrowser {
             .on_action(cx.listener(Self::action_toggle_bookmarks_bar))
             .on_action(cx.listener(Self::action_toggle_downloads))
             .on_action(cx.listener(Self::action_toggle_passwords))
+            .on_action(cx.listener(Self::action_toggle_profiles))
             .on_action(cx.listener(Self::action_touch_id_autofill))
             .on_action(cx.listener(Self::action_toggle_sidebar))
             .on_action(cx.listener(Self::action_toggle_devtools))
@@ -13480,6 +15454,17 @@ mod tests {
         assert!(layout.apply_drag(login_anchor, point(px(400.0), px(300.0)), 1400.0, 900.0, 960.0, 800.0));
         assert_eq!(layout.login_banner_width, 440.0);
 
+        let prof_anchor = PaneResizeAnchor {
+            kind: PaneResizeKind::ProfilesCorner,
+            start_mouse: origin,
+            start_width: 380.0,
+            start_height: 500.0,
+        };
+        assert!(layout.apply_drag(prof_anchor, point(px(420.0), px(420.0)), 1400.0, 900.0, 960.0, 800.0));
+        assert!(layout.profiles_height_pinned);
+        assert_eq!(layout.profiles_width, 460.0);
+        assert_eq!(layout.profiles_height, 620.0);
+
         // Round-trip SavedPaneSizes preserves customized values.
         let saved = layout.to_saved();
         let reloaded = PaneLayoutState::from_saved(&saved);
@@ -13492,6 +15477,9 @@ mod tests {
         assert_eq!(reloaded.find_bar_width, 400.0);
         assert_eq!(reloaded.permission_width, 420.0);
         assert_eq!(reloaded.login_banner_width, 440.0);
+        assert_eq!(reloaded.profiles_width, 460.0);
+        assert_eq!(reloaded.profiles_height, 620.0);
+        assert!(reloaded.profiles_height_pinned);
 
         // Double-click resets restore defaults and clear pinned flags.
         layout.reset(PaneResizeKind::AgentSidebarWidth);
@@ -13502,6 +15490,7 @@ mod tests {
         layout.reset(PaneResizeKind::FindBarWidth);
         layout.reset(PaneResizeKind::PermissionWidth);
         layout.reset(PaneResizeKind::LoginBannerWidth);
+        layout.reset(PaneResizeKind::ProfilesCorner);
         assert_eq!(layout.agent_sidebar_width, DEFAULT_AGENT_SIDEBAR_WIDTH);
         assert_eq!(layout.agent_composer_height, DEFAULT_AGENT_COMPOSER_HEIGHT);
         assert_eq!(layout.model_dropdown_height, DEFAULT_MODEL_DROPDOWN_HEIGHT);
@@ -13513,5 +15502,8 @@ mod tests {
         assert_eq!(layout.find_bar_width, DEFAULT_FIND_BAR_WIDTH);
         assert_eq!(layout.permission_width, DEFAULT_PERMISSION_WIDTH);
         assert_eq!(layout.login_banner_width, DEFAULT_LOGIN_BANNER_WIDTH);
+        assert_eq!(layout.profiles_width, DEFAULT_PROFILES_WIDTH);
+        assert_eq!(layout.profiles_height, DEFAULT_PROFILES_HEIGHT);
+        assert!(!layout.profiles_height_pinned);
     }
 }

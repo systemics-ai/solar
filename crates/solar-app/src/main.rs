@@ -26,9 +26,10 @@ use crate::browser::{
     ClearBrowsingData, CloseTab, DetachActiveTab, FindInPage, FindNext, FindPrevious, FocusOmnibox,
     HardReloadTab, NavigateBack, NavigateForward, NewTab, NextTab, PrevTab, PrintPage, QuitApp,
     ReloadTab, ReopenClosedTab, SolarBrowser, ToggleBookmarksBar, ToggleDevTools, ToggleDownloads,
-    TogglePasswords, ToggleSidebar, ToggleTheme, TouchIdAutofill, ZoomIn, ZoomOut, ZoomReset,
+    TogglePasswords, ToggleProfiles, ToggleSidebar, ToggleTheme, TouchIdAutofill, ZoomIn, ZoomOut,
+    ZoomReset,
 };
-use crate::controllers::ShortcutRegistry;
+use crate::controllers::{ProfileRegistry, ProfileSettings, ProfileThemePref, ShortcutRegistry};
 use crate::input::{Copy, Cut, Paste, SelectAll, register_input_keybindings};
 use crate::theme::ThemeMode;
 
@@ -55,7 +56,19 @@ fn main() {
         guard
     };
 
-    let (initial_url, forced_theme, initial_panel) = parse_cli_args();
+    let (initial_url, forced_theme, initial_panel, initial_profile) = parse_cli_args();
+    let registry = ProfileRegistry::load_default();
+    let active_profile_id = initial_profile
+        .as_deref()
+        .and_then(|sel| registry.resolve_selector(sel))
+        .unwrap_or_else(|| registry.active_id().to_owned());
+    solar_agent::set_active_profile_id(&active_profile_id);
+    let profile_settings = ProfileSettings::load_for_profile(&active_profile_id);
+    let effective_forced_theme = forced_theme.or(match profile_settings.theme_pref {
+        ProfileThemePref::System => None,
+        ProfileThemePref::Dark => Some(ThemeMode::Dark),
+        ProfileThemePref::Light => Some(ThemeMode::Light),
+    });
 
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
@@ -99,6 +112,7 @@ fn main() {
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             let is_native = false;
             async move {
+                ProfileRegistry::cleanup_guest_dir();
                 if is_native {
                     #[cfg(any(target_os = "macos", target_os = "windows"))]
                     cef_runtime::shutdown_cef();
@@ -171,6 +185,9 @@ fn main() {
                     },
                     TouchIdAutofill,
                 ),
+                MenuItem::separator(),
+                MenuItem::action("User Profiles…", ToggleProfiles),
+                MenuItem::separator(),
                 MenuItem::action("Next Tab", NextTab),
                 MenuItem::action("Previous Tab", PrevTab),
             ]),
@@ -181,6 +198,7 @@ fn main() {
         let eng = engine.clone();
         let start_url = initial_url.clone();
         let start_panel = initial_panel.clone();
+        let launch_profile_id = active_profile_id.clone();
 
         cx.open_window(
             WindowOptions {
@@ -199,7 +217,14 @@ fn main() {
             },
             move |window, cx| {
                 cx.new(|cx| {
-                    let mut browser = SolarBrowser::new(rt, eng, forced_theme, window, cx);
+                    let mut browser = SolarBrowser::new_for_profile(
+                        rt,
+                        eng,
+                        launch_profile_id,
+                        effective_forced_theme,
+                        window,
+                        cx,
+                    );
                     if let Some(url) = start_url {
                         browser.open_initial_url(url, window, cx);
                     } else {
@@ -219,10 +244,11 @@ fn main() {
     });
 }
 
-fn parse_cli_args() -> (Option<String>, Option<ThemeMode>, Option<String>) {
+fn parse_cli_args() -> (Option<String>, Option<ThemeMode>, Option<String>, Option<String>) {
     let mut url = None;
     let mut theme = None;
     let mut panel = None;
+    let mut profile = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if arg == "--url" {
@@ -239,11 +265,15 @@ fn parse_cli_args() -> (Option<String>, Option<ThemeMode>, Option<String>) {
             panel = args.next();
         } else if let Some(rest) = arg.strip_prefix("--panel=") {
             panel = Some(rest.to_owned());
+        } else if arg == "--profile" {
+            profile = args.next();
+        } else if let Some(rest) = arg.strip_prefix("--profile=") {
+            profile = Some(rest.to_owned());
         } else if !arg.starts_with('-') && url.is_none() {
             url = Some(arg);
         }
     }
-    (url, theme, panel)
+    (url, theme, panel, profile)
 }
 
 fn parse_theme_mode(raw: &str) -> Option<ThemeMode> {

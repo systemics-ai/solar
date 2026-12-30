@@ -5,8 +5,8 @@ use crate::browser::{
     FindPrevious, FocusOmnibox, HardReloadTab, NavigateBack, NavigateForward, NewTab, NextTab,
     PrevTab, PrintPage, QuitApp, ReloadTab, ReopenClosedTab, SwitchTab1, SwitchTab2, SwitchTab3,
     SwitchTab4, SwitchTab5, SwitchTab6, SwitchTab7, SwitchTab8, SwitchTab9, ToggleBookmarksBar,
-    ToggleDevTools, ToggleDownloads, TogglePasswords, ToggleSidebar, ToggleTheme, TouchIdAutofill,
-    ZoomIn, ZoomOut, ZoomReset,
+    ToggleDevTools, ToggleDownloads, TogglePasswords, ToggleProfiles, ToggleSidebar, ToggleTheme,
+    TouchIdAutofill, ZoomIn, ZoomOut, ZoomReset,
 };
 
 #[allow(dead_code)]
@@ -47,6 +47,7 @@ impl ShortcutRegistry {
         ShortcutSpec { keystroke: "cmd-shift-b", label: "Toggle Bookmarks Bar", category: "Chrome" },
         ShortcutSpec { keystroke: "cmd-shift-j", label: "Toggle Downloads", category: "Chrome" },
         ShortcutSpec { keystroke: "cmd-shift-p", label: "Passwords & Touch ID", category: "Chrome" },
+        ShortcutSpec { keystroke: "cmd-shift-m", label: "User Profiles", category: "Profiles" },
         ShortcutSpec { keystroke: "cmd-\\", label: "Autofill with Touch ID", category: "Chrome" },
         ShortcutSpec { keystroke: "cmd-shift-a", label: "Toggle Agent Sidebar", category: "Agent" },
         ShortcutSpec { keystroke: "cmd-alt-i", label: "Toggle DevTools", category: "Developer" },
@@ -80,6 +81,7 @@ impl ShortcutRegistry {
         ShortcutSpec { keystroke: "ctrl-shift-b", label: "Toggle Bookmarks Bar", category: "Chrome" },
         ShortcutSpec { keystroke: "ctrl-j", label: "Toggle Downloads", category: "Chrome" },
         ShortcutSpec { keystroke: "ctrl-shift-p", label: "Passwords & Autofill", category: "Chrome" },
+        ShortcutSpec { keystroke: "ctrl-shift-m", label: "User Profiles", category: "Profiles" },
         ShortcutSpec { keystroke: "ctrl-\\", label: "Unlock & Autofill", category: "Chrome" },
         ShortcutSpec { keystroke: "ctrl-shift-a", label: "Toggle Agent Sidebar", category: "Agent" },
         ShortcutSpec { keystroke: "ctrl-shift-i", label: "Toggle DevTools", category: "Developer" },
@@ -122,6 +124,7 @@ impl ShortcutRegistry {
             KeyBinding::new("cmd-shift-b", ToggleBookmarksBar, None),
             KeyBinding::new("cmd-shift-j", ToggleDownloads, None),
             KeyBinding::new("cmd-shift-p", TogglePasswords, None),
+            KeyBinding::new("cmd-shift-m", ToggleProfiles, None),
             KeyBinding::new("cmd-\\", TouchIdAutofill, None),
             KeyBinding::new("cmd-shift-a", ToggleSidebar, None),
             KeyBinding::new("cmd-alt-i", ToggleDevTools, None),
@@ -168,6 +171,7 @@ impl ShortcutRegistry {
             KeyBinding::new("ctrl-j", ToggleDownloads, None),
             KeyBinding::new("ctrl-shift-j", ToggleDownloads, None),
             KeyBinding::new("ctrl-shift-p", TogglePasswords, None),
+            KeyBinding::new("ctrl-shift-m", ToggleProfiles, None),
             KeyBinding::new("ctrl-\\", TouchIdAutofill, None),
             KeyBinding::new("ctrl-shift-a", ToggleSidebar, None),
             KeyBinding::new("ctrl-shift-i", ToggleDevTools, None),
