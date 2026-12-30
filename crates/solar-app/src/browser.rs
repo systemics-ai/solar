@@ -1247,7 +1247,7 @@ impl SolarBrowser {
                 cx.background_executor().timer(poll_interval).await;
                 tick = tick.wrapping_add(1);
 
-                // 1. Check latest BGRA frame from legacy CDP screencast (or Windows CEF OSR)
+                // 1. Check latest BGRA frame from legacy CDP screencast (or Windows/Linux CEF OSR)
                 let mut next_frame: Option<Option<Arc<RenderImage>>> = None;
                 if !native_mode && frame_rx.has_changed().unwrap_or(false) {
                     let latest = frame_rx.borrow_and_update().clone();
@@ -1257,7 +1257,7 @@ impl SolarBrowser {
                             .and_then(viewport_frame_to_render_image),
                     );
                 }
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 let osr_viewport_metrics = if native_mode {
                     let size_opt = bounds_for_pump.lock().ok().and_then(|g| *g).map(|b| {
                         let w: f32 = b.size.width.into();
@@ -1273,7 +1273,7 @@ impl SolarBrowser {
                 } else {
                     None
                 };
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 let osr_metrics_changed = osr_viewport_metrics.is_some_and(|(w, h, scale)| {
                     let key = (w, h, (scale * 100.0).round() as u32);
                     if last_pumped_metrics != Some(key) {
@@ -1283,7 +1283,7 @@ impl SolarBrowser {
                         false
                     }
                 });
-                #[cfg(not(target_os = "windows"))]
+                #[cfg(not(any(target_os = "windows", target_os = "linux")))]
                 let osr_metrics_changed = {
                     let _ = &mut last_pumped_metrics;
                     false
@@ -1386,7 +1386,7 @@ impl SolarBrowser {
                         this.drain_pending_native_navs(window, cx);
                         dirty = true;
                     }
-                    #[cfg(target_os = "windows")]
+                    #[cfg(any(target_os = "windows", target_os = "linux"))]
                     if this.native_mode {
                         if let Some(aid) = this.active_tab
                             && let Some((w, h, scale)) = osr_viewport_metrics
@@ -1895,7 +1895,7 @@ impl SolarBrowser {
             .send((self.active_profile_id.clone(), snapshot));
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     fn current_osr_viewport_metrics(&self) -> Option<(u32, u32, f32)> {
         let size_opt = self.viewport_bounds.lock().ok().and_then(|g| *g).map(|b| {
             let w: f32 = b.size.width.into();
@@ -2551,23 +2551,41 @@ impl SolarBrowser {
                 }
             }
 
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-                let parent_hwnd = HasWindowHandle::window_handle(window)
-                    .ok()
-                    .and_then(|wh| match wh.as_raw() {
-                        RawWindowHandle::Win32(h) => Some(h.hwnd.get() as *mut std::ffi::c_void),
-                        _ => None,
-                    })
-                    .unwrap_or(std::ptr::null_mut());
+                #[cfg(target_os = "windows")]
+                let parent_window: cef::sys::cef_window_handle_t =
+                    HasWindowHandle::window_handle(window)
+                        .ok()
+                        .and_then(|wh| match wh.as_raw() {
+                            RawWindowHandle::Win32(h) => {
+                                Some(cef::sys::HWND(h.hwnd.get() as *mut std::ffi::c_void))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(cef::sys::HWND(std::ptr::null_mut()));
+                #[cfg(target_os = "linux")]
+                let parent_window: cef::sys::cef_window_handle_t =
+                    HasWindowHandle::window_handle(window)
+                        .ok()
+                        .and_then(|wh| match wh.as_raw() {
+                            RawWindowHandle::Xlib(h) => {
+                                Some(h.window as ::std::os::raw::c_ulong)
+                            }
+                            RawWindowHandle::Xcb(h) => {
+                                Some(h.window.get() as ::std::os::raw::c_ulong)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or(0);
                 let scale = window.scale_factor().clamp(1.0, 3.0);
                 let scale_key = (scale * 100.0).round() as u32;
                 if cef_runtime::create_osr_browser(
                     tab_id,
                     &url,
                     &self.active_profile_id,
-                    parent_hwnd,
+                    parent_window,
                     vp_w,
                     vp_h,
                     scale,
@@ -2587,7 +2605,7 @@ impl SolarBrowser {
                 }
             }
 
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             {
                 let _ = (vp_w, vp_h);
             }
@@ -2861,12 +2879,12 @@ impl SolarBrowser {
             });
             let prev_active = self.active_tab;
             self.active_tab = Some(tab_id);
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
                 self.current_frame = None;
                 cef_runtime::tab_activate_osr(None, prev_active, None);
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             let _ = prev_active;
             let omnibox_text = if dest == "solar://newtab" {
                 String::new()
@@ -2980,7 +2998,7 @@ impl SolarBrowser {
             }
             let prev_active = self.active_tab;
             self.active_tab = Some(tab_id);
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
                 let vp_metrics = self.current_osr_viewport_metrics();
                 if let Some((w, h, scale)) = vp_metrics
@@ -3002,7 +3020,7 @@ impl SolarBrowser {
                 };
                 cef_runtime::tab_activate_osr(active_osr, prev_active, vp_metrics);
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             let _ = prev_active;
             if let Some(url) = target_url {
                 let display = if url == "solar://newtab" {
@@ -3433,12 +3451,12 @@ impl SolarBrowser {
         );
         let prev_active = self.active_tab;
         self.active_tab = Some(tab_id);
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         {
             self.current_frame = None;
             cef_runtime::tab_activate_osr(None, prev_active, None);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         let _ = prev_active;
         self.omnibox
             .update(cx, |input, cx| input.set_text(String::new(), cx));
@@ -3493,12 +3511,12 @@ impl SolarBrowser {
             self.tabs.insert((idx + 1).min(self.tabs.len()), new_tab);
             let prev_active = self.active_tab;
             self.active_tab = Some(new_id);
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
                 self.current_frame = None;
                 cef_runtime::tab_activate_osr(None, prev_active, None);
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(any(target_os = "windows", target_os = "linux")))]
             let _ = prev_active;
             let omnibox_text = if dest == "solar://newtab" {
                 String::new()
@@ -4591,7 +4609,7 @@ impl SolarBrowser {
     ) {
         window.focus(&self.viewport_focus, cx);
         if let Some((x, y)) = self.viewport_local_point(ev.position) {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             if self.native_mode
                 && let Some(aid) = self.active_tab
                 && self.native_tabs.contains_key(&aid)
@@ -4636,7 +4654,7 @@ impl SolarBrowser {
         _cx: &mut Context<Self>,
     ) {
         if let Some((x, y)) = self.viewport_local_point(ev.position) {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             if self.native_mode
                 && let Some(aid) = self.active_tab
                 && self.native_tabs.contains_key(&aid)
@@ -4679,7 +4697,7 @@ impl SolarBrowser {
         _cx: &mut Context<Self>,
     ) {
         if let Some((x, y)) = self.viewport_local_point(ev.position) {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             if self.native_mode
                 && let Some(aid) = self.active_tab
                 && self.native_tabs.contains_key(&aid)
@@ -4707,7 +4725,7 @@ impl SolarBrowser {
             let delta = ev.delta.pixel_delta(px(28.0));
             let dx: f32 = delta.x.into();
             let dy: f32 = delta.y.into();
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             if self.native_mode
                 && let Some(aid) = self.active_tab
                 && self.native_tabs.contains_key(&aid)
@@ -4779,7 +4797,7 @@ impl SolarBrowser {
             mods |= 8;
         }
 
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         if self.native_mode
             && let Some(aid) = self.active_tab
             && self.native_tabs.contains_key(&aid)
@@ -5865,13 +5883,27 @@ impl SolarBrowser {
             return;
         }
         self.passwords_busy = true;
-        self.passwords_status = Some((format!("Confirm with Touch ID to save login for {host}…"), false));
+        let vault_name = if cfg!(target_os = "macos") {
+            "macOS Keychain"
+        } else if cfg!(target_os = "windows") {
+            "Windows Credential Manager"
+        } else {
+            "Linux Secret Service"
+        };
+        self.passwords_status = Some((
+            if cfg!(target_os = "macos") {
+                format!("Confirm with Touch ID to save login for {host}…")
+            } else {
+                format!("Saving login for {host} to {vault_name}…")
+            },
+            false,
+        ));
         let tx = self.password_events_tx.clone();
         self.runtime.spawn(async move {
-            let reason = format!("Save login for {host} to macOS Keychain");
+            let reason = format!("Save login for {host} to {vault_name}");
             let auth_res = tokio::task::spawn_blocking(move || authenticate_touch_id(&reason))
                 .await
-                .unwrap_or_else(|e| Err(format!("Touch ID task failed: {e}")));
+                .unwrap_or_else(|e| Err(format!("Authentication task failed: {e}")));
             if let Err(err) = auth_res {
                 let _ = tx.send(PasswordUiEvent::SaveFinished {
                     status: err,
@@ -5888,7 +5920,7 @@ impl SolarBrowser {
             .unwrap_or_else(|e| Err(format!("Save task failed: {e}")));
             let (status, is_error) = match save_res {
                 Ok(()) => (
-                    format!("Saved {username} for {host} to macOS Keychain."),
+                    format!("Saved {username} for {host} to {vault_name}."),
                     false,
                 ),
                 Err(e) => (e, true),
@@ -6008,7 +6040,12 @@ impl SolarBrowser {
     /// Unified translucent Liquid Glass tab bar sitting over macOS vibrancy.
     /// Supports Chrome-style collapsible Tab Groups, per-tab/per-group colors, right-click menus,
     /// middle-click close, drag-to-reorder (edges), and drag-onto-tab automatic grouping (center).
-    fn render_tab_bar(&self, theme: SolarTheme, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tab_bar(
+        &self,
+        theme: SolarTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tabs = self.tabs.clone();
         let active_tab = self.active_tab;
         let dark = self.theme_mode == ThemeMode::Dark;
@@ -6404,6 +6441,9 @@ impl SolarBrowser {
             strip_items.push(pill.into_any_element());
         }
 
+        let linux_csd = cfg!(target_os = "linux")
+            && matches!(window.window_decorations(), gpui::Decorations::Client { .. });
+
         div()
             .flex()
             .flex_row()
@@ -6424,6 +6464,7 @@ impl SolarBrowser {
                     .flex_row()
                     .items_center()
                     .flex_1()
+                    .h_full()
                     .gap(px(4.0))
                     .overflow_hidden()
                     .children(strip_items)
@@ -6432,7 +6473,26 @@ impl SolarBrowser {
                         ICON_PLUS,
                         theme,
                         cx.listener(|this, _, _, cx| this.open_new_tab("solar://newtab", cx)),
-                    )),
+                    ))
+                    .when(linux_csd, |el| {
+                        el.child(
+                            div()
+                                .id("linux-window-drag-area")
+                                .flex_1()
+                                .min_w(px(28.0))
+                                .h_full()
+                                .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                                    if ev.click_count >= 2 {
+                                        window.zoom_window();
+                                    } else {
+                                        window.start_window_move();
+                                    }
+                                })
+                                .on_mouse_down(MouseButton::Right, |ev, window, _| {
+                                    window.show_window_menu(ev.position);
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -6584,7 +6644,10 @@ impl SolarBrowser {
                         self.sidebar.open,
                         self.sidebar.running,
                         cx,
-                    )),
+                    ))
+                    .when(linux_csd, |el| {
+                        el.child(render_linux_window_controls(theme, window))
+                    }),
             )
     }
 
@@ -8031,7 +8094,7 @@ impl SolarBrowser {
                                     } else if cfg!(target_os = "windows") {
                                         "Save Login to Windows Credential Manager"
                                     } else {
-                                        "Save Login"
+                                        "Save Login to Linux Secret Service"
                                     }),
                             )
                             .child(
@@ -8073,7 +8136,11 @@ impl SolarBrowser {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_save_keychain_credential(cx);
                                     }))
-                                    .child("Save with Touch ID"),
+                                    .child(if cfg!(target_os = "macos") {
+                                        "Save with Touch ID"
+                                    } else {
+                                        "Save Login"
+                                    }),
                             ),
                     )
                     // Connected Managers
@@ -14851,6 +14918,9 @@ impl SolarBrowser {
 /// Authored 16×16 stroke icons, one weight (1.4) across the entire chrome.
 const ICON_PLUS: &[&str] = &["M8 3.6v8.8M3.6 8h8.8"];
 const ICON_CLOSE: &[&str] = &["M4.5 4.5l7 7M11.5 4.5l-7 7"];
+const ICON_WIN_MIN: &[&str] = &["M3.5 8.5h9"];
+const ICON_WIN_MAX: &[&str] = &["M4 4h8v8H4z"];
+const ICON_WIN_RESTORE: &[&str] = &["M3.5 5.5h7v7h-7z", "M5.5 5.5V3.5h7v7h-2"];
 const ICON_BACK: &[&str] = &["M9.75 3.75L5.5 8l4.25 4.25"];
 const ICON_FORWARD: &[&str] = &["M6.25 3.75L10.5 8l-4.25 4.25"];
 const ICON_RELOAD: &[&str] = &["M13 8a5 5 0 1 1-1.6-3.68", "M12.6 2.6v3h-3"];
@@ -15157,7 +15227,222 @@ fn parse_autofill_eval(
     )
 }
 
-#[cfg(target_os = "windows")]
+fn render_linux_window_controls(theme: SolarTheme, window: &Window) -> impl IntoElement {
+    let controls = window.window_controls();
+    let maximized = window.is_maximized();
+    let icon_color = theme.control_tint();
+
+    div()
+        .flex()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .gap(px(2.0))
+        .px(px(4.0))
+        .py(px(2.0))
+        .rounded(theme.radius_pill())
+        .bg(theme.input_bg)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .when(controls.minimize, |el| {
+            el.child(
+                div()
+                    .id("linux-win-min-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .rounded(theme.radius_pill())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, window, _| {
+                        window.minimize_window();
+                    })
+                    .child(icon_element(ICON_WIN_MIN, icon_color, 13.0)),
+            )
+        })
+        .when(controls.maximize, |el| {
+            el.child(
+                div()
+                    .id("linux-win-max-btn")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(24.0))
+                    .rounded(theme.radius_pill())
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, window, _| {
+                        window.zoom_window();
+                    })
+                    .child(icon_element(
+                        if maximized {
+                            ICON_WIN_RESTORE
+                        } else {
+                            ICON_WIN_MAX
+                        },
+                        icon_color,
+                        12.0,
+                    )),
+            )
+        })
+        .child(
+            div()
+                .id("linux-win-close-btn")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(24.0))
+                .rounded(theme.radius_pill())
+                .cursor_pointer()
+                .hover(|s| s.bg(rgba(0xe5484d40)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_, window, cx| {
+                    if cx.windows().len() <= 1 {
+                        cx.quit();
+                    } else {
+                        window.remove_window();
+                    }
+                })
+                .child(icon_element(ICON_CLOSE, icon_color, 12.5)),
+        )
+}
+
+fn render_linux_resize_handles() -> Vec<gpui::AnyElement> {
+    use gpui::ResizeEdge;
+
+    let edge_strip = |id: &'static str, edge: ResizeEdge, cursor: CursorStyle| {
+        div()
+            .id(id)
+            .absolute()
+            .cursor(cursor)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                window.start_window_resize(edge);
+            })
+    };
+
+    vec![
+        // 4 straight edges
+        edge_strip("win-resize-top", ResizeEdge::Top, CursorStyle::ResizeUpDown)
+            .top_0()
+            .left(px(10.0))
+            .right(px(10.0))
+            .h(px(5.0))
+            .into_any_element(),
+        edge_strip(
+            "win-resize-bottom",
+            ResizeEdge::Bottom,
+            CursorStyle::ResizeUpDown,
+        )
+        .bottom_0()
+        .left(px(10.0))
+        .right(px(10.0))
+        .h(px(5.0))
+        .into_any_element(),
+        edge_strip(
+            "win-resize-left",
+            ResizeEdge::Left,
+            CursorStyle::ResizeLeftRight,
+        )
+        .left_0()
+        .top(px(10.0))
+        .bottom(px(10.0))
+        .w(px(5.0))
+        .into_any_element(),
+        edge_strip(
+            "win-resize-right",
+            ResizeEdge::Right,
+            CursorStyle::ResizeLeftRight,
+        )
+        .right_0()
+        .top(px(10.0))
+        .bottom(px(10.0))
+        .w(px(5.0))
+        .into_any_element(),
+        // 4 corners
+        edge_strip(
+            "win-resize-tl",
+            ResizeEdge::TopLeft,
+            CursorStyle::ResizeUpLeftDownRight,
+        )
+        .top_0()
+        .left_0()
+        .size(px(10.0))
+        .into_any_element(),
+        edge_strip(
+            "win-resize-tr",
+            ResizeEdge::TopRight,
+            CursorStyle::ResizeUpRightDownLeft,
+        )
+        .top_0()
+        .right_0()
+        .size(px(10.0))
+        .into_any_element(),
+        edge_strip(
+            "win-resize-bl",
+            ResizeEdge::BottomLeft,
+            CursorStyle::ResizeUpRightDownLeft,
+        )
+        .bottom_0()
+        .left_0()
+        .size(px(10.0))
+        .into_any_element(),
+        edge_strip(
+            "win-resize-br",
+            ResizeEdge::BottomRight,
+            CursorStyle::ResizeUpLeftDownRight,
+        )
+        .bottom_0()
+        .right_0()
+        .size(px(10.0))
+        .into_any_element(),
+    ]
+}
+
+#[cfg(target_os = "linux")]
+fn linux_ui_font_family(window: &Window) -> Option<&'static str> {
+    static FONT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        if let Ok(out) = std::process::Command::new("fc-match")
+            .args(["--format=%{family}", "sans-serif"])
+            .output()
+            && out.status.success()
+        {
+            let raw = String::from_utf8_lossy(&out.stdout);
+            if let Some(fam) = raw.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(fam.to_owned());
+            }
+        }
+        let installed = window.text_system().all_font_names();
+        for preferred in [
+            "Inter",
+            "Cantarell",
+            "Adwaita Sans",
+            "Noto Sans",
+            "DejaVu Sans",
+            "Liberation Sans",
+            "Ubuntu",
+            "Roboto",
+            "IBM Plex Sans",
+        ] {
+            if installed.iter().any(|f| f == preferred) {
+                return Some(preferred.to_owned());
+            }
+        }
+        installed.into_iter().next()
+    })
+    .as_deref()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linux_ui_font_family(_window: &Window) -> Option<&'static str> {
+    None
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn cef_modifiers_from_gpui(mods: &gpui::Modifiers) -> u32 {
     // CEF event flags (cef_event_flags_t): SHIFT=1<<1, CONTROL=1<<2, ALT=1<<3, COMMAND=1<<7
     let mut out = 0u32;
@@ -15176,7 +15461,7 @@ fn cef_modifiers_from_gpui(mods: &gpui::Modifiers) -> u32 {
     out
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn windows_vk_from_key(key: &str) -> i32 {
     match key.to_ascii_lowercase().as_str() {
         "backspace" => 0x08,
@@ -15279,6 +15564,7 @@ impl Render for SolarBrowser {
             .flex()
             .flex_col()
             .size_full()
+            .when_some(linux_ui_font_family(window), |el, fam| el.font_family(fam))
             .bg(theme.chrome_glass)
             .text_color(theme.text_primary)
             .key_context("SolarBrowser")
@@ -15322,7 +15608,7 @@ impl Render for SolarBrowser {
             .on_action(cx.listener(Self::action_toggle_devtools))
             .on_action(cx.listener(Self::action_toggle_theme))
             .on_action(cx.listener(Self::action_quit))
-            .when(show_chrome, |el| el.child(self.render_tab_bar(theme, cx)))
+            .when(show_chrome, |el| el.child(self.render_tab_bar(theme, window, cx)))
             .when(show_chrome, |el| {
                 el.child(self.render_toolbar(theme, window, cx))
             })
@@ -15353,6 +15639,12 @@ impl Render for SolarBrowser {
             .when(self.tab_context_menu.is_some(), |el| {
                 el.child(self.render_tab_context_menu(theme, window, cx))
             })
+            .when(
+                cfg!(target_os = "linux")
+                    && matches!(window.window_decorations(), gpui::Decorations::Client { .. })
+                    && !window.is_maximized(),
+                |el| el.children(render_linux_resize_handles()),
+            )
     }
 }
 

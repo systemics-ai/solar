@@ -105,8 +105,10 @@ impl SolarBridge {
             "Solar Browser is not running (no live CDP endpoint found in SOLAR_CDP_URL, {}, or active Solar Chrome host). Launch Solar first.",
             if cfg!(target_os = "windows") {
                 r"%LOCALAPPDATA%\Solar\runtime.json"
-            } else {
+            } else if cfg!(target_os = "macos") {
                 "~/Library/Application Support/Solar/runtime.json"
+            } else {
+                "~/.local/share/Solar/runtime.json"
             }
         ))
     }

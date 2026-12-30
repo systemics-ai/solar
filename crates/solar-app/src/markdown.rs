@@ -1185,7 +1185,7 @@ fn render_blocks(
                     div()
                         .px(px(10.0))
                         .py(px(8.0))
-                        .font_family("Menlo")
+                        .font_family(code_font_family())
                         .text_size(px(11.0))
                         .line_height(relative(1.45))
                         .text_color(theme.text_primary)
@@ -1286,6 +1286,39 @@ fn render_blocks(
         out.push(el);
     }
     out
+}
+
+fn code_font_family() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Menlo"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Consolas"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        static FONT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        FONT.get_or_init(|| {
+            if let Ok(out) = std::process::Command::new("fc-match")
+                .args(["--format=%{family}", "monospace"])
+                .output()
+                && out.status.success()
+            {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                if let Some(fam) = raw.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+                    return fam.to_owned();
+                }
+            }
+            "DejaVu Sans Mono".to_owned()
+        })
+        .as_str()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        "monospace"
+    }
 }
 
 #[cfg(test)]

@@ -135,6 +135,7 @@ impl DownloadController {
 
     pub fn reveal_in_finder(&self, guid: &str) {
         if let Some(item) = self.items.iter().find(|d| d.guid == guid) {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             let target = item.full_path();
             #[cfg(target_os = "macos")]
             {

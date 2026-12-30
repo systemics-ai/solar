@@ -9,4 +9,14 @@ fn main() {
             .manifest_optional()
             .unwrap();
     }
+
+    // On Linux, embed $ORIGIN rpath so solar finds libcef.so placed beside the binary
+    // (plus $ORIGIN/.. in non-release profiles so cargo test harnesses in deps/ find libcef.so).
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        if std::env::var("PROFILE").as_deref() == Ok("release") {
+            println!("cargo::rustc-link-arg=-Wl,-rpath,$ORIGIN");
+        } else {
+            println!("cargo::rustc-link-arg=-Wl,-rpath,$ORIGIN:$ORIGIN/..");
+        }
+    }
 }

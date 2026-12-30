@@ -985,8 +985,8 @@ async fn start_kimi_device_oauth() -> Result<OAuthLaunch, String> {
                 .header("User-Agent", "KimiCLI/1.3.0")
                 .header("X-Msh-Platform", KIMI_OAUTH_PLATFORM)
                 .header("X-Msh-Version", KIMI_OAUTH_VERSION)
-                .header("X-Msh-Device-Name", "Solar-macOS")
-                .header("X-Msh-Device-Model", "macOS-arm64")
+                .header("X-Msh-Device-Name", device_name)
+                .header("X-Msh-Device-Model", &device_model)
                 .header("X-Msh-Device-Id", &device_id)
                 .form(&[
                     ("client_id", KIMI_OAUTH_CLIENT_ID),

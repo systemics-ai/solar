@@ -155,6 +155,30 @@ pwsh scripts/package_windows.ps1 release
 
 From macOS/Linux, you can also type-check the Windows target with `bash scripts/check_windows_cross.sh` (using `cargo-xwin`). Note that release `solar.exe` builds require real `fxc.exe`-compiled `.cso` shaders (exported automatically by CI as `gpui-d3d11-shaders-x64` for `GPUI_SHADERS_DIR`).
 
+### Linux (x86_64 / arm64)
+
+Requires Rust nightly (`rust-toolchain.toml`, needed by `gpui 0.3.0`), Wayland/X11 + Vulkan + Fontconfig/FreeType + GTK3/NSS/GBM development libraries, and optional `libsecret` (`secret-tool`) for OS keyring autofill/save:
+
+```bash
+git clone https://github.com/systemics-ai/solar.git
+cd solar
+
+# Fetch Linux CEF 158 runtime once (~180MB) into ~/.local/share/cef-158
+bash scripts/fetch_cef.sh
+
+# Run all workspace unit tests across all crates
+CEF_PATH="$HOME/.local/share/cef-158" cargo test --workspace
+
+# Build & run locally (embedded CEF 158 OSR + GPUI Wayland/X11 Vulkan)
+CEF_PATH="$HOME/.local/share/cef-158" cargo build -p solar-app -p solar-cef-helper -p solar-mcp
+./target/debug/solar
+
+# Or package a portable tarball + .desktop launcher
+bash scripts/package_linux.sh release
+```
+
+> **Linux Notes:** Embedded Chromium 158 runs in windowless OSR mode (`Ctrl+L`, `Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Shift+A`, `Ctrl+\` autofill via Linux Secret Service `secret-tool`, 1Password CLI, Bitwarden CLI, or `pass`). `$ORIGIN` rpath is embedded so `solar` and `solar-helper` find `libcef.so` automatically beside the binaries without `LD_LIBRARY_PATH`. To register `solar-mcp` and the `solar-browser` skill locally, run `bash scripts/install_agent_plugin.sh`.
+
 ---
 
 ## Workspace Architecture

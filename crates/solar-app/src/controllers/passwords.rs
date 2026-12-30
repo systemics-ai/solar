@@ -22,6 +22,8 @@ impl TouchIdAvailability {
         } else if self.device_owner {
             if cfg!(target_os = "windows") {
                 "Windows Vault Ready"
+            } else if cfg!(target_os = "linux") {
+                "Linux Secret Service Ready"
             } else {
                 "macOS Passcode"
             }
@@ -42,6 +44,8 @@ pub enum PasswordManagerKind {
     MacOsKeychain,
     #[allow(dead_code)]
     WindowsCredentialManager,
+    #[allow(dead_code)]
+    LinuxSecretService,
     OnePasswordCli,
     BitwardenCli,
     PassCli,
@@ -52,6 +56,7 @@ impl PasswordManagerKind {
         match self {
             Self::MacOsKeychain => "macOS Keychain",
             Self::WindowsCredentialManager => "Windows Credential Manager",
+            Self::LinuxSecretService => "Linux Secret Service",
             Self::OnePasswordCli => "1Password",
             Self::BitwardenCli => "Bitwarden CLI",
             Self::PassCli => "pass (GPG Store)",
@@ -908,6 +913,196 @@ mod windows_cred {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+mod linux_secret {
+    #[cfg(target_os = "linux")]
+    use std::io::Write;
+    #[cfg(target_os = "linux")]
+    use std::process::{Command, Stdio};
+    #[cfg(target_os = "linux")]
+    use std::time::{Duration, Instant};
+
+    use super::{PasswordManagerKind, SavedAccountHint, StoredCredential};
+    #[cfg(target_os = "linux")]
+    use super::{find_cli_binary, run_command_with_timeout};
+
+    pub fn parse_search_output(
+        stdout: &str,
+        fallback_host: &str,
+    ) -> (Vec<SavedAccountHint>, Vec<StoredCredential>) {
+        let mut hints = Vec::new();
+        let mut creds = Vec::new();
+        let mut cur_host: Option<String> = None;
+        let mut cur_user: Option<String> = None;
+        let mut cur_secret: Option<String> = None;
+
+        let flush = |host: &mut Option<String>,
+                     user: &mut Option<String>,
+                     secret: &mut Option<String>,
+                     hints: &mut Vec<SavedAccountHint>,
+                     creds: &mut Vec<StoredCredential>| {
+            if let Some(u) = user.take().filter(|s| !s.trim().is_empty()) {
+                let h = host
+                    .take()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| fallback_host.to_owned());
+                hints.push(SavedAccountHint {
+                    host: h.clone(),
+                    username: u.clone(),
+                    manager: PasswordManagerKind::LinuxSecretService,
+                });
+                if let Some(pw) = secret.take().filter(|s| !s.is_empty()) {
+                    creds.push(StoredCredential {
+                        manager: PasswordManagerKind::LinuxSecretService,
+                        host: h,
+                        username: u,
+                        password: pw,
+                        otp: None,
+                    });
+                }
+            } else {
+                *host = None;
+                *secret = None;
+            }
+        };
+
+        for raw_line in stdout.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                flush(&mut cur_host, &mut cur_user, &mut cur_secret, &mut hints, &mut creds);
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                match key {
+                    "attribute.host" => cur_host = Some(val.to_owned()),
+                    "attribute.username" => cur_user = Some(val.to_owned()),
+                    "secret" => cur_secret = Some(val.to_owned()),
+                    _ => {}
+                }
+            }
+        }
+        flush(&mut cur_host, &mut cur_user, &mut cur_secret, &mut hints, &mut creds);
+        (hints, creds)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn list_internet_accounts_metadata(host: &str) -> Vec<SavedAccountHint> {
+        let Some(bin) = find_cli_binary("secret-tool") else {
+            return Vec::new();
+        };
+        let Some((ok, stdout, _)) = run_command_with_timeout(
+            &bin,
+            &["search", "--all", "application", "solar", "host", host],
+            Duration::from_secs(2),
+        ) else {
+            return Vec::new();
+        };
+        if !ok {
+            return Vec::new();
+        }
+        parse_search_output(&stdout, host).0
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn lookup_internet_credentials(host: &str) -> Vec<StoredCredential> {
+        let Some(bin) = find_cli_binary("secret-tool") else {
+            return Vec::new();
+        };
+        let Some((ok, stdout, _)) = run_command_with_timeout(
+            &bin,
+            &[
+                "search",
+                "--all",
+                "--unlock",
+                "application",
+                "solar",
+                "host",
+                host,
+            ],
+            Duration::from_secs(6),
+        ) else {
+            return Vec::new();
+        };
+        if !ok {
+            return Vec::new();
+        }
+        parse_search_output(&stdout, host).1
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn save_internet_credential(
+        host: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let bin = find_cli_binary("secret-tool").ok_or_else(|| {
+            "Install `libsecret` (`secret-tool`) to save logins to Linux Secret Service.".to_owned()
+        })?;
+        let label = format!("Solar ({host})");
+        let mut child = Command::new(&bin)
+            .args([
+                "store",
+                "--label",
+                &label,
+                "application",
+                "solar",
+                "protocol",
+                "https",
+                "host",
+                host,
+                "username",
+                username,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Could not launch secret-tool: {e}"))?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(password.as_bytes())
+                .map_err(|e| format!("Failed writing secret to secret-tool: {e}"))?;
+        }
+
+        let start = Instant::now();
+        let timeout = Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let out = child.wait_with_output().ok();
+                    if status.success() {
+                        return Ok(());
+                    }
+                    let stderr = out
+                        .map(|o| String::from_utf8_lossy(&o.stderr).trim().to_owned())
+                        .unwrap_or_default();
+                    return Err(if stderr.is_empty() {
+                        format!("secret-tool store failed (exit {:?})", status.code())
+                    } else {
+                        stderr
+                    });
+                }
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err("Timed out waiting for Linux Secret Service unlock.".to_owned());
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!("secret-tool failed: {e}"));
+                }
+            }
+        }
+    }
+}
+
 pub fn check_touch_id_availability() -> TouchIdAvailability {
     #[cfg(target_os = "macos")]
     {
@@ -920,7 +1115,14 @@ pub fn check_touch_id_availability() -> TouchIdAvailability {
             device_owner: true,
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        TouchIdAvailability {
+            biometrics: false,
+            device_owner: find_cli_binary("secret-tool").is_some(),
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         TouchIdAvailability {
             biometrics: false,
@@ -934,12 +1136,12 @@ pub fn authenticate_touch_id(reason: &str) -> Result<(), String> {
     {
         macos_auth::authenticate(reason)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let _ = reason;
         Ok(())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = reason;
         Err("Biometric unlock is not available on this platform".to_owned())
@@ -1164,7 +1366,13 @@ pub fn is_onepassword_app_installed() -> bool {
         }
         false
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/usr/bin/1password").is_file()
+            || Path::new("/opt/1Password/1password").is_file()
+            || find_cli_binary("1password").is_some()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         false
     }
@@ -1202,7 +1410,23 @@ pub fn open_onepassword_app() -> Result<(), String> {
         }
         Err("1Password desktop app not found.".to_owned())
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(bin) = find_cli_binary("1password")
+            .or_else(|| {
+                Path::new("/opt/1Password/1password")
+                    .is_file()
+                    .then(|| "/opt/1Password/1password".to_owned())
+            })
+        {
+            return Command::new(bin)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("Could not launch 1Password: {e}"));
+        }
+        Err("1Password desktop app not found.".to_owned())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Err("Opening 1Password desktop is not supported on this platform.".to_owned())
     }
@@ -1224,7 +1448,21 @@ pub fn detect_available_managers() -> Vec<DetectedPasswordManager> {
         detail: "DPAPI encrypted vault · Autofill & Save".to_owned(),
         binary_path: None,
     };
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "linux")]
+    let os_vault = {
+        let secret_tool = find_cli_binary("secret-tool");
+        DetectedPasswordManager {
+            kind: PasswordManagerKind::LinuxSecretService,
+            available: secret_tool.is_some(),
+            detail: if secret_tool.is_some() {
+                "GNOME Keyring / KWallet Secret Service · Autofill & Save".to_owned()
+            } else {
+                "Install `libsecret` (`secret-tool`) for OS vault autofill & save".to_owned()
+            },
+            binary_path: secret_tool,
+        }
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let os_vault = {
         let security_path = Path::new("/usr/bin/security");
         DetectedPasswordManager {
@@ -1413,7 +1651,16 @@ pub fn list_saved_accounts_for_url(raw_url: &str) -> Vec<SavedAccountHint> {
                 }
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
+        {
+            for hint in linux_secret::list_internet_accounts_metadata(&candidate) {
+                let key = (hint.host.clone(), hint.username.clone());
+                if seen.insert(key) {
+                    results.push(hint);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = &candidate;
             let _ = &mut seen;
@@ -1490,7 +1737,16 @@ fn lookup_keychain_for_host(host: &str) -> Vec<StoredCredential> {
                 }
             }
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(target_os = "linux")]
+        {
+            for cred in linux_secret::lookup_internet_credentials(&candidate) {
+                let key = (cred.host.clone(), cred.username.clone());
+                if seen.insert(key) {
+                    results.push(cred);
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
         {
             let _ = &candidate;
             let _ = &mut seen;
@@ -1520,7 +1776,11 @@ pub fn save_keychain_credential(host: &str, username: &str, password: &str) -> R
     {
         windows_cred::save_internet_credential(clean_host, clean_user, password)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_secret::save_internet_credential(clean_host, clean_user, password)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         Err("OS credential storage is not available on this platform.".to_owned())
     }
@@ -1827,13 +2087,17 @@ pub fn unlock_and_lookup_credentials_for_url(
         }
         Ok(results)
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let _ = reason;
         let mut results = Vec::new();
         let mut seen: HashSet<(String, String, String)> = HashSet::new();
         for candidate in host_candidates_for_url(raw_url) {
-            for cred in windows_cred::lookup_internet_credentials(&candidate) {
+            #[cfg(target_os = "windows")]
+            let os_creds = windows_cred::lookup_internet_credentials(&candidate);
+            #[cfg(target_os = "linux")]
+            let os_creds = linux_secret::lookup_internet_credentials(&candidate);
+            for cred in os_creds {
                 let key = (
                     cred.manager.label().to_owned(),
                     cred.host.clone(),
@@ -1882,7 +2146,7 @@ pub fn unlock_and_lookup_credentials_for_url(
         }
         Ok(results)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         let _ = raw_url;
         let _ = reason;
@@ -2457,7 +2721,15 @@ attributes:
                 .expect("windows credential manager entry present");
             assert!(wc.available);
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "linux")]
+        {
+            let ls = managers
+                .iter()
+                .find(|m| m.kind == PasswordManagerKind::LinuxSecretService)
+                .expect("linux secret service entry present");
+            let _ = ls.available;
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
             let kc = managers
                 .iter()
@@ -2471,6 +2743,24 @@ attributes:
                 .iter()
                 .any(|m| m.kind == PasswordManagerKind::OnePasswordCli)
         );
+    }
+
+    #[test]
+    fn parse_linux_secret_tool_search_extracts_hints_and_credentials() {
+        let sample = r#"[/org/freedesktop/secrets/collection/login/42]
+label = Solar (github.com)
+secret = s3cr3t-pw
+attribute.application = solar
+attribute.host = github.com
+attribute.username = octocat
+"#;
+        let (hints, creds) = linux_secret::parse_search_output(sample, "fallback.invalid");
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].host, "github.com");
+        assert_eq!(hints[0].username, "octocat");
+        assert_eq!(hints[0].manager, PasswordManagerKind::LinuxSecretService);
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].password, "s3cr3t-pw");
     }
 
     #[test]

@@ -17,13 +17,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 #[cfg(not(target_os = "macos"))]
 use std::net::TcpListener;
-#[cfg(target_os = "windows")]
-use std::ffi::c_void;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::sync::Arc;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::sync::atomic::AtomicBool;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 static OSR_FRAME_READY: AtomicBool = AtomicBool::new(false);
 
 use cef::rc::Rc as _;
@@ -47,7 +45,7 @@ use cef::{
     wrap_context_menu_handler, wrap_display_handler, wrap_download_handler, wrap_find_handler,
     wrap_life_span_handler, wrap_load_handler, wrap_permission_handler, wrap_request_handler,
 };
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use cef::{
     ImplRenderHandler, ImplTask, KeyEvent, KeyEventType, MouseButtonType, MouseEvent,
     PaintElementType, ScreenInfo, Task, ThreadId, WrapRenderHandler, WrapTask,
@@ -347,7 +345,52 @@ pub fn resolve_cef_paths_for_exe(exe_path: &Path, env_cef_path: Option<&Path>) -
     resolve_cef_paths_for_windows_exe(exe_path, env_cef_path)
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+#[cfg(any(target_os = "linux", test))]
+pub fn resolve_cef_paths_for_linux_exe(
+    exe_path: &Path,
+    env_cef_path: Option<&Path>,
+) -> Option<CefPaths> {
+    // Case 1: packaged install or cargo target dir where libcef.so sits next to solar
+    if let Some(exe_dir) = exe_path.parent() {
+        let so = exe_dir.join("libcef.so");
+        if so.exists() {
+            let helper = exe_dir.join("solar-helper");
+            return Some(CefPaths {
+                framework_dir: exe_dir.to_path_buf(),
+                framework_binary: so,
+                main_bundle: None,
+                helper_executable: helper.exists().then_some(helper),
+            });
+        }
+    }
+
+    // Case 2: CEF_PATH environment variable (or default ~/.local/share/cef-158)
+    let fallback_dir = dirs::data_local_dir().map(|d| d.join("cef-158"));
+    let base = env_cef_path.map(Path::to_path_buf).or(fallback_dir)?;
+    for candidate_dir in [base.clone(), base.join("Release")] {
+        let so = candidate_dir.join("libcef.so");
+        if so.exists() {
+            let helper = exe_path
+                .parent()
+                .map(|d| d.join("solar-helper"))
+                .filter(|p| p.exists());
+            return Some(CefPaths {
+                framework_dir: candidate_dir,
+                framework_binary: so,
+                main_bundle: None,
+                helper_executable: helper,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+pub fn resolve_cef_paths_for_exe(exe_path: &Path, env_cef_path: Option<&Path>) -> Option<CefPaths> {
+    resolve_cef_paths_for_linux_exe(exe_path, env_cef_path)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn resolve_cef_paths_for_exe(_exe_path: &Path, _env_cef_path: Option<&Path>) -> Option<CefPaths> {
     None
 }
@@ -399,6 +442,8 @@ pub enum CefLibraryGuard {
     External,
     #[cfg(target_os = "windows")]
     WindowsLinked,
+    #[cfg(target_os = "linux")]
+    LinuxLinked,
 }
 
 #[cfg(target_os = "macos")]
@@ -448,7 +493,30 @@ pub fn load_cef_framework() -> Option<CefLibraryGuard> {
     Some(CefLibraryGuard::WindowsLinked)
 }
 
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+#[cfg(target_os = "linux")]
+pub fn load_cef_framework() -> Option<CefLibraryGuard> {
+    let paths = resolve_cef_paths()?;
+    let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
+    info!(so = %paths.framework_binary.display(), "Verified CEF 158 Linux runtime");
+    Some(CefLibraryGuard::LinuxLinked)
+}
+
+/// On Linux, when `solar` is re-exec'd as a CEF subprocess (e.g. during `cargo run --bin solar`
+/// before `solar-helper` is built), hand off immediately to `cef::execute_process` and exit.
+#[cfg(target_os = "linux")]
+pub fn execute_subprocess_if_needed() {
+    if std::env::args().any(|arg| arg.starts_with("--type=")) {
+        let _ = cef::api_hash(cef::sys::CEF_API_VERSION_LAST, 0);
+        let args = cef::args::Args::new();
+        let exit_code =
+            cef::execute_process(Some(args.as_main_args()), None, std::ptr::null_mut());
+        if exit_code >= 0 {
+            std::process::exit(exit_code);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 #[allow(dead_code)]
 pub fn load_cef_framework() -> Option<CefLibraryGuard> {
     None
@@ -588,7 +656,7 @@ pub fn install_cr_app_protocol() -> bool {
 
 #[cfg(target_os = "macos")]
 static PUMP_TIMER: AtomicUsize = AtomicUsize::new(0);
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 static CEF_INITIALIZED: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static PUMP_PENDING: AtomicBool = AtomicBool::new(false);
@@ -713,7 +781,7 @@ fn teardown_pump_timer() {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 wrap_task! {
     struct ClosureTask {
         func: Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>,
@@ -730,7 +798,7 @@ wrap_task! {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn post_to_cef_ui(f: impl FnOnce() + Send + 'static) -> bool {
     let mut task = ClosureTask::new(Arc::new(Mutex::new(Some(Box::new(f)))));
     cef::post_task(ThreadId::UI, Some(&mut task)) != 0
@@ -766,6 +834,14 @@ wrap_app! {
                     && std::env::var("SOLAR_SYSTEM_KEYCHAIN_COOKIES").ok().as_deref() != Some("1")
                 {
                     cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+                }
+                if cfg!(target_os = "linux")
+                    && std::env::var("SOLAR_SYSTEM_KEYCHAIN_COOKIES").ok().as_deref() != Some("1")
+                {
+                    cmd.append_switch_with_value(
+                        Some(&CefString::from("password-store")),
+                        Some(&CefString::from("basic")),
+                    );
                 }
             }
         }
@@ -845,10 +921,15 @@ pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
-    let paths = resolve_cef_paths()
-        .ok_or_else(|| "CEF 158 Windows runtime (libcef.dll) not found beside exe or in CEF_PATH".to_owned())?;
+    let paths = resolve_cef_paths().ok_or_else(|| {
+        if cfg!(target_os = "windows") {
+            "CEF 158 Windows runtime (libcef.dll) not found beside exe or in CEF_PATH".to_owned()
+        } else {
+            "CEF 158 Linux runtime (libcef.so) not found beside exe or in CEF_PATH".to_owned()
+        }
+    })?;
 
     let args = cef::args::Args::new();
     let profile_str = profile_dir.to_string_lossy().to_string();
@@ -864,7 +945,7 @@ pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
 
-    // Windows uses multi-threaded CEF UI loop + windowless OSR so GPUI's D3D11 swapchain
+    // Windows and Linux use multi-threaded CEF UI loop + windowless OSR so GPUI's swapchain
     // composites rounded chrome corners and floating Liquid Glass popovers cleanly.
     let mut settings = Settings {
         size: std::mem::size_of::<cef::sys::cef_settings_t>(),
@@ -908,17 +989,17 @@ pub fn init_cef(debug_port: u16, profile_dir: &Path) -> Result<(), String> {
 }
 
 pub fn is_cef_initialized() -> bool {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         CEF_INITIALIZED.load(Ordering::Acquire)
     }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
         false
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub fn shutdown_cef() {
     if !CEF_INITIALIZED.load(Ordering::Acquire) {
         return;
@@ -951,7 +1032,7 @@ pub fn shutdown_cef() {
     if let Ok(mut m) = site_perms_map().lock() {
         m.clear();
     }
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     if let Ok(mut m) = osr_tabs_map().lock() {
         m.clear();
     }
@@ -965,13 +1046,13 @@ pub fn shutdown_cef() {
     info!("CEF 158 shut down cleanly");
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn profile_request_contexts_map() -> &'static Mutex<HashMap<String, RequestContext>> {
     static MAP: OnceLock<Mutex<HashMap<String, RequestContext>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn get_or_create_profile_request_context(profile_id: &str) -> Option<RequestContext> {
     let id = solar_agent::sanitize_profile_id(profile_id);
     if id == solar_agent::DEFAULT_PROFILE_ID {
@@ -1012,7 +1093,7 @@ fn get_or_create_profile_request_context(profile_id: &str) -> Option<RequestCont
     Some(ctx)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub fn drop_profile_request_context(profile_id: &str) {
     let id = solar_agent::sanitize_profile_id(profile_id);
     if id == solar_agent::DEFAULT_PROFILE_ID {
@@ -1023,7 +1104,7 @@ pub fn drop_profile_request_context(profile_id: &str) {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn drop_profile_request_context(_profile_id: &str) {}
 
 // ---------------------------------------------------------------------------
@@ -1171,7 +1252,7 @@ pub fn set_app_appearance(dark: bool) {
 pub fn set_app_appearance(_dark: bool) {}
 
 pub fn tab_set_focus(tab_id: TabId, focus: bool) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         post_to_cef_ui(move || {
             with_tab_browser(tab_id, |browser| {
@@ -1181,7 +1262,7 @@ pub fn tab_set_focus(tab_id: TabId, focus: bool) {
             });
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         with_tab_browser(tab_id, |browser| {
             if let Some(host) = browser.host() {
@@ -1204,10 +1285,10 @@ pub fn set_tab_view_corner_radius(view: &NSView, radius: f64) {
 }
 
 // ---------------------------------------------------------------------------
-// Windows OSR RenderHandler state & pixel/input bridge
+// Windows & Linux OSR RenderHandler state & pixel/input bridge
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 #[derive(Clone)]
 struct OsrTabState {
     metrics: Arc<Mutex<(u32, u32, f32)>>,
@@ -1215,13 +1296,13 @@ struct OsrTabState {
     is_hidden: Arc<AtomicBool>,
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn osr_tabs_map() -> &'static Mutex<HashMap<TabId, OsrTabState>> {
     static MAP: OnceLock<Mutex<HashMap<TabId, OsrTabState>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 wrap_render_handler! {
     struct SolarRenderHandler {
         state: OsrTabState,
@@ -1312,7 +1393,7 @@ wrap_render_handler! {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn tab_resize_osr(tab_id: TabId, width: u32, height: u32, scale_factor: f32) {
     let w = width.max(320);
     let h = height.max(240);
@@ -1343,7 +1424,7 @@ pub fn tab_resize_osr(tab_id: TabId, width: u32, height: u32, scale_factor: f32)
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn tab_activate_osr(
     active_id: Option<TabId>,
     prev_id: Option<TabId>,
@@ -1401,18 +1482,18 @@ pub fn tab_activate_osr(
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn has_osr_frame_ready() -> bool {
     OSR_FRAME_READY.load(Ordering::Acquire)
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 #[inline]
 pub fn has_osr_frame_ready() -> bool {
     false
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn take_ready_osr_images() -> Vec<(TabId, Arc<gpui::RenderImage>)> {
     if !OSR_FRAME_READY.swap(false, Ordering::AcqRel) {
         return Vec::new();
@@ -1432,7 +1513,7 @@ pub fn take_ready_osr_images() -> Vec<(TabId, Arc<gpui::RenderImage>)> {
     out
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn tab_send_mouse_click(
     tab_id: TabId,
     x: i32,
@@ -1457,7 +1538,7 @@ pub fn tab_send_mouse_click(
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn tab_send_mouse_move(tab_id: TabId, x: i32, y: i32, modifiers: u32) {
     post_to_cef_ui(move || {
         with_tab_browser(tab_id, |browser| {
@@ -1469,7 +1550,7 @@ pub fn tab_send_mouse_move(tab_id: TabId, x: i32, y: i32, modifiers: u32) {
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn tab_send_mouse_wheel(
     tab_id: TabId,
     x: i32,
@@ -1488,7 +1569,7 @@ pub fn tab_send_mouse_wheel(
     });
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 pub fn tab_send_key_event(
     tab_id: TabId,
     windows_key_code: i32,
@@ -1598,7 +1679,7 @@ wrap_life_span_handler! {
                 if let Ok(mut map) = browsers_map().lock() {
                     map.insert(self.tab_id, b_clone);
                 }
-                #[cfg(target_os = "windows")]
+                #[cfg(any(target_os = "windows", target_os = "linux"))]
                 if let Some(host) = b.host() {
                     let is_hidden = osr_tabs_map()
                         .lock()
@@ -1627,7 +1708,7 @@ wrap_life_span_handler! {
             if let Ok(mut map) = browsers_map().lock() {
                 map.remove(&self.tab_id);
             }
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             if let Ok(mut map) = osr_tabs_map().lock() {
                 map.remove(&self.tab_id);
             }
@@ -2205,12 +2286,13 @@ pub fn create_native_browser(
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 pub fn create_osr_browser(
     tab_id: TabId,
     url: &str,
     profile_id: &str,
-    parent_hwnd: *mut c_void,
+    parent_window: cef::sys::cef_window_handle_t,
     width: u32,
     height: u32,
     scale_factor: f32,
@@ -2234,8 +2316,7 @@ pub fn create_osr_browser(
         map.insert(tab_id, state.clone());
     }
 
-    let hwnd = cef::sys::HWND(parent_hwnd.cast());
-    let mut window_info = WindowInfo::default().set_as_windowless(hwnd);
+    let mut window_info = WindowInfo::default().set_as_windowless(parent_window);
     window_info.runtime_style = RuntimeStyle::ALLOY;
 
     let mut client = SolarCefClient::new(
@@ -2279,7 +2360,7 @@ fn with_tab_browser<R>(tab_id: TabId, f: impl FnOnce(&Browser) -> R) -> Option<R
 }
 
 pub fn tab_navigate(tab_id: TabId, url: &str) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let owned_url = url.to_owned();
         post_to_cef_ui(move || {
@@ -2290,7 +2371,7 @@ pub fn tab_navigate(tab_id: TabId, url: &str) {
             });
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         with_tab_browser(tab_id, |browser| {
             if let Some(frame) = browser.main_frame() {
@@ -2302,13 +2383,13 @@ pub fn tab_navigate(tab_id: TabId, url: &str) {
 }
 
 pub fn tab_go_back(tab_id: TabId) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         post_to_cef_ui(move || {
             with_tab_browser(tab_id, |browser| browser.go_back());
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         with_tab_browser(tab_id, |browser| {
             browser.go_back();
@@ -2318,13 +2399,13 @@ pub fn tab_go_back(tab_id: TabId) {
 }
 
 pub fn tab_go_forward(tab_id: TabId) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         post_to_cef_ui(move || {
             with_tab_browser(tab_id, |browser| browser.go_forward());
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         with_tab_browser(tab_id, |browser| {
             browser.go_forward();
@@ -2334,13 +2415,13 @@ pub fn tab_go_forward(tab_id: TabId) {
 }
 
 pub fn tab_reload(tab_id: TabId) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         post_to_cef_ui(move || {
             with_tab_browser(tab_id, |browser| browser.reload());
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         with_tab_browser(tab_id, |browser| {
             browser.reload();
@@ -2350,13 +2431,13 @@ pub fn tab_reload(tab_id: TabId) {
 }
 
 pub fn tab_reload_ignore_cache(tab_id: TabId) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         post_to_cef_ui(move || {
             with_tab_browser(tab_id, |browser| browser.reload_ignore_cache());
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         with_tab_browser(tab_id, |browser| {
             browser.reload_ignore_cache();
@@ -2366,7 +2447,7 @@ pub fn tab_reload_ignore_cache(tab_id: TabId) {
 }
 
 pub fn tab_set_muted(tab_id: TabId, muted: bool) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         post_to_cef_ui(move || {
             with_tab_browser(tab_id, |browser| {
@@ -2376,7 +2457,7 @@ pub fn tab_set_muted(tab_id: TabId, muted: bool) {
             });
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         with_tab_browser(tab_id, |browser| {
             if let Some(host) = browser.host() {
@@ -2388,41 +2469,81 @@ pub fn tab_set_muted(tab_id: TabId, muted: bool) {
 }
 
 pub fn tab_print(tab_id: TabId) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            host.print();
-            schedule_pump_work(0);
-        }
-    });
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(host) = browser.host() {
+                    host.print();
+                }
+            });
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                host.print();
+                schedule_pump_work(0);
+            }
+        });
+    }
 }
 
 pub fn tab_zoom_delta(tab_id: TabId, delta: f64) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            let next = (host.zoom_level() + delta).clamp(-4.0, 5.0);
-            host.set_zoom_level(next);
-            schedule_pump_work(0);
-        }
-    });
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(host) = browser.host() {
+                    let next = (host.zoom_level() + delta).clamp(-4.0, 5.0);
+                    host.set_zoom_level(next);
+                }
+            });
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                let next = (host.zoom_level() + delta).clamp(-4.0, 5.0);
+                host.set_zoom_level(next);
+                schedule_pump_work(0);
+            }
+        });
+    }
 }
 
 pub fn tab_zoom_reset(tab_id: TabId) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            host.set_zoom_level(0.0);
-            schedule_pump_work(0);
-        }
-    });
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(host) = browser.host() {
+                    host.set_zoom_level(0.0);
+                }
+            });
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                host.set_zoom_level(0.0);
+                schedule_pump_work(0);
+            }
+        });
+    }
 }
 
 pub fn respond_permission_prompt(id: u64, is_media: bool, allow: bool) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         post_to_cef_ui(move || {
             respond_permission_prompt_inner(id, is_media, allow);
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         respond_permission_prompt_inner(id, is_media, allow);
     }
@@ -2457,7 +2578,7 @@ pub fn clear_browsing_cookies_for_profile(profile_id: &str) -> bool {
         return false;
     }
     let id = solar_agent::sanitize_profile_id(profile_id);
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         post_to_cef_ui(move || {
             let mgr = if id == solar_agent::DEFAULT_PROFILE_ID {
@@ -2472,7 +2593,7 @@ pub fn clear_browsing_cookies_for_profile(profile_id: &str) -> bool {
             }
         })
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let mgr = if id == solar_agent::DEFAULT_PROFILE_ID {
             cef::cookie_manager_get_global_manager(None)
@@ -2496,7 +2617,7 @@ pub fn clear_browsing_cookies() -> bool {
 }
 
 pub fn tab_close(tab_id: TabId) {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         if let Ok(mut map) = osr_tabs_map().lock() {
             map.remove(&tab_id);
@@ -2514,7 +2635,7 @@ pub fn tab_close(tab_id: TabId) {
             }
         });
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let browser = browsers_map()
             .lock()
@@ -2531,41 +2652,92 @@ pub fn tab_close(tab_id: TabId) {
 }
 
 pub fn tab_find(tab_id: TabId, query: &str, forward: bool, find_next: bool) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            if query.is_empty() {
-                host.stop_finding(1);
-            } else {
-                host.find(
-                    Some(&CefString::from(query)),
-                    if forward { 1 } else { 0 },
-                    0,
-                    if find_next { 1 } else { 0 },
-                );
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let owned_query = query.to_owned();
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(host) = browser.host() {
+                    if owned_query.is_empty() {
+                        host.stop_finding(1);
+                    } else {
+                        host.find(
+                            Some(&CefString::from(owned_query.as_str())),
+                            if forward { 1 } else { 0 },
+                            0,
+                            if find_next { 1 } else { 0 },
+                        );
+                    }
+                }
+            });
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                if query.is_empty() {
+                    host.stop_finding(1);
+                } else {
+                    host.find(
+                        Some(&CefString::from(query)),
+                        if forward { 1 } else { 0 },
+                        0,
+                        if find_next { 1 } else { 0 },
+                    );
+                }
+                schedule_pump_work(0);
             }
-            schedule_pump_work(0);
-        }
-    });
+        });
+    }
 }
 
 pub fn tab_stop_finding(tab_id: TabId) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            host.stop_finding(1);
-            schedule_pump_work(0);
-        }
-    });
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(host) = browser.host() {
+                    host.stop_finding(1);
+                }
+            });
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                host.stop_finding(1);
+                schedule_pump_work(0);
+            }
+        });
+    }
 }
 
 pub fn tab_show_dev_tools(tab_id: TabId) {
-    with_tab_browser(tab_id, |browser| {
-        if let Some(host) = browser.host() {
-            let window_info = WindowInfo::default();
-            let settings = BrowserSettings::default();
-            host.show_dev_tools(Some(&window_info), None, Some(&settings), None);
-            schedule_pump_work(0);
-        }
-    });
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        post_to_cef_ui(move || {
+            with_tab_browser(tab_id, |browser| {
+                if let Some(host) = browser.host() {
+                    let window_info = WindowInfo::default();
+                    let settings = BrowserSettings::default();
+                    host.show_dev_tools(Some(&window_info), None, Some(&settings), None);
+                }
+            });
+        });
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+    {
+        with_tab_browser(tab_id, |browser| {
+            if let Some(host) = browser.host() {
+                let window_info = WindowInfo::default();
+                let settings = BrowserSettings::default();
+                host.show_dev_tools(Some(&window_info), None, Some(&settings), None);
+                schedule_pump_work(0);
+            }
+        });
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2649,6 +2821,37 @@ mod tests {
         let dev_exe = tmp.join("target/debug/solar.exe");
         let resolved_env = resolve_cef_paths_for_windows_exe(&dev_exe, Some(&env_dir)).unwrap();
         assert_eq!(resolved_env.framework_binary, env_dll);
+        assert_eq!(resolved_env.framework_dir, env_release);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_cef_paths_linux_finds_sibling_and_env_so() {
+        let tmp =
+            std::env::temp_dir().join(format!("solar-cef-linux-test-{}", uuid::Uuid::new_v4()));
+        let dist = tmp.join("solar-linux");
+        let exe = dist.join("solar");
+        let so = dist.join("libcef.so");
+        let helper = dist.join("solar-helper");
+        std::fs::create_dir_all(&dist).unwrap();
+        std::fs::write(&exe, b"exe").unwrap();
+        std::fs::write(&so, b"so").unwrap();
+        std::fs::write(&helper, b"helper").unwrap();
+
+        let resolved = resolve_cef_paths_for_linux_exe(&exe, None).unwrap();
+        assert_eq!(resolved.framework_binary, so);
+        assert_eq!(resolved.helper_executable.as_deref(), Some(helper.as_path()));
+
+        let env_dir = tmp.join("cef-env");
+        let env_release = env_dir.join("Release");
+        let env_so = env_release.join("libcef.so");
+        std::fs::create_dir_all(&env_release).unwrap();
+        std::fs::write(&env_so, b"so").unwrap();
+
+        let dev_exe = tmp.join("target/debug/solar");
+        let resolved_env = resolve_cef_paths_for_linux_exe(&dev_exe, Some(&env_dir)).unwrap();
+        assert_eq!(resolved_env.framework_binary, env_so);
         assert_eq!(resolved_env.framework_dir, env_release);
 
         let _ = std::fs::remove_dir_all(&tmp);

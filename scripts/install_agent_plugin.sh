@@ -7,25 +7,33 @@ export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_MCP="/Applications/Solar.app/Contents/MacOS/solar-mcp"
+LINUX_MCP="$HOME/.local/share/solar/solar-mcp"
 TARGET_MCP="$ROOT/target/release/solar-mcp"
+DEBUG_MCP="$ROOT/target/debug/solar-mcp"
 
 if [ -x "$APP_MCP" ]; then
   SRC_MCP="$APP_MCP"
+elif [ -x "$LINUX_MCP" ]; then
+  SRC_MCP="$LINUX_MCP"
 elif [ -x "$TARGET_MCP" ]; then
   SRC_MCP="$TARGET_MCP"
+elif [ -x "$DEBUG_MCP" ]; then
+  SRC_MCP="$DEBUG_MCP"
 else
-  echo "solar-mcp binary not found. Build Solar first with: bash scripts/package_macos.sh release" >&2
+  echo "solar-mcp binary not found. Build Solar first with: cargo build --release -p solar-mcp (or bash scripts/package_macos.sh / bash scripts/package_linux.sh)" >&2
   exit 1
 fi
 
 MCP_BIN="$HOME/.local/bin/solar-mcp"
 
-# 1. Install CLI binary into ~/.local/bin/solar-mcp (unlink first + ad-hoc sign for Apple Silicon)
+# 1. Install CLI binary into ~/.local/bin/solar-mcp (unlink first + ad-hoc sign on macOS)
 mkdir -p "$HOME/.local/bin"
 rm -f "$MCP_BIN"
 cp "$SRC_MCP" "$MCP_BIN"
 chmod +x "$MCP_BIN"
-codesign --force --sign - "$MCP_BIN" >/dev/null 2>&1 || true
+if [ "$(uname -s)" = "Darwin" ]; then
+  codesign --force --sign - "$MCP_BIN" >/dev/null 2>&1 || true
+fi
 echo "Installed binary -> $MCP_BIN"
 
 # 2. Install/sync `solar-browser` skill into every detected local agent skills directory

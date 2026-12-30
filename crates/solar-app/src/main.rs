@@ -34,6 +34,9 @@ use crate::input::{Copy, Cut, Paste, SelectAll, register_input_keybindings};
 use crate::theme::ThemeMode;
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    cef_runtime::execute_subprocess_if_needed();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
@@ -43,7 +46,7 @@ fn main() {
         .init();
 
     // Load Chromium Embedded Framework 158 and keep it alive for the entire process lifetime.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     let _cef_guard = {
         let guard = cef_runtime::load_cef_framework();
         #[cfg(target_os = "macos")]
@@ -84,8 +87,8 @@ fn main() {
     let init_engine = engine.clone();
 
     application().run(move |cx: &mut App| {
-        // Initialize in-process Chromium 158 (headed CALayer on macOS, OSR on Windows).
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        // Initialize in-process Chromium 158 (headed CALayer on macOS, OSR on Windows & Linux).
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             let debug_port = cef_runtime::allocate_debug_port();
             let profile_dir = cef_runtime::cef_profile_dir();
@@ -107,14 +110,14 @@ fn main() {
         cx.on_app_quit(move |_| {
             let rt = Arc::clone(&quit_runtime);
             let eng = quit_engine.clone();
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
             let is_native = cef_runtime::is_cef_initialized();
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             let is_native = false;
             async move {
                 ProfileRegistry::cleanup_guest_dir();
                 if is_native {
-                    #[cfg(any(target_os = "macos", target_os = "windows"))]
+                    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                     cef_runtime::shutdown_cef();
                     rt.block_on(eng.shutdown_native());
                 } else {

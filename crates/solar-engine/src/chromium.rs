@@ -84,8 +84,13 @@ pub fn discover_chromium_binary() -> Option<PathBuf> {
             "/Applications/Arc.app/Contents/MacOS/Arc",
             // Linux
             "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
+            "/usr/bin/brave",
+            "/usr/bin/brave-browser",
+            "/usr/bin/microsoft-edge",
+            "/usr/bin/microsoft-edge-stable",
         ];
 
         candidates
