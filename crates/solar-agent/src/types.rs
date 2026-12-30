@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::{OnceLock, RwLock};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -6,6 +7,63 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::swarm::{SwarmConfig, SwarmNodeStatus, SwarmTier};
+
+pub const DEFAULT_PROFILE_ID: &str = "default";
+pub const GUEST_PROFILE_ID: &str = "guest";
+
+static ACTIVE_PROFILE_ID: OnceLock<RwLock<String>> = OnceLock::new();
+
+fn active_profile_cell() -> &'static RwLock<String> {
+    ACTIVE_PROFILE_ID.get_or_init(|| RwLock::new(DEFAULT_PROFILE_ID.to_owned()))
+}
+
+pub fn sanitize_profile_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if cleaned.is_empty() {
+        DEFAULT_PROFILE_ID.to_owned()
+    } else {
+        cleaned.to_ascii_lowercase()
+    }
+}
+
+pub fn solar_root_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Solar")
+}
+
+pub fn profile_data_dir_for(profile_id: &str) -> PathBuf {
+    let id = sanitize_profile_id(profile_id);
+    if id == DEFAULT_PROFILE_ID {
+        solar_root_data_dir()
+    } else if id == GUEST_PROFILE_ID {
+        std::env::temp_dir().join(format!("solar-guest-{}", std::process::id()))
+    } else {
+        solar_root_data_dir().join("user_profiles").join(id)
+    }
+}
+
+pub fn active_profile_id() -> String {
+    active_profile_cell()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| DEFAULT_PROFILE_ID.to_owned())
+}
+
+pub fn set_active_profile_id(profile_id: &str) {
+    let sanitized = sanitize_profile_id(profile_id);
+    if let Ok(mut g) = active_profile_cell().write() {
+        *g = sanitized;
+    }
+}
+
+pub fn active_profile_data_dir() -> PathBuf {
+    profile_data_dir_for(&active_profile_id())
+}
 
 /// Build a platform-appropriate `PATH` that includes standard developer & CLI locations
 /// (e.g. Homebrew/`~/.local/bin` on Unix, WinGet/`%APPDATA%\npm`/`~/.bun/bin` on Windows)
@@ -468,12 +526,20 @@ pub struct CustomAgentStore {
 }
 
 impl CustomAgentStore {
+    pub fn default_path() -> PathBuf {
+        active_profile_data_dir().join("custom_agents.json")
+    }
+
+    pub fn path_for_profile(profile_id: &str) -> PathBuf {
+        profile_data_dir_for(profile_id).join("custom_agents.json")
+    }
+
     pub fn load_default() -> Self {
-        let path = dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Solar")
-            .join("custom_agents.json");
-        Self::load_from(path)
+        Self::load_from(Self::default_path())
+    }
+
+    pub fn load_for_profile(profile_id: &str) -> Self {
+        Self::load_from(Self::path_for_profile(profile_id))
     }
 
     pub fn load_from(path: PathBuf) -> Self {
@@ -803,14 +869,19 @@ pub struct CustomEndpointStore {
 
 impl CustomEndpointStore {
     pub fn default_path() -> PathBuf {
-        dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Solar")
-            .join("custom_endpoints.json")
+        active_profile_data_dir().join("custom_endpoints.json")
+    }
+
+    pub fn path_for_profile(profile_id: &str) -> PathBuf {
+        profile_data_dir_for(profile_id).join("custom_endpoints.json")
     }
 
     pub fn load_default() -> Self {
         Self::load_from(Self::default_path())
+    }
+
+    pub fn load_for_profile(profile_id: &str) -> Self {
+        Self::load_from(Self::path_for_profile(profile_id))
     }
 
     pub fn load_from(path: PathBuf) -> Self {

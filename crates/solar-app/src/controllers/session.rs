@@ -53,6 +53,12 @@ pub struct SavedPaneSizes {
     pub permission_width: Option<u32>,
     #[serde(default)]
     pub login_banner_width: Option<u32>,
+    #[serde(default)]
+    pub profiles_width: Option<u32>,
+    #[serde(default)]
+    pub profiles_height: Option<u32>,
+    #[serde(default)]
+    pub profiles_height_pinned: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,12 +72,25 @@ pub struct SavedSession {
 }
 
 impl SavedSession {
+    #[allow(dead_code)]
     pub fn default_path() -> PathBuf {
         solar_data_dir().join("session.json")
     }
 
+    pub fn path_for_profile(profile_id: &str) -> PathBuf {
+        solar_agent::profile_data_dir_for(profile_id).join("session.json")
+    }
+
+    #[allow(dead_code)]
     pub fn load_default() -> Self {
         Self::load_from(&Self::default_path())
+    }
+
+    pub fn load_for_profile(profile_id: &str) -> Self {
+        if solar_agent::sanitize_profile_id(profile_id) == solar_agent::GUEST_PROFILE_ID {
+            return Self::default();
+        }
+        Self::load_from(&Self::path_for_profile(profile_id))
     }
 
     pub fn load_from(path: &Path) -> Self {
@@ -176,8 +195,16 @@ impl SavedSession {
         self
     }
 
+    #[allow(dead_code)]
     pub fn save_default(&self) {
         self.save_to(&Self::default_path());
+    }
+
+    pub fn save_for_profile(&self, profile_id: &str) {
+        if solar_agent::sanitize_profile_id(profile_id) == solar_agent::GUEST_PROFILE_ID {
+            return;
+        }
+        self.save_to(&Self::path_for_profile(profile_id));
     }
 
     pub fn save_to(&self, path: &Path) {
@@ -202,12 +229,22 @@ pub struct HistoryController {
 }
 
 impl HistoryController {
+    #[allow(dead_code)]
     pub fn default_path() -> PathBuf {
         solar_data_dir().join("history.json")
     }
 
+    pub fn path_for_profile(profile_id: &str) -> PathBuf {
+        solar_agent::profile_data_dir_for(profile_id).join("history.json")
+    }
+
+    #[allow(dead_code)]
     pub fn load_default() -> Self {
         Self::load_from(Self::default_path())
+    }
+
+    pub fn load_for_profile(profile_id: &str) -> Self {
+        Self::load_from(Self::path_for_profile(profile_id))
     }
 
     pub fn load_from(path: PathBuf) -> Self {
@@ -299,10 +336,9 @@ fn sanitize_history_url(raw: &str) -> Option<String> {
     Some(parsed.to_string())
 }
 
+#[allow(dead_code)]
 fn solar_data_dir() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Solar")
+    solar_agent::active_profile_data_dir()
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) {
@@ -484,6 +520,9 @@ mod tests {
             find_bar_width: Some(420),
             permission_width: Some(360),
             login_banner_width: Some(400),
+            profiles_width: Some(450),
+            profiles_height: Some(640),
+            profiles_height_pinned: true,
         };
         let saved = SavedSession::from_tabs(&[("https://example.com".into(), "Example".into())], 0)
             .with_pane_sizes(sizes.clone());

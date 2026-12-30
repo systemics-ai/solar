@@ -43,9 +43,14 @@ pub struct BookmarkController {
 }
 
 impl BookmarkController {
+    #[allow(dead_code)]
     pub fn load_default() -> Self {
         let path = default_bookmarks_path();
         Self::load_from(path)
+    }
+
+    pub fn load_for_profile(profile_id: &str) -> Self {
+        Self::load_from(solar_agent::profile_data_dir_for(profile_id).join("bookmarks.json"))
     }
 
     pub fn load_from(store_path: PathBuf) -> Self {
@@ -115,11 +120,9 @@ impl BookmarkController {
     }
 }
 
+#[allow(dead_code)]
 fn default_bookmarks_path() -> PathBuf {
-    dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Solar")
-        .join("bookmarks.json")
+    solar_agent::active_profile_data_dir().join("bookmarks.json")
 }
 
 fn normalize_key(url: &str) -> String {

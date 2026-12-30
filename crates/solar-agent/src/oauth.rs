@@ -85,14 +85,19 @@ pub struct ProviderAuthStore {
 
 impl ProviderAuthStore {
     pub fn default_path() -> PathBuf {
-        dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Solar")
-            .join("provider_auth.json")
+        crate::types::active_profile_data_dir().join("provider_auth.json")
+    }
+
+    pub fn path_for_profile(profile_id: &str) -> PathBuf {
+        crate::types::profile_data_dir_for(profile_id).join("provider_auth.json")
     }
 
     pub fn load_default() -> Self {
         Self::load_from(Self::default_path())
+    }
+
+    pub fn load_for_profile(profile_id: &str) -> Self {
+        Self::load_from(Self::path_for_profile(profile_id))
     }
 
     pub fn load_from(path: PathBuf) -> Self {
@@ -154,6 +159,14 @@ impl ProviderAuthStore {
         self.get(provider)
             .map(|r| !r.access_token.trim().is_empty())
             .unwrap_or(false)
+    }
+
+    pub fn connected_providers(&self) -> Vec<ProviderKind> {
+        ProviderKind::all()
+            .iter()
+            .copied()
+            .filter(|&p| self.is_connected(p))
+            .collect()
     }
 
     fn persist(&self) {
@@ -856,6 +869,7 @@ pub async fn start_provider_auth(provider: ProviderKind) -> Result<OAuthLaunch, 
 }
 
 async fn start_gemini_antigravity_oauth_bridge() -> Result<OAuthLaunch, String> {
+    let auth_store_path = ProviderAuthStore::default_path();
     let agy_bin = resolve_cli_binary("agy")
         .ok_or_else(|| "Antigravity CLI (`agy`) not installed".to_owned())?;
 
@@ -870,7 +884,7 @@ async fn start_gemini_antigravity_oauth_bridge() -> Result<OAuthLaunch, String> 
 
     let stdout = String::from_utf8_lossy(&models_out.stdout);
     if models_out.status.success() && stdout.to_lowercase().contains("gemini") {
-        let mut store = ProviderAuthStore::load_default();
+        let mut store = ProviderAuthStore::load_from(auth_store_path);
         let record = store.save_record(ProviderAuthRecord {
             provider: ProviderKind::Gemini,
             access_token: "oauth:antigravity".into(),
@@ -958,6 +972,7 @@ async fn start_kimi_device_oauth() -> Result<OAuthLaunch, String> {
     let interval = data.get("interval").and_then(|v| v.as_u64()).unwrap_or(5).max(2);
     let expires_in = data.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(600).min(600);
 
+    let auth_store_path = ProviderAuthStore::default_path();
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(expires_in);
@@ -992,7 +1007,7 @@ async fn start_kimi_device_oauth() -> Result<OAuthLaunch, String> {
                     .get("refresh_token")
                     .and_then(|v| v.as_str())
                     .map(ToOwned::to_owned);
-                let mut store = ProviderAuthStore::load_default();
+                let mut store = ProviderAuthStore::load_from(auth_store_path);
                 let rec = store.save_record(ProviderAuthRecord {
                     provider: ProviderKind::Kimi,
                     access_token: access_token.to_owned(),
@@ -1081,6 +1096,7 @@ async fn start_qwen_device_oauth() -> Result<OAuthLaunch, String> {
     let interval = data.get("interval").and_then(|v| v.as_u64()).unwrap_or(4).max(2);
     let expires_in = data.get("expires_in").and_then(|v| v.as_u64()).unwrap_or(600).min(600);
 
+    let auth_store_path = ProviderAuthStore::default_path();
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(expires_in);
@@ -1118,7 +1134,7 @@ async fn start_qwen_device_oauth() -> Result<OAuthLaunch, String> {
                     .and_then(|v| v.as_str())
                     .map(normalize_qwen_resource_url)
                     .unwrap_or_else(|| "https://portal.qwen.ai/v1".to_owned());
-                let mut store = ProviderAuthStore::load_default();
+                let mut store = ProviderAuthStore::load_from(auth_store_path);
                 let rec = store.save_record(ProviderAuthRecord {
                     provider: ProviderKind::Qwen,
                     access_token: access_token.to_owned(),
@@ -1177,6 +1193,7 @@ async fn start_openrouter_pkce() -> Result<OAuthLaunch, String> {
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
 
+    let auth_store_path = ProviderAuthStore::default_path();
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         let result = wait_for_callback_code(listener, Duration::from_secs(180), None).await;
@@ -1196,7 +1213,7 @@ async fn start_openrouter_pkce() -> Result<OAuthLaunch, String> {
                     Ok(r) if r.status().is_success() => {
                         let json: serde_json::Value = r.json().await.unwrap_or_default();
                         if let Some(key) = json.get("key").and_then(|v| v.as_str()) {
-                            let mut store = ProviderAuthStore::load_default();
+                            let mut store = ProviderAuthStore::load_from(auth_store_path);
                             let rec = store.save_token(
                                 ProviderKind::OpenRouter,
                                 key,
@@ -1256,6 +1273,7 @@ async fn start_generic_pkce(
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
 
+    let auth_store_path = ProviderAuthStore::default_path();
     let (tx, rx) = oneshot::channel();
     tokio::spawn(async move {
         match wait_for_callback_code(listener, Duration::from_secs(180), Some(&state)).await {
@@ -1280,7 +1298,7 @@ async fn start_generic_pkce(
                                 .get("refresh_token")
                                 .and_then(|v| v.as_str())
                                 .map(str::to_owned);
-                            let mut store = ProviderAuthStore::load_default();
+                            let mut store = ProviderAuthStore::load_from(auth_store_path);
                             let rec = store.save_record(ProviderAuthRecord {
                                 provider,
                                 access_token: tok.trim().to_owned(),

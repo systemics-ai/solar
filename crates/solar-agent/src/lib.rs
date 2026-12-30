@@ -23,10 +23,12 @@ pub use swarm::{
 };
 pub use types::{
     AgentEvent, AgentRunConfig, AgentSpeedProfile, CustomAgentStore, CustomCliAgent,
-    CustomEndpointStore, CustomOpenAiEndpoint, DiscoveredModel, ExternalCliKind,
-    FreehandSandboxMode, HarnessKind, LlmMessage, LlmResponse, MessageRole, ModelCatalogSource,
-    ModelDiscoveryTarget, ModelSelection, ProviderKind, ResourceMeter, ToolCall, ToolDefinition,
-    enriched_shell_path, is_disallowed_model_id, resolve_cli_binary, resolve_solar_mcp_binary,
+    CustomEndpointStore, CustomOpenAiEndpoint, DEFAULT_PROFILE_ID, DiscoveredModel,
+    ExternalCliKind, FreehandSandboxMode, GUEST_PROFILE_ID, HarnessKind, LlmMessage, LlmResponse,
+    MessageRole, ModelCatalogSource, ModelDiscoveryTarget, ModelSelection, ProviderKind,
+    ResourceMeter, ToolCall, ToolDefinition, active_profile_data_dir, active_profile_id,
+    enriched_shell_path, is_disallowed_model_id, profile_data_dir_for, resolve_cli_binary,
+    resolve_solar_mcp_binary, sanitize_profile_id, set_active_profile_id, solar_root_data_dir,
     split_shell_args,
 };
 pub use workflows::{WorkflowPreset, builtin_workflows};

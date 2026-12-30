@@ -156,32 +156,83 @@ pub struct AgentSidebarState {
 
 impl Default for AgentSidebarState {
     fn default() -> Self {
+        Self::load_for_profile(&solar_agent::active_profile_id(), None)
+    }
+}
+
+impl AgentSidebarState {
+    pub fn load_for_profile(
+        profile_id: &str,
+        settings: Option<&crate::controllers::ProfileSettings>,
+    ) -> Self {
         let detected_clis = Self::scan_installed_clis();
-        let custom_store = CustomAgentStore::load_default();
-        let custom_endpoints = CustomEndpointStore::load_default();
-        let auth_store = ProviderAuthStore::load_default();
-        let swarm_store = SwarmProfileStore::load_default();
-        let feedback_store = FeedbackStore::load_default();
-        let default_cfg = AgentRunConfig::default();
-        // When no API key is exported (or Gemini is signed in via Antigravity OAuth),
-        // automatically default to the first installed CLI harness (e.g. Antigravity CLI) if present.
-        let initial_harness = if default_cfg.provider == ProviderKind::BuiltInLocal
-            || solar_agent::is_gemini_antigravity_oauth(&default_cfg)
-        {
-            detected_clis
-                .iter()
-                .find(|c| c.is_installed())
-                .map(|c| HarnessKind::ExternalCli(c.kind))
-                .unwrap_or(HarnessKind::Freehand)
-        } else {
-            HarnessKind::Freehand
-        };
+        let custom_store = CustomAgentStore::load_for_profile(profile_id);
+        let custom_endpoints = CustomEndpointStore::load_for_profile(profile_id);
+        let auth_store = ProviderAuthStore::load_for_profile(profile_id);
+        let swarm_store = SwarmProfileStore::load_for_profile(profile_id);
+        let feedback_store = FeedbackStore::load_for_profile(profile_id);
+        let mut default_cfg = AgentRunConfig::default();
+
+        // Pick provider from profile settings first, then this profile's connected auth store.
+        let resolved_provider = settings
+            .and_then(|s| s.default_provider)
+            .or_else(|| {
+                if auth_store.is_connected(ProviderKind::Gemini)
+                    || ProviderKind::Gemini.has_credentials()
+                {
+                    Some(ProviderKind::Gemini)
+                } else if auth_store.is_connected(ProviderKind::OpenAi)
+                    || ProviderKind::OpenAi.has_credentials()
+                {
+                    Some(ProviderKind::OpenAi)
+                } else if auth_store.is_connected(ProviderKind::OpenRouter)
+                    || ProviderKind::OpenRouter.has_credentials()
+                {
+                    Some(ProviderKind::OpenRouter)
+                } else {
+                    auth_store.connected_providers().into_iter().next()
+                }
+            })
+            .unwrap_or(ProviderKind::BuiltInLocal);
+        default_cfg.provider = resolved_provider;
+        default_cfg.model = settings
+            .and_then(|s| s.default_model.clone())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| resolved_provider.default_model().to_owned());
+
+        let initial_harness = settings
+            .and_then(|s| s.default_harness_slug.as_deref())
+            .and_then(|slug| crate::controllers::decode_harness_slug(slug, &custom_store))
+            .unwrap_or_else(|| {
+                if default_cfg.provider == ProviderKind::BuiltInLocal
+                    || (default_cfg.provider == ProviderKind::Gemini
+                        && auth_store.get(ProviderKind::Gemini).is_some_and(|r| {
+                            r.auth_method == "oauth_antigravity"
+                                || r.access_token == "oauth:antigravity"
+                        })
+                        && ExternalCliKind::Antigravity.is_installed())
+                {
+                    detected_clis
+                        .iter()
+                        .find(|c| c.is_installed())
+                        .map(|c| HarnessKind::ExternalCli(c.kind))
+                        .unwrap_or(HarnessKind::Freehand)
+                } else {
+                    HarnessKind::Freehand
+                }
+            });
 
         let swarm_draft =
             SwarmConfig::for_profile(SwarmProfileKind::ProductComparison, initial_harness.clone());
-        let first = AgentThread::new(initial_harness, default_cfg.provider, 1);
+        let mut first = AgentThread::new(initial_harness, default_cfg.provider, 1);
+        first.config.model = default_cfg.model;
+        if let Some(s) = settings {
+            first.config.speed_profile = s.default_speed_profile;
+            first.config.include_active_tab_context = s.include_active_tab_context;
+            first.config.use_feedback_optimization = s.use_feedback_optimization;
+        }
         Self {
-            open: true,
+            open: settings.map(|s| s.sidebar_open).unwrap_or(true),
             settings_open: false,
             launcher_open: false,
             providers_open: false,
@@ -208,9 +259,15 @@ impl Default for AgentSidebarState {
             next_thread_num: 2,
         }
     }
-}
 
-impl AgentSidebarState {
+    pub fn connected_provider_names(&self) -> Vec<&'static str> {
+        self.auth_store
+            .connected_providers()
+            .into_iter()
+            .map(|p| p.label())
+            .collect()
+    }
+
     pub fn scan_installed_clis() -> Vec<DetectedCli> {
         ExternalCliKind::all()
             .iter()
@@ -371,6 +428,10 @@ impl AgentSidebarState {
 
     pub fn refresh_auth_store(&mut self) {
         self.auth_store = ProviderAuthStore::load_default();
+    }
+
+    pub fn refresh_auth_store_for_profile(&mut self, profile_id: &str) {
+        self.auth_store = ProviderAuthStore::load_for_profile(profile_id);
     }
 
     pub fn save_provider_token(&mut self, provider: ProviderKind, token: String) -> bool {

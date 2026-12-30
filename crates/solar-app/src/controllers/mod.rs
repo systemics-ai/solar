@@ -2,6 +2,7 @@ pub mod bookmarks;
 pub mod downloads;
 pub mod find_bar;
 pub mod passwords;
+pub mod profiles;
 pub mod session;
 pub mod shortcuts;
 
@@ -17,6 +18,10 @@ pub use passwords::{
     list_saved_accounts_for_url, login_detector_poll_js, lookup_onepassword_only_for_url,
     open_onepassword_app, parse_login_signals, save_keychain_credential,
     save_onepassword_credential, unlock_and_lookup_credentials_for_url,
+};
+pub use profiles::{
+    ProfileColor, ProfileRegistry, ProfileSettings, ProfileThemePref, UserProfile,
+    decode_harness_slug, encode_harness_slug,
 };
 pub use session::{HistoryController, SavedPaneSizes, SavedSession};
 pub use shortcuts::ShortcutRegistry;

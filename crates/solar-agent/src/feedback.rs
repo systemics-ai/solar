@@ -77,14 +77,19 @@ pub struct FeedbackStore {
 
 impl FeedbackStore {
     pub fn default_dir() -> PathBuf {
-        dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Solar")
-            .join("feedback")
+        crate::types::active_profile_data_dir().join("feedback")
+    }
+
+    pub fn dir_for_profile(profile_id: &str) -> PathBuf {
+        crate::types::profile_data_dir_for(profile_id).join("feedback")
     }
 
     pub fn load_default() -> Self {
         Self::load_from(Self::default_dir())
+    }
+
+    pub fn load_for_profile(profile_id: &str) -> Self {
+        Self::load_from(Self::dir_for_profile(profile_id))
     }
 
     pub fn load_from(dir: PathBuf) -> Self {
